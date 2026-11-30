@@ -365,6 +365,8 @@ MySQL 的 JSON 列按数值类型保存数据。`Get` 把库中实际保存的�
 
 `Put` 写入 `json.Number("1e400")` 时，调用方可用 `errors.As` 取得 `*mysql.MySQLError`，错误号为 3140，SQLSTATE 为 `22032`。失败的插入不会产生新行，覆盖写失败后原值和原时间戳都保留。这个数作为范围查询的阈值时，调用方可用 `errors.Is(err, store.ErrFilterTypeMismatch)` 判断 `Search` 返回的错误，空 namespace 也一样。
 
+PostgreSQL 的 `Setup` 为已有 Store 表增加可空的 `value_raw TEXT`。此列供框架保留。已把同名列作为业务字段的自管表，应先迁移该字段。自管表的应用需先添加这个可写且默认 NULL 的列，再升级全部读写客户端。写入包含 NUL 的 JSON 键或字符串时，Store 原子保存原始 JSON 文本和可筛选的 JSONB 表示，普通记录沿用原列。两种表示可以一起筛选、排序和分页。开始写此类值前须先退出旧版读写进程。旧版读取会看见转义表示，旧版覆盖写入只更新 `value`，保留的 `value_raw` 会使新版读取过期正文。回退前应由新版读出此类记录并按业务需要迁移或移除，再切换客户端。
+
 ### 3.4.2 SQL Store TTL
 
 在 PostgreSQL、MySQL 或 SQLite 上用 `NewTTLStore` 按表启用过期。可传 `WithStoreTable` 选择表名。

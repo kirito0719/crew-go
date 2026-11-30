@@ -143,7 +143,7 @@ func TestStore_Search_Int64_Filter_Goes_To_Numeric_Path(t *testing.T) {
 
 	st := agentSQL.NewStore(db, agentSQL.Postgres{})
 
-	mock.ExpectQuery(`SELECT ns, data_key, value, created_at, updated_at FROM`).
+	mock.ExpectQuery(`SELECT ns, data_key, COALESCE\(value_raw, value::text\), created_at, updated_at FROM`).
 		WillReturnRows(sqlmock.NewRows([]string{"ns", "data_key", "value", "created_at", "updated_at"}))
 
 	_, err := st.Search(context.Background(), store.NS("test"),
@@ -356,7 +356,7 @@ func TestStore_Search_Preserves_Int64_Precision_In_Row_Scan(t *testing.T) {
 	// sql backend Search 返 row 含大整数
 	rows := sqlmock.NewRows([]string{"ns", "data_key", "value", "created_at", "updated_at"}).
 		AddRow("test", "snowflake", []byte(`1234567890123456789`), time.Now().UTC(), time.Now().UTC())
-	mock.ExpectQuery("SELECT ns, data_key, value, created_at, updated_at").
+	mock.ExpectQuery(`SELECT ns, data_key, COALESCE\(value_raw, value::text\), created_at, updated_at`).
 		WillReturnRows(rows)
 
 	items, err := st.Search(context.Background(), store.NS("test"))

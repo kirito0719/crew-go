@@ -9,10 +9,7 @@ import (
 	"strings"
 )
 
-func (s *Store) setupTTL(ctx context.Context, createTable string) error {
-	if err := s.ensureTTLStoreTable(ctx, createTable); err != nil {
-		return err
-	}
+func (s *Store) setupTTL(ctx context.Context) error {
 	exists, err := s.checkTTLColumn(ctx)
 	if err != nil {
 		return err
@@ -33,81 +30,30 @@ func (s *Store) setupTTL(ctx context.Context, createTable string) error {
 	return s.ensureTTLStoreIndex(ctx, "_ttl_idx", "expires_at_ms")
 }
 
-func (s *Store) ensureTTLStoreTable(ctx context.Context, createTable string) error {
-	_, postgres := s.dialect.(Postgres)
-	if postgres {
-		// CREATE TABLE 选 search_path 的首个 schema。先确认普通 Store 实际读写的表，
-		// 避免在靠前的 schema 创建同名空表，遮住后面已有的表。
-		exists, err := s.postgresStoreTableExists(ctx)
-		if err != nil || exists {
-			return err
-		}
-	}
-	if _, err := s.db.ExecContext(ctx, createTable); err != nil {
-		if postgres {
-			// 并发的 CREATE TABLE IF NOT EXISTS 也可能收到系统目录的唯一性错误。
-			if exists, readErr := s.postgresStoreTableExists(ctx); readErr == nil && exists {
-				return nil
-			}
-		}
-		return fmt.Errorf("sql store setup ttl table: %w", err)
-	}
-	return nil
-}
-
-func (s *Store) postgresStoreTableExists(ctx context.Context) (bool, error) {
-	var exists bool
-	const query = `SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_class
-		WHERE oid = pg_catalog.to_regclass($1) AND relkind IN ('r', 'p'))`
-	if err := s.db.QueryRowContext(ctx, query, s.table).Scan(&exists); err != nil {
-		return false, fmt.Errorf("sql store inspect table: %w", err)
-	}
-	return exists, nil
-}
-
 func (s *Store) checkTTLColumn(ctx context.Context) (bool, error) {
-	var kind string
-	var nullable, writable bool
-	var defaultValue dbsql.NullString
+	var c storeColumn
 	var err error
 	switch s.dialect.(type) {
 	case Postgres:
-		// 以实际解析到的表为准。转成 JSON 后也能查询尚无 attgenerated 的 PostgreSQL 版本。
-		const query = `SELECT pg_catalog.format_type(a.atttypid,a.atttypmod), NOT a.attnotnull,
-			pg_catalog.pg_get_expr(d.adbin,d.adrelid), COALESCE(pg_catalog.row_to_json(a)->>'attgenerated', '') = ''
-			FROM pg_catalog.pg_attribute a
-			LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
-			WHERE a.attrelid = pg_catalog.to_regclass($1) AND a.attname = 'expires_at_ms' AND NOT a.attisdropped`
-		err = s.db.QueryRowContext(ctx, query, s.table).Scan(&kind, &nullable, &defaultValue, &writable)
+		return s.checkPostgresStoreColumn(ctx, "expires_at_ms", "bigint")
 	case MySQL:
 		var field, nullFlag, key, extra string
 		query := fmt.Sprintf("SHOW COLUMNS FROM %s WHERE Field = 'expires_at_ms'", s.table)
-		err = s.db.QueryRowContext(ctx, query).Scan(&field, &kind, &nullFlag, &key, &defaultValue, &extra)
-		nullable = nullFlag == "YES"
+		err = s.db.QueryRowContext(ctx, query).Scan(&field, &c.kind, &nullFlag, &key, &c.defaultValue, &extra)
+		c.nullable = nullFlag == "YES"
 		extra = strings.ToLower(extra)
 		// DEFAULT_GENERATED 来自默认表达式，列本身仍然可写。
-		writable = !strings.Contains(extra, "virtual generated") && !strings.Contains(extra, "stored generated")
+		c.writable = !strings.Contains(extra, "virtual generated") && !strings.Contains(extra, "stored generated")
 		// 旧版本 SHOW COLUMNS 会带 BIGINT 的显示宽度，存储类型相同。
-		if strings.HasPrefix(kind, "bigint(") && strings.HasSuffix(kind, ")") {
-			kind = "bigint"
+		if strings.HasPrefix(c.kind, "bigint(") && strings.HasSuffix(c.kind, ")") {
+			c.kind = "bigint"
 		}
 	case SQLite:
 		const query = `SELECT type, "notnull" = 0, dflt_value, hidden = 0
 			FROM pragma_table_xinfo(?) WHERE lower(name) = 'expires_at_ms'`
-		err = s.db.QueryRowContext(ctx, query, s.table).Scan(&kind, &nullable, &defaultValue, &writable)
+		err = s.db.QueryRowContext(ctx, query, s.table).Scan(&c.kind, &c.nullable, &c.defaultValue, &c.writable)
 	}
-	if errors.Is(err, dbsql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("sql store inspect expiry column: %w", err)
-	}
-	def := strings.ToLower(strings.TrimSpace(defaultValue.String))
-	if !strings.EqualFold(kind, "bigint") || !nullable || !writable ||
-		(defaultValue.Valid && def != "null" && def != "null::bigint") {
-		return false, errors.New("sql store expires_at_ms must be a writable nullable bigint with a null default")
-	}
-	return true, nil
+	return c.validate("expires_at_ms", "bigint", err)
 }
 
 func (s *Store) ensureTTLStoreIndex(ctx context.Context, suffix, column string) error {

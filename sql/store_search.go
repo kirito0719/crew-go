@@ -67,8 +67,8 @@ func (s *Store) Search(ctx context.Context, namespacePrefix store.Namespace, opt
 	//   - **`updated_at` 上没有索引**。数据量大时这条 ORDER BY 会
 	//     走排序而不是索引扫描。
 	q := fmt.Sprintf(
-		`SELECT ns, data_key, value, created_at, updated_at FROM %s WHERE %s ORDER BY updated_at DESC, ns, data_key LIMIT %d OFFSET %d`,
-		s.table, where, cfg.Limit, cfg.Offset,
+		`SELECT ns, data_key, %s, created_at, updated_at FROM %s WHERE %s ORDER BY updated_at DESC, ns, data_key LIMIT %d OFFSET %d`,
+		s.readValueSQL(), s.table, where, cfg.Limit, cfg.Offset,
 	)
 
 	rows, err := s.db.QueryContext(ctx, q, args...)
@@ -144,6 +144,17 @@ func (s *Store) buildFilterSQL(filter map[string]any, paramOffset int) (string, 
 		return "", nil, nil
 	}
 
+	col := "value"
+	if s.postgresValues() {
+		var projection pgValueProjection
+		encoded := projection.encode(filter).(map[string]any)
+		if projection.changed {
+			// 旧行的 JSONB 已规范化，~ 只能出现在 JSON 字符串中。把旧行和参数
+			// 投影到同一套转义后交给原生算子，比较与排序分页仍在数据库完成。
+			col = "(CASE WHEN value_raw IS NULL THEN replace(value::text, '~', '~~')::jsonb ELSE value END)"
+			filter = encoded
+		}
+	}
 	keys := make([]string, 0, len(filter))
 	for k := range filter {
 		keys = append(keys, k)
@@ -165,7 +176,7 @@ func (s *Store) buildFilterSQL(filter map[string]any, paramOffset int) (string, 
 		if err != nil {
 			return fmt.Errorf("sql store filter key %q: marshal value: %w", key, err)
 		}
-		conds = append(conds, s.dialect.JSONFieldEquals("value", key,
+		conds = append(conds, s.dialect.JSONFieldEquals(col, key,
 			bindJSON(jsonText), jsonKindOf(jsonText), binder))
 		return nil
 	}
@@ -201,8 +212,8 @@ func (s *Store) buildFilterSQL(filter map[string]any, paramOffset int) (string, 
 				}
 				// ⚠️ 顺序敏感：SQL 里 Exists 在前、Equals 在后，绑参必须同序
 				// （`?` 是位置绑定）。别把这两行调过来。
-				exists := s.dialect.JSONFieldExists("value", key, binder)
-				eq := s.dialect.JSONFieldEquals("value", key,
+				exists := s.dialect.JSONFieldExists(col, key, binder)
+				eq := s.dialect.JSONFieldEquals(col, key,
 					bindJSON(jsonText), jsonKindOf(jsonText), binder)
 				conds = append(conds, fmt.Sprintf("(%s AND NOT (%s))", exists, eq))
 			case "$gt", "$gte", "$lt", "$lte":
@@ -211,7 +222,7 @@ func (s *Store) buildFilterSQL(filter map[string]any, paramOffset int) (string, 
 					return "", nil, fmt.Errorf("%w: %s on field %q requires a numeric filter value, got %T",
 						store.ErrFilterTypeMismatch, opName, key, opValue)
 				}
-				conds = append(conds, s.dialect.JSONFieldNumericCompare("value", key,
+				conds = append(conds, s.dialect.JSONFieldNumericCompare(col, key,
 					rangeOpSQL[opName], num, binder))
 			default:
 				if !strings.HasPrefix(opName, "$") {

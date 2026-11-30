@@ -103,9 +103,14 @@ func (s *Store) ttlPutSQL() string {
 			"created_at=CASE WHEN expires_at_ms <= " + s.ttlClock + " THEN VALUES(created_at) ELSE created_at END, " +
 			"value=VALUES(value), updated_at=VALUES(updated_at), expires_at_ms=VALUES(expires_at_ms)"
 	}
+	extraColumn, extraValue := "", ""
+	if s.postgresValues() {
+		extraColumn, extraValue = ", "+postgresRawColumn, ", "+ph(7)
+		upsert += ", value_raw=excluded.value_raw"
+	}
 	return fmt.Sprintf(
-		`INSERT INTO %s (ns, data_key, value, created_at, updated_at, expires_at_ms) VALUES (%s, %s, %s, %s, %s, %s + %s) %s`,
-		target, ph(1), ph(2), ph(3), ph(4), ph(5), s.ttlClock, ph(6), upsert,
+		`INSERT INTO %s (ns, data_key, value, created_at, updated_at, expires_at_ms%s) VALUES (%s, %s, %s, %s, %s, %s + %s%s) %s`,
+		target, extraColumn, ph(1), ph(2), ph(3), ph(4), ph(5), s.ttlClock, ph(6), extraValue, upsert,
 	)
 }
 

@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"bytes"
 	"context"
 	dbsql "database/sql"
 	"encoding/json"
@@ -80,8 +81,8 @@ func (s *Store) Get(ctx context.Context, namespace store.Namespace, key string) 
 	ph := s.dialect.Placeholder
 	where := s.withLiveRows(fmt.Sprintf("ns = %s AND data_key = %s", ph(1), ph(2)))
 	q := fmt.Sprintf(
-		`SELECT value, created_at, updated_at FROM %s WHERE %s`,
-		s.table, where,
+		`SELECT %s, created_at, updated_at FROM %s WHERE %s`,
+		s.readValueSQL(), s.table, where,
 	)
 
 	var (
@@ -137,6 +138,19 @@ func (s *Store) Put(ctx context.Context, namespace store.Namespace, key string, 
 		return fmt.Errorf("sql store put: marshal value: %w", err)
 	}
 
+	var rawValue any
+	if s.postgresValues() && bytes.Contains(valueJSON, []byte(`\u0000`)) {
+		var projection pgValueProjection
+		encoded := projection.encode(norm)
+		if projection.nul {
+			rawValue = string(valueJSON)
+			valueJSON, err = json.Marshal(encoded)
+			if err != nil {
+				return fmt.Errorf("sql store put: marshal postgres value: %w", err)
+			}
+		}
+	}
+
 	now := time.Now().UTC()
 	args := []any{joinNS(namespace), key, bindJSON(valueJSON), now, now}
 	var q string
@@ -150,11 +164,20 @@ func (s *Store) Put(ctx context.Context, namespace store.Namespace, key string, 
 		args = append(args, lifetime)
 	} else {
 		ph := s.dialect.Placeholder
-		upsert := s.dialect.UpsertSuffix([]string{"ns", "data_key"}, []string{"value", "updated_at"})
+		updates := []string{"value", "updated_at"}
+		extraColumn, extraValue := "", ""
+		if s.postgresValues() {
+			updates = append(updates, postgresRawColumn)
+			extraColumn, extraValue = ", "+postgresRawColumn, ", "+ph(6)
+		}
+		upsert := s.dialect.UpsertSuffix([]string{"ns", "data_key"}, updates)
 		q = fmt.Sprintf(
-			`INSERT INTO %s (ns, data_key, value, created_at, updated_at) VALUES (%s, %s, %s, %s, %s) %s`,
-			s.table, ph(1), ph(2), ph(3), ph(4), ph(5), upsert,
+			`INSERT INTO %s (ns, data_key, value, created_at, updated_at%s) VALUES (%s, %s, %s, %s, %s%s) %s`,
+			s.table, extraColumn, ph(1), ph(2), ph(3), ph(4), ph(5), extraValue, upsert,
 		)
+	}
+	if s.postgresValues() {
+		args = append(args, rawValue)
 	}
 	if _, err := s.db.ExecContext(ctx, q, args...); err != nil {
 		return fmt.Errorf("sql store put: %w", err)

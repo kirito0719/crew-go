@@ -38,11 +38,11 @@ func TestStore_Postgres_Put_SQL(t *testing.T) {
 
 	// PG SQL: INSERT ... ON CONFLICT (ns, data_key) DO UPDATE SET value=EXCLUDED.value, updated_at=EXCLUDED.updated_at
 	expectedSQL := regexp.QuoteMeta(
-		`INSERT INTO crew_store (ns, data_key, value, created_at, updated_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (ns, data_key) DO UPDATE SET value=EXCLUDED.value, updated_at=EXCLUDED.updated_at`,
+		`INSERT INTO crew_store (ns, data_key, value, created_at, updated_at, value_raw) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (ns, data_key) DO UPDATE SET value=EXCLUDED.value, updated_at=EXCLUDED.updated_at, value_raw=EXCLUDED.value_raw`,
 	)
 
 	mock.ExpectExec(expectedSQL).
-		WithArgs("users.u1", "k1", `"hello"`, sqlmock.AnyArg(), sqlmock.AnyArg()).
+		WithArgs("users.u1", "k1", `"hello"`, sqlmock.AnyArg(), sqlmock.AnyArg(), nil).
 		WillReturnResult(sqlmock.NewResult(1, 1))
 
 	ctx := context.Background()
@@ -93,7 +93,7 @@ func TestStore_Get_SQL_PG(t *testing.T) {
 	rows := sqlmock.NewRows([]string{"value", "created_at", "updated_at"}).
 		AddRow([]byte(`"hello"`), time.Now().UTC(), time.Now().UTC())
 
-	mock.ExpectQuery(regexp.QuoteMeta(`SELECT value, created_at, updated_at FROM crew_store WHERE ns = $1 AND data_key = $2`)).
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT COALESCE(value_raw, value::text), created_at, updated_at FROM crew_store WHERE ns = $1 AND data_key = $2`)).
 		WithArgs("users.u1", "k1").
 		WillReturnRows(rows)
 
@@ -125,11 +125,11 @@ func TestStore_Get_NotFound_Returns_Nil_Nil(t *testing.T) {
 
 	st := agentSQL.NewStore(db, agentSQL.Postgres{})
 
-	mock.ExpectQuery("SELECT value").
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT COALESCE(value_raw, value::text)")).
 		WithArgs("noexist", "noexist").
 		WillReturnError(driver.ErrSkip) // sqlmock 没直接 ErrNoRows, 用空 rows
 	// 实际用空 rows
-	mock.ExpectQuery("SELECT value").
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT COALESCE(value_raw, value::text)")).
 		WithArgs("noexist", "noexist").
 		WillReturnRows(sqlmock.NewRows([]string{"value", "created_at", "updated_at"}))
 
@@ -185,10 +185,13 @@ func TestStore_Setup_PG_DDL(t *testing.T) {
 
 	st := agentSQL.NewStore(db, agentSQL.Postgres{})
 
+	mock.ExpectQuery("SELECT EXISTS").WithArgs("crew_store").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 	mock.ExpectExec(regexp.QuoteMeta("CREATE TABLE IF NOT EXISTS crew_store")).
 		WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectExec(regexp.QuoteMeta("CREATE INDEX IF NOT EXISTS crew_store_ns_idx")).
 		WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery("SELECT pg_catalog.format_type").WithArgs("crew_store", "value_raw").WillReturnRows(
+		sqlmock.NewRows([]string{"type", "nullable", "default", "writable"}).AddRow("text", true, nil, true))
 
 	if err := st.Setup(context.Background()); err != nil {
 		t.Errorf("Setup: %v", err)

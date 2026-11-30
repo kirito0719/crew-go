@@ -32,10 +32,13 @@ func TestStore_Setup_PG_Generates_Correct_NOW_DDL(t *testing.T) {
 
 	// 期望 CREATE TABLE 含 plain `DEFAULT NOW(),` (PG TIMESTAMPTZ native UTC)
 	// 不含 `AT TIME ZONE` (会触发 session TZ 解释 bug)
+	mock.ExpectQuery("SELECT EXISTS").WithArgs("crew_store").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 	mock.ExpectExec(`DEFAULT NOW\(\),`).
 		WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectExec("CREATE INDEX").
 		WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery("SELECT pg_catalog.format_type").WithArgs("crew_store", "value_raw").WillReturnRows(
+		sqlmock.NewRows([]string{"type", "nullable", "default", "writable"}).AddRow("text", true, nil, true))
 
 	if err := st.Setup(context.Background()); err != nil {
 		t.Errorf("Setup: %v", err)
@@ -186,9 +189,16 @@ func TestSetup_IdentityColumnsCompareBytes(t *testing.T) {
 				t.Fatalf("sqlmock: %v", err)
 			}
 			defer db.Close()
+			if c.name == "store/PG" {
+				mock.ExpectQuery("SELECT EXISTS").WithArgs("crew_store").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+			}
 			mock.ExpectExec(c.pattern).WillReturnResult(sqlmock.NewResult(0, 0))
 			if !c.inlineIndex {
 				mock.ExpectExec("CREATE INDEX").WillReturnResult(sqlmock.NewResult(0, 0))
+			}
+			if c.name == "store/PG" {
+				mock.ExpectQuery("SELECT pg_catalog.format_type").WithArgs("crew_store", "value_raw").WillReturnRows(
+					sqlmock.NewRows([]string{"type", "nullable", "default", "writable"}).AddRow("text", true, nil, true))
 			}
 			if strings.HasPrefix(c.name, "checkpointer/") {
 				mock.ExpectExec("CREATE TABLE IF NOT EXISTS crew_checkpoint_task_lease").WillReturnResult(sqlmock.NewResult(0, 0))

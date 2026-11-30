@@ -271,6 +271,8 @@ func runSQLBackendConformance(t *testing.T, dialect crewsql.Dialect, open func()
 	switch dialect.(type) {
 	case crewsql.Postgres:
 		t.Run("StoreNumericDomain", func(t *testing.T) { checkPostgresStoreNumericDomain(t, db) })
+		t.Run("StoreNUL", func(t *testing.T) { checkPostgresStoreNUL(t, db) })
+		t.Run("StoreRawColumn", func(t *testing.T) { checkPostgresRawColumnContract(t, db) })
 	case crewsql.MySQL:
 		t.Run("StoreNumericDomain", func(t *testing.T) { checkMySQLStoreNumericDomain(t, db) })
 	}
@@ -366,6 +368,14 @@ func runPostgresTTLMigratesVisibleLegacyTable(t *testing.T, db *sql.DB) {
 	ttlExec(t, db, "SELECT pg_catalog.set_config('search_path', 'pg_temp,' || pg_catalog.current_setting('search_path'), false)")
 	if got := requireTTLItem(t, base, ns, "key"); got.Value != "原表" {
 		t.Fatalf("旧表应仍在搜索路径上，得到 %+v", got)
+	}
+	// 普通 Store 和 TTL Store 的升级都必须沿用 search_path 上已存在的表。
+	ttlExec(t, db, "ALTER TABLE "+table+" DROP COLUMN value_raw")
+	if err := base.Setup(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := requireTTLItem(t, base, ns, "key"); got.Value != "原表" {
+		t.Fatalf("补充原文列后旧行不可读：%+v", got)
 	}
 	st := newTTLTestStore(t, db, crewsql.Postgres{}, table)
 	if err := st.Setup(ctx); err != nil {

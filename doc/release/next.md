@@ -34,6 +34,8 @@
 
 ### PostgreSQL
 
+升级 SQL Store 的读取端和写入端时，先运行新版 `Store.Setup`。自行管理表结构的部署需先增加可空、无默认值的 `value_raw TEXT` 列。所有读写实例都升级后再写含 NUL 的值。回退前应先迁出这类记录，旧客户端只识别 `value` 列。[存储格式与升级条件](../v2/store.md)
+
 ```sql
 ALTER TABLE crew_store
     ALTER COLUMN ns TYPE TEXT COLLATE "C",

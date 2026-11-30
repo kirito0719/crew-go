@@ -2,8 +2,10 @@ package sql
 
 import (
 	"context"
+	dbsql "database/sql"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // Setup 创建 Store 表和索引。经 [NewTTLStore] 构造时，也会为已有表增加可空的
@@ -30,7 +32,7 @@ import (
 //
 // **业务自管**: 表名通过 NewStore option WithStoreTable 配置; column 名固定
 // (ns / data_key / value / created_at / updated_at，TTL 模式另需可写且默认 NULL 的 BIGINT
-// expires_at_ms); 业务想自管 schema (e.g.,
+// expires_at_ms，PostgreSQL 还需可空、默认 NULL 的 TEXT 列 value_raw 以保存含 NUL 的值); 业务想自管 schema (e.g.,
 // 加自己的索引 / 列) 可以**不调 Setup** 自己 CREATE TABLE — 仅需保证列名 + PK
 // 一致 (`PRIMARY KEY (ns, data_key)` 必建, 否则 UPSERT silent INSERT 重复行), 且
 // **ns / data_key 按字节比较与排序**: PG 声明 `COLLATE "C"`, MySQL 用 VARBINARY, SQLite
@@ -44,22 +46,110 @@ func (s *Store) Setup(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if s.ttlClock != "" {
-		return s.setupTTL(ctx, migrations[0])
+	if err := s.ensureStoreTable(ctx, migrations[0]); err != nil {
+		return fmt.Errorf("sql store setup table: %w", err)
 	}
-	for i, m := range migrations {
-		if _, err := s.db.ExecContext(ctx, m); err != nil {
-			return fmt.Errorf("sql store setup migration %d failed: %w", i+1, err)
+	if s.ttlClock != "" {
+		if err := s.setupTTL(ctx); err != nil {
+			return err
+		}
+	} else {
+		for i, m := range migrations[1:] {
+			if _, err := s.db.ExecContext(ctx, m); err != nil {
+				return fmt.Errorf("sql store setup migration %d failed: %w", i+2, err)
+			}
+		}
+	}
+	if s.postgresValues() {
+		return s.ensurePostgresRawColumn(ctx)
+	}
+	return nil
+}
+
+// ensurePostgresRawColumn 兼容 9.5；并发升级遇到列已存在时核对实际结构。
+func (s *Store) ensurePostgresRawColumn(ctx context.Context) error {
+	exists, err := s.checkPostgresStoreColumn(ctx, postgresRawColumn, "text")
+	if err != nil || exists {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, "ALTER TABLE "+s.table+" ADD COLUMN value_raw TEXT"); err != nil {
+		if exists, inspectErr := s.checkPostgresStoreColumn(ctx, postgresRawColumn, "text"); !exists || inspectErr != nil {
+			return fmt.Errorf("sql store setup raw json column: %w", errors.Join(err, inspectErr))
 		}
 	}
 	return nil
+}
+
+type storeColumn struct {
+	kind               string
+	nullable, writable bool
+	defaultValue       dbsql.NullString
+}
+
+func (c storeColumn) validate(name, expected string, err error) (bool, error) {
+	if errors.Is(err, dbsql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("sql store inspect %s: %w", name, err)
+	}
+	def := strings.ToLower(strings.TrimSpace(c.defaultValue.String))
+	if !strings.EqualFold(c.kind, expected) || !c.nullable || !c.writable ||
+		(c.defaultValue.Valid && def != "null" && def != "null::"+expected) {
+		return false, fmt.Errorf("sql store %s must be a writable nullable %s with a null default", name, expected)
+	}
+	return true, nil
+}
+
+func (s *Store) checkPostgresStoreColumn(ctx context.Context, name, expected string) (bool, error) {
+	// 以实际解析到的表为准。row_to_json 兼容尚无 attgenerated 的旧版本。
+	const query = `SELECT pg_catalog.format_type(a.atttypid,a.atttypmod), NOT a.attnotnull,
+		pg_catalog.pg_get_expr(d.adbin,d.adrelid), COALESCE(pg_catalog.row_to_json(a)->>'attgenerated', '') = ''
+		FROM pg_catalog.pg_attribute a
+		LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+		WHERE a.attrelid = pg_catalog.to_regclass($1) AND a.attname = $2 AND NOT a.attisdropped`
+	var c storeColumn
+	err := s.db.QueryRowContext(ctx, query, s.table, name).Scan(&c.kind, &c.nullable, &c.defaultValue, &c.writable)
+	return c.validate(name, expected, err)
+}
+
+func (s *Store) ensureStoreTable(ctx context.Context, createTable string) error {
+	postgres := s.postgresValues()
+	if postgres {
+		// CREATE TABLE 选 search_path 的首个 schema。先确认普通 Store 实际读写的表，
+		// 避免在靠前的 schema 创建同名空表，遮住后面已有的表。
+		exists, err := s.postgresStoreTableExists(ctx)
+		if err != nil || exists {
+			return err
+		}
+	}
+	if _, err := s.db.ExecContext(ctx, createTable); err != nil {
+		if postgres {
+			// 并发的 CREATE TABLE IF NOT EXISTS 也可能收到系统目录的唯一性错误。
+			if exists, readErr := s.postgresStoreTableExists(ctx); readErr == nil && exists {
+				return nil
+			}
+		}
+		return fmt.Errorf("create store table: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) postgresStoreTableExists(ctx context.Context) (bool, error) {
+	var exists bool
+	const query = `SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_class
+		WHERE oid = pg_catalog.to_regclass($1) AND relkind IN ('r', 'p'))`
+	if err := s.db.QueryRowContext(ctx, query, s.table).Scan(&exists); err != nil {
+		return false, fmt.Errorf("sql store inspect table: %w", err)
+	}
+	return exists, nil
 }
 
 // storeMigrations 返本 Store 的 DDL 列表 (按 dialect 选 PG 或 MySQL 版本).
 // 业务自定义 dialect 不支持 Setup, 返 error.
 func (s *Store) storeMigrations() ([]string, error) {
 	switch s.dialect.(type) {
-	case Postgres:
+	case Postgres, *Postgres:
 		return postgresStoreMigrations(s.table), nil
 	case MySQL:
 		return mysqlStoreMigrations(s.table), nil
@@ -93,6 +183,7 @@ func postgresStoreMigrations(table string) []string {
     ns          TEXT COLLATE "C" NOT NULL,
     data_key    TEXT COLLATE "C" NOT NULL,
     value       JSONB,
+    value_raw   TEXT,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (ns, data_key)

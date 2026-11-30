@@ -85,7 +85,7 @@ func TestStore_Get_Int64_Preserves_Precision_Via_UseNumber(t *testing.T) {
 	// sql backend JSON 存 number 字面量 "1234567890123456789"
 	rows := sqlmock.NewRows([]string{"value", "created_at", "updated_at"}).
 		AddRow([]byte(`1234567890123456789`), time.Now().UTC(), time.Now().UTC())
-	mock.ExpectQuery("SELECT value").
+	mock.ExpectQuery(`SELECT COALESCE\(value_raw, value::text\)`).
 		WithArgs("test", "snowflake").
 		WillReturnRows(rows)
 
