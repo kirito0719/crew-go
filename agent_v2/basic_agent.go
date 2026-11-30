@@ -298,7 +298,7 @@ func (a *BasicAgent) Run(ctx context.Context, session *RunSession, input *schema
 	}
 	warnUnnamedAgentInHistory(ctx, &a.config)
 	defer stopHistory()
-	startOffset := len(session.Events())
+	startOffset := session.eventCount()
 
 	// 8-method: OnAgentStart 整个调用 1 次, Run top-level fire (跟 OnAgentEnd 对称, 跟
 	// PlanAgent / GraphAgent 对齐). 在 Run 函数 scope (非 modelNode 闭包) fire —
@@ -467,7 +467,7 @@ func (a *BasicAgent) Resume(ctx context.Context, sessionID string, opts ...Resum
 	warnUnnamedAgentInHistory(ctx, &a.config)
 	defer stopHistory()
 
-	startOffset := len(session.Events())
+	startOffset := session.eventCount()
 	// **audit⁴ C HIGH-1 fix**: Resume 也 fire OnAgentStart 与 Run 协议对称
 	// (跟 PlanAgent / GraphAgent / 6 编排 Resume 同款). HITL Resume 闭环: Run
 	// 抛 Interrupt 时 Run defer OnAgentEnd; Resume 入口再 fire OnAgentStart +
@@ -1572,7 +1572,7 @@ func dropDanglingToolCalls(msgs []*schema.Message) []*schema.Message {
 		//
 		// 文本档同时解决两边：记录留下了，又不对结果下任何结论。有文本的也照样补记——
 		// 「保文本、剥 tool_call」同样把动作记录丢了，只是丢得没那么显眼。
-		text := strings.TrimSpace(m.Content)
+		text := strings.TrimSpace(schema.MessageText(m))
 		if note := describeUnresolvedCalls(tcs); note != "" {
 			if text != "" {
 				text += "\n\n" + note
@@ -3451,6 +3451,9 @@ func (a *BasicAgent) makeToolsFn(cfg Config, grants memberGrants, dispatchToolki
 					msg := fmt.Sprintf("tool_call.Arguments JSON 解析失败: %v", jerr)
 					return outcome{toolMsg: failedToolResult(tc.ID, "invalid_arguments", msg)}
 				}
+				if args == nil {
+					return outcome{toolMsg: failedToolResult(tc.ID, "invalid_arguments", "工具参数应为 JSON 对象，收到 null")}
+				}
 			}
 			// fail-closed：LLM 调了未揭示的 deferred 工具（不在它的 bind list 却硬调=幻觉）→
 			// 拒执行、返反馈让它先 tool_search 解锁。判的是派发侧那份延迟名单（见上面 dispatchDeferred）——
@@ -3980,12 +3983,14 @@ func IsUnresolvedCallsRecord(m *schema.Message) bool {
 
 // collectEvents 返回 startOffset 之后的 events（本次 Run 的增量）。
 func collectEvents(session *RunSession, startOffset int) []*AgentEvent {
-	all := session.Events()
+	all := session.eventRefs()
 	if startOffset >= len(all) {
 		return nil
 	}
 	out := make([]*AgentEvent, len(all)-startOffset)
-	copy(out, all[startOffset:])
+	for i, e := range all[startOffset:] {
+		out[i] = snapshotEvent(e)
+	}
 	return out
 }
 
@@ -4073,6 +4078,7 @@ func streamOrGenerate(ctx context.Context, llm model.ChatModel, in []*schema.Mes
 		finalRefusal   strings.Builder // 拒答增量（openai 客户端逐片段交出 delta.refusal）
 		finalRole      schema.MessageRole
 		toolCalls      streamedToolCalls
+		toolCallErr    error
 		// 业务 chunk 的 Annotations 也要 merge 到最终 message——
 		// 业务把信号写在 annotation 里时（RoutingAgent 分类器的 route_target、自定义 key）
 		// 上层编排能看到。merge 策略 last-write-wins 让最后一 chunk
@@ -4097,6 +4103,10 @@ func streamOrGenerate(ctx context.Context, llm model.ChatModel, in []*schema.Mes
 	chunksEmitted := 0 // 跟踪本次流是否已 emit chunks，错误路径用
 	for {
 		chunk, recvErr := reader.Recv(ctx)
+		// 工具片段无法归属时整轮作废。读到协议终态以接收最后的用量，再走统一的撤回和错误出口。
+		if errors.Is(recvErr, io.EOF) && toolCallErr != nil {
+			recvErr = toolCallErr
+		}
 		if recvErr != nil {
 			// 只有生产方交出 io.EOF 才算流正常结束。schema.ErrStreamCanceled 表示流被关掉了，而这个
 			// 循环读完之前自己不关流——是别人（OnModelEndStream 钩子、它起的超时保护）半路关的，已收到的
@@ -4142,8 +4152,9 @@ func streamOrGenerate(ctx context.Context, llm model.ChatModel, in []*schema.Mes
 		if chunk.Role != "" {
 			finalRole = chunk.Role
 		}
-		if chunk.Content != "" {
-			finalContent.WriteString(chunk.Content)
+		text := schema.MessageText(chunk)
+		if text != "" {
+			finalContent.WriteString(text)
 		}
 		if chunk.ReasoningContent != "" {
 			finalReasoning.WriteString(chunk.ReasoningContent)
@@ -4176,12 +4187,14 @@ func streamOrGenerate(ctx context.Context, llm model.ChatModel, in []*schema.Mes
 			}
 			mergedAnnotations[k] = v
 		}
-		toolCalls.add(chunk)
+		if toolCallErr == nil {
+			toolCallErr = toolCalls.add(chunk)
+		}
 		// 投递 chunk 给前端实时渲染
-		if sink != nil && chunk.Content != "" {
+		if sink != nil && text != "" {
 			sink.Send(compose_v2.Event{
 				Type:    "chunk",
-				Content: chunk.Content,
+				Content: text,
 				Metadata: map[string]any{
 					"run_id": runID,
 					"agent":  agentName,

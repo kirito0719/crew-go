@@ -405,14 +405,8 @@ func (b *ReflectAgentBuilder) Compile() (*compose_v2.Graph, error) {
 			opinion = critique
 		}
 
-		origContent := ""
-		if orig != nil {
-			origContent = orig.Content
-		}
-		outContent := ""
-		if out != nil {
-			outContent = out.Content
-		}
+		origContent := schema.MessageText(orig)
+		outContent := schema.MessageText(out)
 		// **不标 DerivedInputAnnotation**（对比 Sequential 的 stepInput）：这条虽然也是
 		// 拼的，但里头的**评审反馈是不可重算的**——它来自 reflector / evaluator，那条分支
 		// 已被 WithoutHistoryCtx 摘除，critique 本身不在历史里。不记这条，历史里就只剩

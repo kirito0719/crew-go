@@ -100,13 +100,13 @@ func WithHTTPClientInfo(name, version string) HTTPOption {
 	}
 }
 
-// WithHTTPHeader 追加一个固定请求头（如鉴权 token）。
+// WithHTTPHeader 设置一个固定请求头（如鉴权 token）。同名忽略大小写，以最后一次设置为准。
 func WithHTTPHeader(key, value string) HTTPOption {
 	return func(s *StreamableHTTPClient) {
 		if s.headers == nil {
 			s.headers = map[string]string{}
 		}
-		s.headers[key] = value
+		s.headers[http.CanonicalHeaderKey(key)] = value
 	}
 }
 

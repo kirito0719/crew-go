@@ -46,6 +46,7 @@ func (m *compactLoopModel) WithTools([]*schema.ToolInfo) (model.ChatModel, error
 
 // countingSummarizer 每次返回编号不同的摘要（S1、S2……），记下每次的输入。
 type countingSummarizer struct {
+	blocks bool
 	mu     sync.Mutex
 	inputs [][]*schema.Message
 }
@@ -54,7 +55,13 @@ func (s *countingSummarizer) Generate(_ context.Context, msgs []*schema.Message,
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.inputs = append(s.inputs, msgs)
-	return schema.AssistantMessage(fmt.Sprintf("<summary>SUMMARY-S%d</summary>", len(s.inputs))), nil
+	summary := fmt.Sprintf("<summary>SUMMARY-S%d</summary>", len(s.inputs))
+	if s.blocks {
+		msg := schema.AssistantMessage("")
+		msg.ContentBlocks = []*schema.ContentBlock{{Text: &schema.TextContentBlock{Text: summary}}}
+		return msg, nil
+	}
+	return schema.AssistantMessage(summary), nil
 }
 func (s *countingSummarizer) Stream(context.Context, []*schema.Message, ...model.Option) (*schema.StreamReader[*schema.Message], error) {
 	return nil, nil
@@ -314,4 +321,21 @@ func TestAutoCompact_PrefixRewrittenByHook_MemoNotUsed(t *testing.T) {
 			t.Fatalf("第 %d 轮的摘要输入里没有钩子这一轮改写后的内容 %q——套用了上一轮前缀的摘要结果：\n%.200s", r, want, in)
 		}
 	}
+}
+
+func TestAutoCompactVisibleSummaryBlockReachesMainModel(t *testing.T) {
+	main := &compactLoopModel{rounds: 30}
+	summary := &countingSummarizer{blocks: true}
+	ag := agent_v2.NewBasicAgent(agent_v2.WithName("compact-block"), agent_v2.WithModel(main),
+		agent_v2.WithToolkit(grepToolkit()), agent_v2.WithMaxRounds(32),
+		agent_v2.WithAutoCompact(smallWindow(summary)))
+	if _, err := ag.Run(t.Context(), agent_v2.NewRunSession(), schema.UserMessage("整理")); err != nil {
+		t.Fatal(err)
+	}
+	for _, msgs := range main.inputs {
+		if strings.Contains(inputText(msgs), "SUMMARY-S1") {
+			return
+		}
+	}
+	t.Fatalf("主模型未收到块式摘要，摘要模型调用 %d 次", summary.count())
 }

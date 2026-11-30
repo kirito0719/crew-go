@@ -372,7 +372,7 @@ func runOrResume(
 		"session_id":   slot.sess.RunID,
 	}
 	if msg := agent_v2.FinalMessage(events); msg != nil {
-		data := map[string]any{"content": msg.Content}
+		data := map[string]any{"content": schema.MessageText(msg)}
 		if rid, ok := msg.Annotations["run_id"].(string); ok && rid != "" {
 			data["run_id"] = rid
 		}
@@ -812,7 +812,7 @@ func newWebPlanner(plannerAgent agent_v2.Agent, sink *eventSink, subAgents map[s
 		if out == nil {
 			return nil, "", fmt.Errorf("planner: empty output")
 		}
-		raw := extractJSONArray(out.Content)
+		raw := extractJSONArray(schema.MessageText(out))
 		var items []struct {
 			Desc  string            `json:"desc"`
 			Agent string            `json:"agent"`

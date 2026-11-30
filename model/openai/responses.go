@@ -186,7 +186,7 @@ func responsesInput(messages []*schema.Message, provider, source string) ([]any,
 				}
 				continue
 			}
-			text := m.Content
+			text := schema.MessageText(m)
 			if m.Refusal != "" {
 				if text != "" {
 					text += "\n"
@@ -227,7 +227,7 @@ func responsesInput(messages []*schema.Message, provider, source string) ([]any,
 			}
 			input = append(input, map[string]any{"role": "user", "content": content})
 		case schema.RoleSystem, "developer":
-			input = append(input, map[string]any{"role": m.Role, "content": m.Content})
+			input = append(input, map[string]any{"role": m.Role, "content": schema.MessageText(m)})
 		default:
 			return nil, fmt.Errorf("openai responses: unsupported message role %q", m.Role)
 		}
@@ -293,7 +293,7 @@ type responsesEnvelope struct {
 
 func responseDigest(m *schema.Message) string {
 	var input strings.Builder
-	fmt.Fprintf(&input, "%q %q %q", m.Content, m.ReasoningContent, m.Refusal)
+	fmt.Fprintf(&input, "%q %q %q", schema.MessageText(m), m.ReasoningContent, m.Refusal)
 	for _, call := range schema.GetToolCalls(m) {
 		fmt.Fprintf(&input, " %q %q %q", call.ID, call.Function.Name, call.Function.Arguments)
 	}

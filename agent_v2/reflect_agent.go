@@ -165,7 +165,7 @@ func WithReflectMaxRetries(n int) ReflectOption {
 //
 // 解析 evaluator 输出：
 //  1. msg.Annotations["goal_matched"] bool 直接用
-//  2. msg.Content trim 后小写匹配 "yes" / "ok" / "approved" / "true" → GoalMatched=true
+//  2. 消息可见文本 trim 后小写匹配 "yes" / "ok" / "approved" / "true" → GoalMatched=true
 //  3. 其他 → GoalMatched=false（继续循环）
 //
 // 与 ReflectorAgent 配合：未达标时 reflector_agent 跑产 Opinion 喂下一轮 actor。
@@ -250,7 +250,7 @@ func (r *ReflectAgent) Run(ctx context.Context, session *RunSession, input *sche
 	if err := rejectCompositeOverride(cfg.overrides()); err != nil {
 		return nil, err
 	}
-	startOffset := len(session.Events())
+	startOffset := session.eventCount()
 	hooks := r.hooks
 	if isFrameworkNil(hooks) {
 		hooks = hook.NoOpHooks{}
@@ -344,7 +344,7 @@ func (r *ReflectAgent) Resume(ctx context.Context, sessionID string, opts ...Res
 		return nil, fmt.Errorf("reflect agent %q: ResumeActionReplan not supported (no plan node; only PlanAgent / BasicAgent / GraphAgent accept Replan)", r.Name())
 	}
 
-	startOffset := len(session.Events())
+	startOffset := session.eventCount()
 	// audit³ D1 fix: OnAgentStart Resume top-level fire (跟 PlanAgent 对齐)
 	agentInResume := &hook.AgentInput{}
 	ctx = enterGraphResumeTask(ctx, session)
@@ -545,7 +545,7 @@ func (r *ReflectAgent) evaluatorReflector(parentSession *RunSession) Reflector {
 			// 评估器批评全文进 Critique（RF-M2：原实现 parse 完 yes/no 即丢，
 			// reflectorAgent 盲猜缺陷）——feedback 节点喂 reflectorAgent；无
 			// reflectorAgent 时 compose 层 fallback 直接作下一轮评审反馈。
-			critique = evMsg.Content
+			critique = schema.MessageText(evMsg)
 		}
 		return &ReflectOpinion{GoalMatched: matched, Critique: critique}, nil
 	}
@@ -569,10 +569,7 @@ func (r *ReflectAgent) reflectorFeedback(parentSession *RunSession) ReflectFeedb
 			return "", fmt.Errorf("reflector_agent: %w", err)
 		}
 		rfMsg := FinalMessage(rfEvents)
-		if rfMsg == nil {
-			return "", nil
-		}
-		return rfMsg.Content, nil
+		return schema.MessageText(rfMsg), nil
 	}
 }
 
@@ -583,14 +580,8 @@ func (r *ReflectAgent) reflectorFeedback(parentSession *RunSession) ReflectFeedb
 // 补一个标记等于死代码，还会在测「摘除是否生效」时形成双重防护——revert 掉摘除，测试
 // 因为标记还在而照样绿。职责分开：摘除管「这条分支不进历史」，标记管「这条消息是拼的」。
 func synthesizeEvalInput(goal, output *schema.Message) *schema.Message {
-	goalContent := ""
-	if goal != nil {
-		goalContent = goal.Content
-	}
-	outContent := ""
-	if output != nil {
-		outContent = output.Content
-	}
+	goalContent := schema.MessageText(goal)
+	outContent := schema.MessageText(output)
 	return schema.UserMessage(fmt.Sprintf(
 		"原始目标：%s\n\n待评估方案：\n%s\n\n请评估该方案是否达成原始目标。",
 		goalContent, outContent,
@@ -600,14 +591,8 @@ func synthesizeEvalInput(goal, output *schema.Message) *schema.Message {
 // synthesizeFeedbackInput 合成 reflectorAgent 的 user-role 改进请求（RF-M2，
 // 含 evaluator 批评全文）。
 func synthesizeFeedbackInput(goal, output *schema.Message, critique string) *schema.Message {
-	goalContent := ""
-	if goal != nil {
-		goalContent = goal.Content
-	}
-	outContent := ""
-	if output != nil {
-		outContent = output.Content
-	}
+	goalContent := schema.MessageText(goal)
+	outContent := schema.MessageText(output)
 	return schema.UserMessage(fmt.Sprintf(
 		"原始目标：%s\n\n待改进方案：\n%s\n\n评审意见：\n%s\n\n请给出具体可操作的改进建议。",
 		goalContent, outContent, critique,
@@ -626,7 +611,7 @@ func parseGoalMatched(msg *schema.Message) bool {
 			return v
 		}
 	}
-	switch strings.TrimSpace(strings.ToLower(msg.Content)) {
+	switch strings.TrimSpace(strings.ToLower(schema.MessageText(msg))) {
 	case "yes", "ok", "approved", "true", "passed", "good":
 		return true
 	}

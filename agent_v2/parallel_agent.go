@@ -134,7 +134,7 @@ func AggregatorToMerger(a Aggregator) ParallelMerger {
 				continue
 			}
 			if r.Output != nil {
-				flat[r.Name] = r.Output.Content
+				flat[r.Name] = schema.MessageText(r.Output)
 			} else {
 				flat[r.Name] = ""
 			}
@@ -242,7 +242,7 @@ func (p *ParallelAgent) Run(ctx context.Context, session *RunSession, input *sch
 	if err := rejectCompositeOverride(cfg.overrides()); err != nil {
 		return nil, err
 	}
-	startOffset := len(session.Events())
+	startOffset := session.eventCount()
 	hooks := p.hooks
 	if isFrameworkNil(hooks) {
 		hooks = hook.NoOpHooks{}
@@ -341,7 +341,7 @@ func (p *ParallelAgent) Resume(ctx context.Context, sessionID string, opts ...Re
 		return nil, fmt.Errorf("parallel agent %q: ResumeActionReplan not supported (no plan node; only PlanAgent / BasicAgent / GraphAgent accept Replan)", p.Name())
 	}
 
-	startOffset := len(session.Events())
+	startOffset := session.eventCount()
 	// audit³ D1 fix: OnAgentStart Resume top-level fire (跟 PlanAgent 对齐)
 	agentInResume := &hook.AgentInput{}
 	ctx = enterGraphResumeTask(ctx, session)

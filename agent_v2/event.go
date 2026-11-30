@@ -11,6 +11,8 @@
 package agent_v2
 
 import (
+	"slices"
+
 	"crew-go/schema"
 )
 
@@ -77,6 +79,22 @@ type AgentAction struct {
 	// ReactiveCompact 触发 retry，第二次 LLM 调用产生全新流，第一次 attempt
 	// 已 emit 的 chunks 应丢弃）
 	ResetStream bool `json:"reset_stream,omitempty"`
+}
+
+// snapshotEvent 复制公开的事件和消息数据。会话内部持有的事件从写入后只读。
+func snapshotEvent(e *AgentEvent) *AgentEvent {
+	if e == nil {
+		return nil
+	}
+	c := *e
+	c.Output = clonePtr(e.Output)
+	if c.Output != nil {
+		c.Output.Message = historyMessageSnapshot(e.Output.Message)
+	}
+	c.Action = clonePtr(e.Action)
+	c.Err = clonePtr(e.Err)
+	c.ParallelScopes = slices.Clone(e.ParallelScopes)
+	return &c
 }
 
 // NewOutputEvent 创建包装中间输出（如工具结果）的事件。

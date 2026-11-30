@@ -408,7 +408,7 @@ func GetSession(ctx context.Context) *RunSession {
 // 防御性过滤：chunk 事件（IsChunk=true）不入 events——chunk 应通过
 // OrchestrationHooks.OnNodeEvent 实时投递给前端 SSE，写历史会刷爆 sess.Events。
 //
-// CreatedAt 为 0 时自动填充 time.Now().UnixNano()（lane 提交时不按它排序，按原有顺序）。
+// 入库快照的 CreatedAt 为 0 时自动填充 time.Now().UnixNano()（lane 提交时不按它排序，按原有顺序）。
 // nil event 静默跳过。
 //
 // **lane events 路由**（ISSUE-80）：sess.laneEvents 非 nil（ForkLane 后的 child
@@ -421,10 +421,9 @@ func (s *RunSession) AddEvent(e *AgentEvent) {
 	if e.Action != nil && e.Action.IsChunk {
 		return
 	}
+	e = snapshotEvent(e)
 	if s.historySlot != "" {
-		copyEvent := *e
-		copyEvent.HistorySlot = s.historySlot
-		e = &copyEvent
+		e.HistorySlot = s.historySlot
 	}
 	if e.CreatedAt == 0 {
 		e.CreatedAt = time.Now().UnixNano()
@@ -448,6 +447,15 @@ func (s *RunSession) AddEvent(e *AgentEvent) {
 // 它派生的子 lane 提交上来的）。派生之后父那边再追加的（兄弟分支提交、父自己写的）看不到——并行分支之间互不
 // 可见、agent 按进入时的事件数切出「本次产生的事件」，都靠这一条（见 ForkLane）。
 func (s *RunSession) Events() []*AgentEvent {
+	out := s.eventRefs()
+	for i, e := range out {
+		out[i] = snapshotEvent(e)
+	}
+	return out
+}
+
+// eventRefs 只复制事件切片。包内读取的事件各自归会话所有，不向可改写的调用方交出。
+func (s *RunSession) eventRefs() []*AgentEvent {
 	s.eventsMu.RLock()
 	out := make([]*AgentEvent, len(s.events))
 	copy(out, s.events)
@@ -458,6 +466,19 @@ func (s *RunSession) Events() []*AgentEvent {
 		s.laneEvents.mu.Unlock()
 	}
 	return out
+}
+
+// eventCount 用于记录 Run 入口的偏移，不读取或复制之前的事件。
+func (s *RunSession) eventCount() int {
+	s.eventsMu.RLock()
+	n := len(s.events)
+	s.eventsMu.RUnlock()
+	if lane := s.laneEvents; lane != nil {
+		lane.mu.Lock()
+		n += len(lane.Events)
+		lane.mu.Unlock()
+	}
+	return n
 }
 
 // ForkLane 派生一条 lane child sess：看到的上文是派生这一刻 s 的全部事件（快照——之后 s 再追加的看不到），自己
@@ -484,12 +505,12 @@ func (s *RunSession) Events() []*AgentEvent {
 //   - ForkLane：派生那一刻父的事件快照 + lane 私有 (in-flight) — 提交之后 lane events 进父、业务侧可见；
 //     提交之前只在这条 lane（及从它派生的）上看得到
 func (s *RunSession) ForkLane() *RunSession {
-	return s.forkLaneFrom(s.Events())
+	return s.forkLaneFrom(s.eventRefs())
 }
 
 // forkParallelLane 保留分支启动前写入会话的事件，过滤这次并行执行此前已经提交的分支事件。
 func (s *RunSession) forkParallelLane(scope ParallelEventScope) *RunSession {
-	base := slices.DeleteFunc(s.Events(), func(event *AgentEvent) bool {
+	base := slices.DeleteFunc(s.eventRefs(), func(event *AgentEvent) bool {
 		return event != nil && slices.Contains(event.ParallelScopes, scope)
 	})
 	lane := s.forkLaneFrom(base)
@@ -567,21 +588,23 @@ func CommitLaneEvents(parent, child *RunSession) {
 // Resume 时不自动调用本方法（sess.events 由 caller 通过 WithResumeSession 续传）。
 // 本方法是 caller-facing API 让业务自管 events 持久化路径。
 //
-// 直接赋值不触发 hook / 观测回调避免事件重放造成的告警二次触发。
-// 调用方应保证 events 切片此后不再被修改（此处不做深拷贝）。
+// 恢复时保存独立快照，跳过 hook 和观测回调，避免历史重放触发二次告警。
 func (s *RunSession) RestoreEvents(events []*AgentEvent) {
 	s.eventsMu.Lock()
-	s.events = events
+	s.events = slices.Clone(events)
+	for i, e := range s.events {
+		s.events[i] = snapshotEvent(e)
+	}
 	s.eventsMu.Unlock()
 }
 
 // History 从会话事件重建对话消息历史（按时序）。
 func (s *RunSession) History() []*schema.Message {
-	evs := s.Events()
+	evs := s.eventRefs()
 	msgs := make([]*schema.Message, 0, len(evs))
 	for _, e := range evs {
-		if e.Output != nil && e.Output.Message != nil {
-			msgs = append(msgs, e.Output.Message)
+		if e != nil && e.Output != nil && e.Output.Message != nil {
+			msgs = append(msgs, historyMessageSnapshot(e.Output.Message))
 		}
 	}
 	return msgs
@@ -680,8 +703,8 @@ func rewriteCrossAgentMessage(msg *schema.Message, fromAgent string) *schema.Mes
 	var sb []byte
 	sb = append(sb, []byte(prefix)...)
 	if msg.Role == schema.RoleAssistant {
-		if msg.Content != "" {
-			sb = append(sb, []byte(fmt.Sprintf(" [%s] said: %s.", fromAgent, msg.Content))...)
+		if text := schema.MessageText(msg); text != "" {
+			sb = append(sb, []byte(fmt.Sprintf(" [%s] said: %s.", fromAgent, text))...)
 		}
 		for _, tc := range schema.GetToolCalls(msg) {
 			sb = append(sb, []byte(fmt.Sprintf(" [%s] called tool: `%s` with arguments: %s.",
@@ -712,12 +735,7 @@ func rewriteCrossAgentMessage(msg *schema.Message, fromAgent string) *schema.Mes
 // 摘要输入, 返新 UserMessage 完全不共享底层指针), HistoryForRaw 保原 role
 // (适合 LLM 对话历史)。
 //
-// **⚠️ ISSUE-84 audit MED-2 警示 — 浅拷贝陷阱**: 返回的 *schema.Message 是
-// `newMsg := *msg` 浅拷贝 + Annotations map 一层深拷贝, 但 `Annotations[k]` 的
-// `any` value (如 `map[string]any` / slice) **仍共享底层指针**, ContentBlocks /
-// Metadata / RunID 等 *schema.Message 内部 ptr 字段也共享。**业务勿 mutate**
-// 返回值 (含 Annotations[k].(map).set / ContentBlocks append) — 会污染 sess.events
-// 审计层。需修改时业务自己完整深拷贝。
+// 返回的消息和嵌套数据是独立快照，调用方可改写后再送模。标注中的连接、锁等进程内句柄仍共享。
 //
 // 空 ownerAgentName 视作"无所属"——所有消息原样返 (含 from_agent annotation)。
 func (s *RunSession) HistoryForRaw(ownerAgentName string) []*schema.Message {
@@ -743,7 +761,7 @@ func (s *RunSession) modelHistory(name, slot string, mode HandoffHistoryMode) []
 }
 
 func (s *RunSession) projectHistory(owns func(*AgentEvent) bool, mode HandoffHistoryMode) []*schema.Message {
-	evs := s.Events()
+	evs := s.eventRefs()
 	out := make([]*schema.Message, 0, len(evs))
 	for _, e := range evs {
 		if e == nil || e.Output == nil || e.Output.Message == nil {
@@ -751,22 +769,24 @@ func (s *RunSession) projectHistory(owns func(*AgentEvent) bool, mode HandoffHis
 		}
 		msg := e.Output.Message
 		if owns(e) {
-			out = append(out, msg)
+			out = append(out, historyMessageSnapshot(msg))
 			continue
 		}
 		switch mode {
 		case HandoffHistoryRewrite:
 			if rewritten := rewriteCrossAgentMessage(msg, e.AgentName); rewritten != nil {
+				if rewritten == msg {
+					rewritten = historyMessageSnapshot(msg)
+				}
 				out = append(out, rewritten)
 			}
 		case HandoffHistoryRaw:
-			copyMsg := *msg
-			copyMsg.Annotations = make(map[string]any, len(msg.Annotations)+1)
-			for k, v := range msg.Annotations {
-				copyMsg.Annotations[k] = v
+			copyMsg := historyMessageSnapshot(msg)
+			if copyMsg.Annotations == nil {
+				copyMsg.Annotations = make(map[string]any)
 			}
 			copyMsg.Annotations["from_agent"] = e.AgentName
-			out = append(out, &copyMsg)
+			out = append(out, copyMsg)
 		}
 	}
 	return out

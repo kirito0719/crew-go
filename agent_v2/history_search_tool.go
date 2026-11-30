@@ -70,14 +70,15 @@ func newHistorySearchTool(requestCtx context.Context, owner, agent string, sourc
 				if task == "" {
 					continue
 				}
-				if offset := strings.Index(m.Content, needle); offset >= 0 {
+				text := schema.MessageText(m)
+				if offset := strings.Index(text, needle); offset >= 0 {
 					if len(matches) == historySearchMatches {
 						incomplete = true
 						break
 					}
 					matches = append(matches, historySearchMatch{
 						MessageID: historyResultID(m.ID), TaskID: historyResultID(task), Role: m.Role,
-						Excerpt: historyExcerpt(m.Content, offset),
+						Excerpt: historyExcerpt(text, offset),
 					})
 				}
 			}

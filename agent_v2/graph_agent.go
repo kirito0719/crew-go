@@ -268,7 +268,7 @@ func (g *GraphAgent) Run(ctx context.Context, session *RunSession, input *schema
 	if err := rejectCompositeOverride(cfg.overrides()); err != nil {
 		return nil, err
 	}
-	startOffset := len(session.Events())
+	startOffset := session.eventCount()
 	hooks := g.hooks
 	if isFrameworkNil(hooks) {
 		hooks = hook.NoOpHooks{}
@@ -453,7 +453,7 @@ func (g *GraphAgent) Resume(ctx context.Context, sessionID string, opts ...Resum
 		}
 	}
 
-	startOffset := len(session.Events())
+	startOffset := session.eventCount()
 
 	cm := compose_v2.NewChannelManager()
 	runOpts := []compose_v2.RunOption{

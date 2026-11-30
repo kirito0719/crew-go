@@ -60,10 +60,8 @@ import (
 // # 实现方注意
 //
 //   - Append 的 msgs 是框架持有的 slice，实现方**不得原地改写**它或它的元素；要留存
-//     请自己拷贝。**这个「元素」是深的**：框架交给 Append 的 `*schema.Message` 是一份
-//     浅拷贝——顶层字段和 Annotations 是新的，但 ContentBlocks / ToolCalls 等切片仍与
-//     还在图内流转的那条消息**共享底层数据**。后端要跨 goroutine 长期持有或做异步序列
-//     化，应对整条消息做深拷贝，不能假设独占这些子结构。
+//     请保存整条消息及嵌套数据的快照。框架的异步写入器在入队时固定消息内容，
+//     直接调用 Append 的业务方也可以在方法返回后改写自己的消息。
 //   - Load 返回的 slice 会被调用方读（喂给模型），实现方同样应返回快照而非内部引用。
 //   - **Annotations 的值按 JSON 类型读回**：布尔还是布尔、数字还是数值（读回成 float64 也算）、数组还是数组
 //     （[]any 也算）、对象还是对象。框架有标注按布尔判（skill 正文、return-direct 结果的标记），读回成文本 "true"
@@ -730,6 +728,13 @@ func (w *historyWriter) submit(msgs []*schema.Message) {
 }
 
 func (w *historyWriter) submitBatch(batch historyWrite) {
+	// worker 异步读取时，当前图或调用方可能已改写消息。
+	msgs := make([]*schema.Message, len(batch.msgs))
+	for i, m := range batch.msgs {
+		msgs[i] = historyMessageSnapshot(m)
+	}
+	batch.msgs = msgs
+
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()
@@ -1299,9 +1304,10 @@ func (w *historyWriter) stamp(ctx context.Context, m *schema.Message, owner, dis
 
 // deferRoot 登记一条待补的原始输入（见 deferRootInput）。
 func (w *historyWriter) deferRoot(m, stamped *schema.Message, slot string) {
+	snapshot := historyMessageSnapshot(stamped)
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.pendingRoot = &pendingRootInput{msg: m, stamped: stamped, slot: slot}
+	w.pendingRoot = &pendingRootInput{msg: m, stamped: snapshot, slot: slot}
 	w.vettedRoot = m
 }
 
@@ -1496,7 +1502,7 @@ func NewInMemoryHistoryStore() *InMemoryHistoryStore {
 	return &InMemoryHistoryStore{convs: make(map[HistoryKey]*memHistoryConv)}
 }
 
-// Append 追加到会话末尾。存的是 msgs 元素的指针快照——caller 不改写元素是接口约定。
+// Append 将消息快照追加到会话末尾。
 func (s *InMemoryHistoryStore) Append(ctx context.Context, key HistoryKey, msgs []*schema.Message) error {
 	_, _, err := s.appendBatch(key, nil, msgs, -1)
 	return err
@@ -1535,6 +1541,7 @@ func (s *InMemoryHistoryStore) appendBatch(key HistoryKey, after *HistoryCursor,
 		s.convs[key] = c
 	}
 	for i, m := range msgs {
+		m = historyMessageSnapshot(m)
 		c.index(m, len(c.msgs))
 		c.msgs = append(c.msgs, m)
 		c.verified = append(c.verified, i == boundary)
@@ -1542,7 +1549,7 @@ func (s *InMemoryHistoryStore) appendBatch(key HistoryKey, after *HistoryCursor,
 	return HistoryCursor(strconv.Itoa(len(c.msgs) - 1)), true, nil
 }
 
-// Load 返回 q 圈定的那一段（slice 快照，元素仍是共享指针）。游标是消息在会话里的下标（十进制）。
+// Load 返回 q 圈定的那一段（消息与嵌套数据均为快照）。游标是消息在会话里的下标（十进制）。
 // 会话不存在返空页。
 func (s *InMemoryHistoryStore) Load(_ context.Context, key HistoryKey, q HistoryQuery) (HistoryPage, error) {
 	s.mu.RLock()
@@ -1595,8 +1602,8 @@ func (s *InMemoryHistoryStore) Load(_ context.Context, key HistoryKey, q History
 			return HistoryPage{}, nil
 		}
 		out := make([]*schema.Message, end-start)
-		copy(out, src[start:end])
-		for i := range out {
+		for i, m := range src[start:end] {
+			out[i] = historyMessageSnapshot(m)
 			notePosition(i, start+i)
 		}
 		return HistoryPage{Messages: out, VerifiedBoundaries: verified, Start: HistoryCursor(strconv.Itoa(start)), More: start > begin}, nil
@@ -1619,7 +1626,7 @@ func (s *InMemoryHistoryStore) Load(_ context.Context, key HistoryKey, q History
 	}
 	out := make([]*schema.Message, len(hits))
 	for i, p := range hits {
-		out[len(hits)-1-i] = src[p]
+		out[len(hits)-1-i] = historyMessageSnapshot(src[p])
 		notePosition(len(hits)-1-i, p)
 	}
 	return HistoryPage{Messages: out, VerifiedBoundaries: verified, Start: HistoryCursor(strconv.Itoa(hits[len(hits)-1])), More: more}, nil

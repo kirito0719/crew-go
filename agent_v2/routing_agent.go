@@ -41,7 +41,7 @@ func jsonUnmarshalRouteArgs(s string, v any) error {
 //  1. 它做出的路由决定（route_to 工具、它显式转授的组成部分做出的上行信号）
 //  2. 兜底解析最终消息：tool_call 名 == RouteTool → 取 args.target
 //  3. msg.Annotations["route_target"] string
-//  4. msg.Content 去掉首尾空白后整段
+//  4. 消息可见文本去掉首尾空白后整段
 const RouteTool = "route_to"
 
 // RoutingChoice 描述单个可路由的目标：分支名与人类可读描述。决策方收到的候选清单
@@ -314,7 +314,7 @@ func (r *RoutingAgent) Run(ctx context.Context, session *RunSession, input *sche
 	if err := rejectCompositeOverride(cfg.overrides()); err != nil {
 		return nil, err
 	}
-	startOffset := len(session.Events())
+	startOffset := session.eventCount()
 	hooks := r.hooks
 	if isFrameworkNil(hooks) {
 		hooks = hook.NoOpHooks{}
@@ -413,7 +413,7 @@ func (r *RoutingAgent) Resume(ctx context.Context, sessionID string, opts ...Res
 		return nil, fmt.Errorf("routing agent %q: ResumeActionReplan not supported (no plan node; only PlanAgent / BasicAgent / GraphAgent accept Replan)", r.Name())
 	}
 
-	startOffset := len(session.Events())
+	startOffset := session.eventCount()
 	// audit³ D1 fix: OnAgentStart Resume top-level fire (跟 PlanAgent 对齐)
 	agentInResume := &hook.AgentInput{}
 	ctx = enterGraphResumeTask(ctx, session)
@@ -804,7 +804,7 @@ func extractRouteTarget(msg *schema.Message) string {
 			}
 		}
 	}
-	return strings.TrimSpace(msg.Content)
+	return strings.TrimSpace(schema.MessageText(msg))
 }
 
 var _ Agent = (*RoutingAgent)(nil)

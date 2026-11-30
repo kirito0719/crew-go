@@ -297,17 +297,34 @@ func (e *Executor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext)
 			return
 		}
 
-		// 新 task：先 submitted 注册，再建 busy 条目（让 Cancel 能感知在途、统一状态机）
-		if !yield(a2atypes.NewSubmittedTask(execCtx, execCtx.Message), nil) {
-			return
-		}
 		st := &taskState{sess: agent_v2.NewRunSession(), busy: true}
 		e.mu.Lock()
 		e.tasks[tkey] = st
 		e.mu.Unlock()
+		// 对端看到 submitted 就能取消。先让 Cancel 找到这次执行；消费方在
+		// submitted 停止迭代或 panic 时还没启动 agent，只需收回该条目。
+		var submitted bool
+		defer func() {
+			if !submitted {
+				e.discardUnstarted(tkey, st)
+			}
+		}()
+		submitted = yield(a2atypes.NewSubmittedTask(execCtx, execCtx.Message), nil)
+		if !submitted {
+			return
+		}
 		e.runStreaming(ctx, execCtx, yield, st, func(runCtx context.Context, hooks agent_v2.OrchestrationHooks) ([]*agent_v2.AgentEvent, error) {
 			return e.agent.Run(runCtx, st.sess, inputMsg, agent_v2.WithOrchHooks(hooks))
 		})
+	}
+}
+
+// discardUnstarted 收回尚未进入 agent.Run 的新任务。
+func (e *Executor) discardUnstarted(key taskKey, st *taskState) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.tasks[key] == st {
+		delete(e.tasks, key)
 	}
 }
 
@@ -437,10 +454,25 @@ func (e *Executor) runStreaming(
 	// a2asrv 的 ExecutorContext 不暴露请求方法，同步 message/send 调进来的也标成 message_stream。
 	var srvSpan *observability.A2AServerSpan
 	runCtx, srvSpan = e.obs.StartA2AServerSpan(runCtx, "message_stream", string(execCtx.ContextID), string(execCtx.TaskID))
-	// 注册 cancelRun 让 Cancel 能停本在途 run（避免它自己并发跑 abort）
+	// 注册与读取取消标记在同一把锁里。Cancel 先到就直接清档；后到能通过
+	// cancelRun 停在途执行。两条路径都由这里独占收尾。
 	e.mu.Lock()
-	st.cancelRun = cancel
+	canceled := st.canceled
+	if !canceled {
+		st.cancelRun = cancel
+	}
 	e.mu.Unlock()
+	if canceled {
+		if execCtx.StoredTask == nil {
+			// 新任务还未调用 Run，没有存档。未提供 Resume 的 agent 也能被取消。
+			tkey := taskKey{owner: compose_v2.GetOwner(runCtx), taskID: execCtx.TaskID}
+			e.discardUnstarted(tkey, st)
+			srvSpan.End(observability.OutcomeCancelled, "")
+		} else {
+			e.conclude(runCtx, execCtx, yield, st, runResult{err: context.Canceled}, srvSpan)
+		}
+		return
+	}
 
 	fw := &chunkForwarder{ch: make(chan streamPiece, 256), stop: make(chan struct{})}
 	// **业务 OrchHooks 不被顶掉（audit obs-#1 fix）**：RunOption hooks 优先级高于 ctx hooks

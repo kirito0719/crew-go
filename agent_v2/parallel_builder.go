@@ -283,7 +283,7 @@ func defaultParallelMerger(_ context.Context, results []ParallelBranchResult) (*
 			if out != "" {
 				out += "\n\n"
 			}
-			out += "[" + r.Name + "] " + r.Output.Content
+			out += "[" + r.Name + "] " + schema.MessageText(r.Output)
 		}
 	}
 	return schema.AssistantMessage(out), nil

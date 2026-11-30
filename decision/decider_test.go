@@ -63,7 +63,7 @@ func TestRouteDecider_MapsCandidatesAndAnswer(t *testing.T) {
 
 	decide := decision.NewRouteDecider(jev.NewClient("k", decision.WithBaseURL(srv.URL)))
 	dec, err := decide(context.Background(), agent_v2.RouteRequest{
-		Input: schema.UserMessage("app 一直闪退"),
+		Input: &schema.Message{Role: schema.RoleUser, ContentBlocks: []*schema.ContentBlock{{Text: &schema.TextContentBlock{Text: "app 一直闪退"}}}},
 		Candidates: []agent_v2.RoutingChoice{
 			{Name: "billing", Description: "账单与发票"},
 			{Name: "tech"},

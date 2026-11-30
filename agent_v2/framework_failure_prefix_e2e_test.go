@@ -65,6 +65,35 @@ func TestFrameworkFailurePrefix_InvalidArguments(t *testing.T) {
 	assertSinglePrefix(t, runFrameworkFailure(t, tk, tc), "invalid_arguments")
 }
 
+func TestToolDispatchNeedsObjectArguments(t *testing.T) {
+	for _, args := range []string{"null", "  null ", "[]", "{}", ""} {
+		t.Run(args, func(t *testing.T) {
+			var calls int
+			tk := tool.NewToolkit()
+			tk.Register(tool.NewFuncTool("lookup", "查询", map[string]any{"type": "object"},
+				func(_ context.Context, received map[string]any) (*tool.Result, error) {
+					calls++
+					if received == nil {
+						t.Error("工具收到 nil 参数")
+					}
+					return tool.Success("执行成功"), nil
+				}))
+			tc := schema.ToolCall{ID: "call", Function: schema.FunctionCall{Name: "lookup", Arguments: args}}
+			content := runFrameworkFailure(t, tk, tc)
+			if args == "{}" || args == "" {
+				if calls != 1 || !strings.Contains(content, "执行成功") {
+					t.Fatalf("有效调用执行 %d 次，模型收到 %q", calls, content)
+				}
+				return
+			}
+			if calls != 0 {
+				t.Fatalf("无效调用执行了 %d 次", calls)
+			}
+			assertSinglePrefix(t, content, "invalid_arguments")
+		})
+	}
+}
+
 // 路径 2：工具超时（框架自己设的 deadline 到期）
 func TestFrameworkFailurePrefix_ToolTimeout(t *testing.T) {
 	tk := tool.NewToolkit()

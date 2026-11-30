@@ -688,7 +688,7 @@ func skillForkResult(events []*AgentEvent, subAgentName, skillName string) *tool
 	// marker 让 AutoCompact 整组保留 sub-agent answer 当跨层资产）。
 	return &tool.Result{
 		Success:  true,
-		Output:   final.Content,
+		Output:   schema.MessageText(final),
 		Metadata: map[string]any{SkillForkExecutedMetaKey: true},
 	}
 }

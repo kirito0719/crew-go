@@ -176,6 +176,8 @@ func myNode(ctx context.Context, chs compose_v2.Channels) ([]compose_v2.ChannelW
 
 ## 6. Streaming chunk 实时投递协议
 
+只消费文本的编排、工具和 AG-UI 使用 `schema.MessageText`。消息已有 `Content` 时沿用该正文。只有内容块时，读取者按顺序用换行连接非空文本块。流式分片各自投影后按到达顺序拼接。推理和媒体仍留在各自的字段里。[实现](../../schema/message.go) · [分片回归](../../agent_v2/streaming_test.go)
+
 ```
 LLM Stream 接口             Hook 链                       前端 SSE
 ─────────────────         ─────────                  ─────────────

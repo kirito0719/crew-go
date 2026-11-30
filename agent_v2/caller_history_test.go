@@ -114,7 +114,9 @@ func TestCallerHistory_OnlyUserAssistantText(t *testing.T) {
 		q1,
 		toolCall,
 		schema.ToolResultMessage("c1", "已转账"),
-		schema.AssistantMessage("答复一"),
+		{Role: schema.RoleAssistant, ReasoningContent: "内部推理", ContentBlocks: []*schema.ContentBlock{
+			{Type: "text", Text: &schema.TextContentBlock{Text: "答复一"}},
+		}},
 	}
 	m := &callerSeenModel{reply: "答"}
 	ctx := agent_v2.WithCallerHistoryCtx(context.Background(), msgs)

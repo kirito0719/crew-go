@@ -5,6 +5,7 @@ import (
 	"log/slog"
 
 	"crew-go/compose_v2"
+	"crew-go/schema"
 	"crew-go/tool"
 )
 
@@ -116,7 +117,7 @@ func askUserToolFunc(ctx context.Context, args map[string]any) (*tool.Result, er
 	// 再拿它读」两步的话，第二处只能猜那个计数值）
 	stableID, ansMsg, ok := compose_v2.NextAnswerSlot(ctx)
 	if ok && ansMsg != nil {
-		return tool.Success(ansMsg.Content), nil
+		return tool.Success(schema.MessageText(ansMsg)), nil
 	}
 
 	// 首次调用 → 抛 InterruptError，Query.InterruptID 已填稳定 ID 让 caller 配对

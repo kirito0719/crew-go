@@ -347,10 +347,10 @@ func (a *sseAdapter) OnModelEnd(ctx context.Context, _ *hook.AgentInfo, output *
 	// OnToolStart）——补发完整 TextMessage。
 	if output != nil && output.Message != nil {
 		msg := output.Message
-		if msg.Content != "" && len(schema.GetToolCalls(msg)) == 0 {
-			a.recordLocked(&emittedMessage{id: msgID, producer: msgID, role: "assistant"}).content.WriteString(msg.Content)
+		if text := schema.MessageText(msg); text != "" && len(schema.GetToolCalls(msg)) == 0 {
+			a.recordLocked(&emittedMessage{id: msgID, producer: msgID, role: "assistant"}).content.WriteString(text)
 			a.writeLocked(NewTextMessageStart(msgID, "assistant"))
-			a.writeLocked(NewTextMessageContent(msgID, msg.Content))
+			a.writeLocked(NewTextMessageContent(msgID, text))
 			a.writeLocked(NewTextMessageEnd(msgID))
 		}
 	}

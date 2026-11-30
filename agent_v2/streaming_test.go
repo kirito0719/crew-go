@@ -20,6 +20,34 @@ type streamingModel struct {
 	chunks []string // 按顺序投递的 chunk content
 }
 
+func TestStreamTextBlocksReachEventsAndFinal(t *testing.T) {
+	reader, send := schema.NewStreamReader[*schema.Message](2)
+	for _, s := range []string{"合", "作"} {
+		send(&schema.Message{Role: schema.RoleAssistant, ReasoningContent: "内部推理",
+			ContentBlocks: []*schema.ContentBlock{{Type: "text", Text: &schema.TextContentBlock{Text: s}}}})
+	}
+	schema.CloseSend(reader)
+	h := &chunkCaptureHooks{}
+	ag := agent_v2.NewBasicAgent(agent_v2.WithName("blocks"), agent_v2.WithModel(&streamProbeModel{reader: reader}))
+	events, err := ag.Run(context.Background(), nil, schema.UserMessage("go"), agent_v2.WithOrchHooks(h))
+	if err != nil {
+		t.Fatal(err)
+	}
+	final := agent_v2.FinalMessage(events)
+	if final == nil || final.Content != "合作" || final.ReasoningContent != "内部推理内部推理" {
+		t.Fatalf("聚合消息的可见文本和推理应各自保留，实际为 %+v", final)
+	}
+	var deltas []string
+	for _, e := range h.events {
+		if e.Type == "chunk" {
+			deltas = append(deltas, e.Content)
+		}
+	}
+	if len(deltas) != 2 || deltas[0] != "合" || deltas[1] != "作" {
+		t.Fatalf("实时文本分片应按到达顺序输出，实际为 %q", deltas)
+	}
+}
+
 func (m *streamingModel) Generate(_ context.Context, _ []*schema.Message, _ ...model.Option) (*schema.Message, error) {
 	// 流模式专用 stub——caller 不应调 Generate（除非 Stream 失败 fallback）
 	full := ""

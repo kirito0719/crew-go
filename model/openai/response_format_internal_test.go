@@ -122,3 +122,33 @@ func marshalField(t *testing.T, req *openaiRequest, name string) map[string]any 
 	}
 	return m
 }
+
+// 按有效请求模型选择 Chat Completions 的输出预算字段，保持第三方兼容网关的旧字段。
+func TestChatCompletionTokenLimit(t *testing.T) {
+	for _, tc := range []struct{ name, override, key string }{
+		{"qwen3", "", "max_tokens"},
+		{"qwen3", "o3", "max_completion_tokens"},
+		{"o4-mini", "", "max_completion_tokens"},
+		{"openai/gpt-5.1", "", "max_completion_tokens"},
+		{"gpt-6.2-astra", "deepseek-reasoner", "max_tokens"},
+	} {
+		client := NewClient("k", tc.name, WithBaseURL("https://gateway.example/v1"))
+		req, err := client.buildRequest(nil, model.Apply(model.WithMaxTokens(128), model.WithModel(tc.override)), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := json.Marshal(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wire map[string]any
+		if err := json.Unmarshal(b, &wire); err != nil {
+			t.Fatal(err)
+		}
+		_, old := wire["max_tokens"]
+		_, current := wire["max_completion_tokens"]
+		if old == current || wire[tc.key] != float64(128) {
+			t.Errorf("%s/%s 预算字段错误：%s", tc.name, tc.override, b)
+		}
+	}
+}

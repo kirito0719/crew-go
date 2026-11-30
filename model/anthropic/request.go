@@ -25,6 +25,7 @@ type wireRequest struct {
 	params         anthropic.BetaMessageNewParams
 	body           []byte
 	compactedStart *schema.Message
+	syntheticUser  bool
 }
 
 func (r *wireRequest) options() []option.RequestOption {
@@ -51,6 +52,11 @@ func (c *Client) buildRequest(ctx context.Context, messages []*schema.Message, o
 	system, msgs, compactedStart, err := convertMessages(ctx, messages, c.compaction != nil)
 	if err != nil {
 		return nil, err
+	}
+	// 先丢弃空块并裁剪前缀，再检查是否意外形成了 assistant 预填。
+	syntheticUser := len(msgs) == 0 || msgs[len(msgs)-1].Role == anthropic.BetaMessageParamRoleAssistant
+	if syntheticUser {
+		msgs = append(msgs, syntheticUserTurn())
 	}
 	params := anthropic.BetaMessageNewParams{
 		Model:     anthropic.Model(modelName),
@@ -162,7 +168,7 @@ func (c *Client) buildRequest(ctx context.Context, messages []*schema.Message, o
 	}
 	params.Betas = dedupeBetas(append(betas, c.betas...))
 
-	req := &wireRequest{params: params, compactedStart: compactedStart}
+	req := &wireRequest{params: params, compactedStart: compactedStart, syntheticUser: syntheticUser}
 	if len(patches) > 0 {
 		body, err := json.Marshal(params)
 		if err != nil {
@@ -179,6 +185,7 @@ func (c *Client) buildRequest(ctx context.Context, messages []*schema.Message, o
 	_, callOverride := o.ExtraBody["messages"]
 	if defaultOverride || callOverride || c.customSDKOptions {
 		req.compactedStart = nil
+		req.syntheticUser = false
 	}
 	return req, nil
 }
@@ -226,7 +233,7 @@ func convertMessages(ctx context.Context, in []*schema.Message, useCompaction bo
 		if m.Role != schema.RoleSystem {
 			break
 		}
-		if text := messageText(m); strings.TrimSpace(text) != "" {
+		if text := schema.MessageText(m); strings.TrimSpace(text) != "" {
 			system = append(system, anthropic.BetaTextBlockParam{Text: text})
 		}
 	}
@@ -241,6 +248,10 @@ func convertMessages(ctx context.Context, in []*schema.Message, useCompaction bo
 		role, blocks, err := convertMessage(ctx, m)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("anthropic: message %d (%s): %w", i, m.Role, err)
+		}
+		// 响应记录了产生签名时实际补入的末轮。进历史后同样拼回该前缀。
+		if synthetic, _ := m.Annotations[syntheticUserAnnotation].(bool); synthetic && role == anthropic.BetaMessageParamRoleAssistant {
+			out = append(out, syntheticUserTurn())
 		}
 		if len(blocks) == 0 {
 			continue
@@ -266,6 +277,12 @@ func convertMessages(ctx context.Context, in []*schema.Message, useCompaction bo
 	return system, out, compactedStart, nil
 }
 
+func syntheticUserTurn() anthropic.BetaMessageParam {
+	// 此文本属于已落盘响应的签名前缀，变更时须同步升级标记版本。
+	const prompt = "Continue following the instructions in this conversation."
+	return anthropic.BetaMessageParam{Role: anthropic.BetaMessageParamRoleUser, Content: []anthropic.BetaContentBlockParamUnion{textBlock(prompt)}}
+}
+
 // convertMessage 转一条非前言的消息，返回它在 API 里的角色与内容块。
 func convertMessage(ctx context.Context, m *schema.Message) (anthropic.BetaMessageParamRole, []anthropic.BetaContentBlockParamUnion, error) {
 	switch m.Role {
@@ -277,7 +294,7 @@ func convertMessage(ctx context.Context, m *schema.Message) (anthropic.BetaMessa
 		return anthropic.BetaMessageParamRoleUser, blocks, err
 	case schema.RoleSystem:
 		var blocks []anthropic.BetaContentBlockParamUnion
-		if text := messageText(m); strings.TrimSpace(text) != "" {
+		if text := schema.MessageText(m); strings.TrimSpace(text) != "" {
 			blocks = append(blocks, textBlock("<system-reminder>\n"+text+"\n</system-reminder>"))
 		}
 		return anthropic.BetaMessageParamRoleUser, blocks, nil
@@ -286,20 +303,6 @@ func convertMessage(ctx context.Context, m *schema.Message) (anthropic.BetaMessa
 	default:
 		return "", nil, fmt.Errorf("unsupported role %q", m.Role)
 	}
-}
-
-// messageText 取消息的文本：Content，为空时退到文本块按序拼接（以换行分隔）。
-func messageText(m *schema.Message) string {
-	if m.Content != "" {
-		return m.Content
-	}
-	var parts []string
-	for _, cb := range m.ContentBlocks {
-		if cb != nil && cb.Text != nil && cb.Text.Text != "" {
-			parts = append(parts, cb.Text.Text)
-		}
-	}
-	return strings.Join(parts, "\n")
 }
 
 // userBlocks 转 user 消息：Content 在前，内容块按原序在后。
@@ -328,7 +331,7 @@ func userBlocks(m *schema.Message) ([]anthropic.BetaContentBlockParamUnion, erro
 func userContentBlock(cb *schema.ContentBlock) (anthropic.BetaContentBlockParamUnion, bool, error) {
 	var zero anthropic.BetaContentBlockParamUnion
 	switch {
-	case cb.Text != nil:
+	case schema.IsTextBlock(cb):
 		if strings.TrimSpace(cb.Text.Text) == "" {
 			return zero, false, nil
 		}
@@ -404,6 +407,9 @@ func fileBlock(f *schema.FileData, mediaType string) (anthropic.BetaContentBlock
 			OfBase64: &anthropic.BetaBase64PDFSourceParam{Data: f.FileData},
 		}}), nil
 	case mediaType == "application/pdf" && f.URL != "":
+		if !strings.HasPrefix(f.URL, "https://") && !strings.HasPrefix(f.URL, "http://") {
+			return zero, errors.New("pdf URL must use http or https; supply other sources as base64 file data")
+		}
 		return title(&anthropic.BetaRequestDocumentBlockParam{Source: anthropic.BetaRequestDocumentBlockSourceUnionParam{
 			OfURL: &anthropic.BetaURLPDFSourceParam{URL: f.URL},
 		}}), nil
@@ -473,9 +479,10 @@ func toolResultBlock(tr *schema.ToolresultContentBlock, text string) anthropic.B
 //   - 有快照但被改过（钩子改写、业务替换）：见 [mergeEdited]，按快照的块序合并现在的内容。
 //   - 没有快照（别的 provider 产生的、业务构造的）：文本在前，工具调用随后。
 func assistantBlocks(ctx context.Context, m *schema.Message) []anthropic.BetaContentBlockParamUnion {
+	text := schema.MessageText(m)
 	calls := schema.GetToolCalls(m)
 	snap, hasSnap := decodeReplay(m)
-	if hasSnap && snap.Digest == replayDigest(m.Content, calls) {
+	if hasSnap && snap.Digest == replayDigest(text, calls) {
 		blocks := make([]anthropic.BetaContentBlockParamUnion, 0, len(snap.Content))
 		for _, raw := range snap.Content {
 			blocks = append(blocks, param.Override[anthropic.BetaContentBlockParamUnion](raw))
@@ -485,11 +492,11 @@ func assistantBlocks(ctx context.Context, m *schema.Message) []anthropic.BetaCon
 	if hasSnap {
 		slog.DebugContext(ctx, "anthropic: assistant message changed after it was returned, merged into its original block order",
 			logKeyProvider, ProviderName)
-		return mergeEdited(m, snap, calls)
+		return mergeEdited(text, snap, calls)
 	}
 	var blocks []anthropic.BetaContentBlockParamUnion
-	if strings.TrimSpace(m.Content) != "" {
-		blocks = append(blocks, textBlock(m.Content))
+	if strings.TrimSpace(text) != "" {
+		blocks = append(blocks, textBlock(text))
 	}
 	for _, tc := range calls {
 		blocks = append(blocks, toolUseBlock(tc))
@@ -506,14 +513,14 @@ func assistantBlocks(ctx context.Context, m *schema.Message) []anthropic.BetaCon
 // 为什么不把 thinking 归拢到最前：每个 thinking 块绑定的前缀里有它前面的块。按原序合并时，排在第一处
 // 改动之前的 thinking 块前缀不变、照样有效；排在改动之后的（比如两个工具调用之间的进度说明）前缀变了，
 // 按 prefix_mismatch_behavior 处理。归拢的话，连排在文本之后、改动之前的 thinking 块前缀也变了。
-func mergeEdited(m *schema.Message, snap replayEnvelope, calls []schema.ToolCall) []anthropic.BetaContentBlockParamUnion {
-	textSame := snap.TextDigest != "" && snap.TextDigest == replayDigest(m.Content, nil)
+func mergeEdited(text string, snap replayEnvelope, calls []schema.ToolCall) []anthropic.BetaContentBlockParamUnion {
+	textSame := snap.TextDigest != "" && snap.TextDigest == replayDigest(text, nil)
 	current := make(map[string]schema.ToolCall, len(calls))
 	for _, tc := range calls {
 		current[tc.ID] = tc
 	}
 	used := make(map[string]bool, len(calls))
-	hasText := strings.TrimSpace(m.Content) != ""
+	hasText := strings.TrimSpace(text) != ""
 	placedText := false
 	out := make([]anthropic.BetaContentBlockParamUnion, 0, len(snap.Content)+1)
 	for _, raw := range snap.Content {
@@ -525,7 +532,7 @@ func mergeEdited(m *schema.Message, snap replayEnvelope, calls []schema.ToolCall
 				continue
 			}
 			if !placedText && hasText {
-				out = append(out, textBlock(m.Content))
+				out = append(out, textBlock(text))
 			}
 			placedText = true
 		case "tool_use":
@@ -544,7 +551,7 @@ func mergeEdited(m *schema.Message, snap replayEnvelope, calls []schema.ToolCall
 		}
 	}
 	if !textSame && !placedText && hasText {
-		out = append(out, textBlock(m.Content))
+		out = append(out, textBlock(text))
 	}
 	for _, tc := range calls {
 		if !used[tc.ID] {

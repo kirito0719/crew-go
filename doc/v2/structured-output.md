@@ -214,6 +214,7 @@ func normalizeStrictSchema(s map[string]any) (normalized map[string]any, strictC
 3. `oneOf` → `anyOf`；strip `title/$schema/discriminator`；strict 模式删 `default`。
 4. 根必 object：根是 array 时 `strictCompatible=false`。
 5. **2 档规范化器**(per-provider 差异在这)：strict 档(OpenAI/xAI 共用，上述全套)+ inline-defs 档(qwen/deepseek，只内联 `$defs` 不强制 required)。**第一版 2 档够，不做 Google 方言**(打不到 Gemini)。
+6. 两档均内联可展开的顶层 `$defs` / `definitions`。遇到递归引用时保留引用及其对应的根定义，严格档对保留的对象定义同样填写 `required` 和 `additionalProperties`。
 
 **注意**：crew-go 用手写 `map[string]any`(不像 Python 有 Pydantic 帮生成合规结构)，所以**必须做完整规范化，不能学 LangChain 偷懒只设 `additionalProperties:false`**——这是手写 schema 路线的必然代价。规范化器做成纯函数 → forced-tool(strict tool)和 response_format 两路径复用 + 可单测(喂畸形 schema 断言输出)。
 

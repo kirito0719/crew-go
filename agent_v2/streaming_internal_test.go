@@ -2,11 +2,14 @@ package agent_v2
 
 import (
 	"context"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"crew-go/internal/streamdelta"
 	"crew-go/model"
 	"crew-go/schema"
+	"crew-go/tool"
 )
 
 // 内部 white-box 测试——直接验 streamOrGenerate 而非走完整 BasicAgent.Run
@@ -186,4 +189,46 @@ func TestStreamOrGenerate_MultipleToolCallsByID(t *testing.T) {
 	if calls[1].ID != "tc_b" || calls[1].Function.Arguments != `{"y":2}` {
 		t.Fatalf("tc_b args wrong: %+v", calls[1])
 	}
+}
+
+// 没有索引或 ID 的参数续片只能接到唯一未完成的调用；并行时不能猜归属。
+func TestStreamAnonymousToolArguments(t *testing.T) {
+	chunk := func(id, name, args string) *schema.Message {
+		return schema.AssistantToolCallMessage([]schema.ToolCall{{ID: id, Function: schema.FunctionCall{Name: name, Arguments: args}}})
+	}
+	t.Run("unique", func(t *testing.T) {
+		for _, earlier := range []bool{false, true} {
+			var chunks []*schema.Message
+			if earlier {
+				chunks = append(chunks, chunk("first", "search", `{"q":"first"}`))
+			}
+			chunks = append(chunks, chunk("last", "search", `{"q":`), chunk("", "", `"last"}`))
+			out, err := streamOrGenerate(t.Context(), &incrModel{chunks: chunks}, nil, "a", "r", nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			calls := schema.GetToolCalls(out)
+			if len(calls) != len(chunks)-1 || calls[len(calls)-1].Function.Arguments != `{"q":"last"}` || calls[len(calls)-1].ID != "last" {
+				t.Fatalf("归并结果 %+v", calls)
+			}
+		}
+	})
+	t.Run("ambiguous", func(t *testing.T) {
+		chunks := []*schema.Message{
+			chunk("ready", "write", `{"v":"即将写入"}`), chunk("a", "write", `{"v":`), chunk("b", "write", `{"v":`), chunk("", "", `"x"}`),
+			{Metadata: &schema.MessageMetadata{Usage: &schema.MessageUsage{OutputTokens: 7}}},
+		}
+		var runs atomic.Int32
+		tk := tool.NewToolkit()
+		tk.Register(tool.NewFuncTool("write", "写入", nil, func(context.Context, map[string]any) (*tool.Result, error) {
+			runs.Add(1)
+			return tool.Success("ok"), nil
+		}))
+		agent := NewBasicAgent(WithName("writer"), WithModel(&incrModel{chunks: chunks}), WithToolkit(tk), WithMaxRounds(2))
+		_, err := agent.Run(t.Context(), NewRunSession(), schema.UserMessage("写入"))
+		usage := model.UsageFromError(err)
+		if err == nil || !strings.Contains(err.Error(), "anonymous tool argument") || runs.Load() != 0 || usage == nil || usage.Usage.OutputTokens != 7 {
+			t.Fatalf("err=%v 工具执行=%d usage=%+v", err, runs.Load(), usage)
+		}
+	})
 }

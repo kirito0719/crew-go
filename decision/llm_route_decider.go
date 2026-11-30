@@ -47,7 +47,7 @@ func NewLLMRouteDecider(m model.ChatModel, calibrate func(LLMRouteSample) (float
 		}
 	}
 	return func(ctx context.Context, req agent_v2.RouteRequest) (agent_v2.RouteDecision, error) {
-		input := req.Input.GetContent()
+		input := schema.MessageText(req.Input)
 		if strings.TrimSpace(input) == "" || len(req.Candidates) == 0 || len(req.Candidates) > len(routeLabels) {
 			return agent_v2.RouteDecision{}, nil
 		}
@@ -102,7 +102,7 @@ func llmRouteEvidence(reply *schema.Message, choices []agent_v2.RoutingChoice) (
 		return "", 0, false
 	}
 	token := md.Logprobs[0]
-	if token == nil || token.Logprob == nil || token.TokenText != reply.Content {
+	if token == nil || token.Logprob == nil || token.TokenText != schema.MessageText(reply) {
 		return "", 0, false
 	}
 	if len(token.Bytes) != 0 && !slices.EqualFunc(token.Bytes, []byte(token.TokenText), func(wire int32, expected byte) bool {

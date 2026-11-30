@@ -39,6 +39,9 @@ const (
 // replayVersion 是 [AssistantContentAnnotation] 的格式版本：读到别的版本时按「没有快照」处理。
 const replayVersion = 1
 
+// syntheticUserAnnotation 标记这条响应前由适配器补入过固定的 user 提示，供签名前缀回放。
+const syntheticUserAnnotation = "anthropic.synthetic_user"
+
 // replayEnvelope 是 [AssistantContentAnnotation] 的值解出来的样子。
 type replayEnvelope struct {
 	V int `json:"v"`

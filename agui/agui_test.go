@@ -616,6 +616,29 @@ type generateOnlyModel struct {
 	answer string
 }
 
+type blockReplyModel struct{ generateOnlyModel }
+
+func (*blockReplyModel) Generate(context.Context, []*schema.Message, ...model.Option) (*schema.Message, error) {
+	return &schema.Message{Role: schema.RoleAssistant, ReasoningContent: "内部推理",
+		ContentBlocks: []*schema.ContentBlock{{Type: "text", Text: &schema.TextContentBlock{Text: "可见答复"}}}}, nil
+}
+
+func TestHandlerSendsNonStreamingTextBlocks(t *testing.T) {
+	h := ownedHandler(func(hooks hook.Hooks) agent_v2.Agent {
+		return agent_v2.NewBasicAgent(agent_v2.WithName("blocks"), agent_v2.WithModel(&blockReplyModel{}), agent_v2.WithHooks(hooks))
+	})
+	events := parseSSE(postAGUI(h, `{"threadId":"thread","runId":"run","messages":[{"role":"user","content":"go"}]}`).Body.String())
+	var text []any
+	for _, event := range events {
+		if event["type"] == "TEXT_MESSAGE_CONTENT" {
+			text = append(text, event["delta"])
+		}
+	}
+	if len(text) != 1 || text[0] != "可见答复" {
+		t.Fatalf("前端收到文本 %q", text)
+	}
+}
+
 func (m *generateOnlyModel) Generate(_ context.Context, _ []*schema.Message, _ ...model.Option) (*schema.Message, error) {
 	return schema.AssistantMessage(m.answer), nil
 }

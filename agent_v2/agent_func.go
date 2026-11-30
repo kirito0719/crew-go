@@ -40,10 +40,7 @@ func NewAgentFunc(name, description string, fn func(context.Context, string) (st
 		WithGraphAgentName(name),
 		WithGraphAgentDescription(description),
 		WithGraphInputWriter(func(input *schema.Message) []compose_v2.ChannelWrite {
-			var text string
-			if input != nil {
-				text = input.Content
-			}
+			text := schema.MessageText(input)
 			return []compose_v2.ChannelWrite{compose_v2.Write(in, text)}
 		}),
 		WithGraphOutputReader(func(channels compose_v2.Channels) *schema.Message {

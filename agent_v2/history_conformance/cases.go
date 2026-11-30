@@ -2,11 +2,14 @@ package history_conformance
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"math/big"
 	"sort"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"crew-go/agent_v2"
@@ -299,14 +302,19 @@ func testEmptyAppend(t *testing.T, factory HistoryStoreFactory) {
 func testLoadSnapshotIsolation(t *testing.T, factory HistoryStoreFactory) {
 	hs := factory()
 
-	mustAppend(t, hs, convA,
-		schema.UserMessage("原始-1"),
-		schema.UserMessage("原始-2"))
+	first := schema.ToolResultMessage("tool-id", "原始-1")
+	first.Annotations = map[string]any{"tag": map[string]any{"state": "committed"}, agent_v2.HistoryAgentAnnotation: "worker"}
+	mustAppend(t, hs, convA, first, schema.UserMessage("原始-2"))
+	first.ContentBlocks[0].Toolresult.ToolCallId = "source-changed"
+	first.Annotations[agent_v2.HistoryAgentAnnotation] = "changed-owner"
+	first.Annotations["tag"].(map[string]any)["state"] = "source-changed"
 
 	got := mustLoad(t, hs, convA)
 	if len(got) != 2 {
 		t.Fatalf("Load 返 %d 条, want 2", len(got))
 	}
+	got[0].ContentBlocks[0].Toolresult.Content = "reader-changed"
+	got[0].Annotations["tag"].(map[string]any)["state"] = "reader-changed"
 	got[0] = schema.UserMessage("被调用方改掉了")
 	got = append(got, schema.UserMessage("被调用方追加的")) //nolint:staticcheck // 故意污染
 	_ = got
@@ -316,6 +324,17 @@ func testLoadSnapshotIsolation(t *testing.T, factory HistoryStoreFactory) {
 		t.Fatalf("调用方改动返回值后再 Load 返 %d 条, want 2 —— "+
 			"Load 应返快照而非内部引用\n%s", len(again), dump(again))
 	}
+	filtered, err := hs.Load(t.Context(), convA, agent_v2.HistoryQuery{Agent: "worker"})
+	if err != nil || len(filtered.Messages) != 1 {
+		t.Fatalf("原归属的索引与读取不一致，消息 %v，错误 %v", filtered.Messages, err)
+	}
+	m := filtered.Messages[0]
+	m.Content = "filter-reader-changed"
+	if schema.GetToolResultID(m) != "tool-id" || m.ContentBlocks[0].Toolresult.Content != "原始-1" ||
+		m.Annotations["tag"].(map[string]any)["state"] != "committed" {
+		t.Fatalf("保存的工具调用或嵌套标注被改写：%+v", m)
+	}
+	again = mustLoad(t, hs, convA)
 	if again[0].Content != "原始-1" {
 		t.Errorf("再次 Load [0] = %q, want %q —— 调用方的改动漏进了存储",
 			again[0].Content, "原始-1")
@@ -583,5 +602,49 @@ func testLongKeys(t *testing.T, factory HistoryStoreFactory) {
 				})
 			}
 		})
+	}
+}
+
+// 普通业务对象可以带标准库的时间和任意精度数值，SQL 会以 JSON 还原，内存实现也应固定写入时刻的值。
+func testTypedAnnotationSnapshot(t *testing.T, factory HistoryStoreFactory) {
+	type sample struct {
+		State string
+		At    time.Time
+		Count *big.Int
+	}
+	originalTime := time.Unix(1, 0).UTC()
+	original := &sample{"committed", originalTime, big.NewInt(14)}
+	msg := schema.UserMessage("记录")
+	msg.Annotations = map[string]any{"sample": original}
+	hs := factory()
+	mustAppend(t, hs, convA, msg)
+	original.State = "changed-source"
+	original.At = time.Time{}
+	original.Count.SetInt64(99)
+	for i := range 2 {
+		got := mustLoad(t, hs, convA)
+		if len(got) != 1 {
+			t.Fatalf("应有一条历史，实际 %d", len(got))
+		}
+		value := got[0].Annotations["sample"]
+		b, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var decoded sample
+		if err := json.Unmarshal(b, &decoded); err != nil {
+			t.Fatal(err)
+		}
+		if decoded.State != "committed" || !decoded.At.Equal(originalTime) || decoded.Count == nil || decoded.Count.Cmp(big.NewInt(14)) != 0 {
+			t.Errorf("第 %d 次读取的快照变了: %s", i+1, b)
+		}
+		switch v := value.(type) {
+		case *sample:
+			v.State = "changed-reader"
+			v.Count.SetInt64(77)
+		case map[string]any:
+			v["State"] = "changed-reader"
+			v["Count"] = 77
+		}
 	}
 }

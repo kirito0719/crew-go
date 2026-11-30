@@ -173,10 +173,12 @@ func TestAskUserTool_SecondCallWithResumeContextReturnsAnswer(t *testing.T) {
 
 	// Run 2: Resume with answer——按 framework 自动填的 InterruptID 精确配对（不用 sentinel）
 	cm2 := compose_v2.NewChannelManager()
+	answer := schema.UserMessage("")
+	answer.ContentBlocks = []*schema.ContentBlock{{Text: &schema.TextContentBlock{Text: "user_answered_yes"}}}
 	err = compose_v2.Run(ctx, graph, cm2,
 		compose_v2.WithCheckpointer(cper),
 		compose_v2.WithSessionID("sid_ask"),
-		compose_v2.WithResumeAnswers(map[string]*schema.Message{ie.Query.InterruptID: schema.UserMessage("user_answered_yes")}),
+		compose_v2.WithResumeAnswers(map[string]*schema.Message{ie.Query.InterruptID: answer}),
 	)
 	if err != nil {
 		t.Fatalf("Run 2 should succeed, got %v", err)

@@ -1,9 +1,12 @@
 package agent_v2
 
 import (
+	"io"
+	"math/big"
 	"reflect"
 	"slices"
 	"sync"
+	"time"
 
 	"crew-go/hook"
 	"crew-go/schema"
@@ -139,6 +142,15 @@ func cloneMessageList(msgs []*schema.Message) []*schema.Message {
 	return view
 }
 
+// historyMessageSnapshot 固定消息的数据内容，包括标注里指向普通数据的指针。
+// 带未知私有状态的对象和进程内资源（连接、锁、回调等）保留身份。
+func historyMessageSnapshot(m *schema.Message) *schema.Message {
+	if m == nil || m.ContentBlocks == nil && m.Metadata == nil && m.Annotations == nil {
+		return clonePtr(m)
+	}
+	return cloneValue(reflect.ValueOf(m), &cloneMemo{copyPointers: true}).Interface().(*schema.Message)
+}
+
 func cloneContentBlock(b *schema.ContentBlock) *schema.ContentBlock {
 	if b == nil {
 		return nil
@@ -240,7 +252,7 @@ func cloneValue(v reflect.Value, memo *cloneMemo) reflect.Value {
 		return out
 	case reflect.Pointer:
 		if !memo.copyPointers || v.IsNil() || v.Type().Implements(reflect.TypeFor[sync.Locker]()) ||
-			!plainPointerTarget(v.Type().Elem()) {
+			v.Type().Implements(reflect.TypeFor[io.Closer]()) || !plainPointerTarget(v.Type().Elem()) {
 			return v
 		}
 		key := cloneKey{typ: v.Type(), ptr: v.Pointer()}
@@ -298,6 +310,11 @@ func cloneValue(v reflect.Value, memo *cloneMemo) reflect.Value {
 		}
 		return c
 	case reflect.Struct:
+		if memo.copyPointers {
+			if copyValue := snapshotValueCopiers[v.Type()]; copyValue != nil {
+				return copyValue(v)
+			}
+		}
 		c := reflect.New(v.Type()).Elem()
 		c.Set(v)
 		cloneExportedFields(c, v, memo)
@@ -307,13 +324,37 @@ func cloneValue(v reflect.Value, memo *cloneMemo) reflect.Value {
 	return v
 }
 
+// 这些标准库类型的私有字段是数据表示。时间可按值复制，大数需要独立的底层字长数组。
+// 按具体类型选择复制方法，避免执行标注里业务对象的序列化方法。
+var snapshotValueCopiers = map[reflect.Type]func(reflect.Value) reflect.Value{
+	reflect.TypeFor[time.Time](): func(v reflect.Value) reflect.Value { return v },
+	reflect.TypeFor[big.Int](): func(v reflect.Value) reflect.Value {
+		n := v.Interface().(big.Int)
+		return reflect.ValueOf(*new(big.Int).Set(&n))
+	},
+	reflect.TypeFor[big.Rat](): func(v reflect.Value) reflect.Value {
+		n := v.Interface().(big.Rat)
+		return reflect.ValueOf(*new(big.Rat).Set(&n))
+	},
+	reflect.TypeFor[big.Float](): func(v reflect.Value) reflect.Value {
+		n := v.Interface().(big.Float)
+		return reflect.ValueOf(*new(big.Float).Copy(&n))
+	},
+}
+
 // plainPointerTarget 排除含私有值状态的数据载体，避免复制锁、连接和其他不透明句柄。
 // 字段里的引用由 cloneValue 逐个判定。数组和结构体字段会随值拷贝，需要在拷贝前核对。
 func plainPointerTarget(t reflect.Type) bool {
 	switch t.Kind() {
+	case reflect.Chan, reflect.Func, reflect.UnsafePointer:
+		// 拥有回调或通信端的对象（如 HTTP 客户端）也可能全是导出字段。
+		return false
 	case reflect.Array:
 		return plainPointerTarget(t.Elem())
 	case reflect.Struct:
+		if snapshotValueCopiers[t] != nil {
+			return true
+		}
 		for i := range t.NumField() {
 			f := t.Field(i)
 			if !f.IsExported() || !plainPointerTarget(f.Type) {

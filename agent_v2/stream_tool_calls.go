@@ -1,6 +1,9 @@
 package agent_v2
 
 import (
+	"encoding/json"
+	"errors"
+
 	"crew-go/internal/streamdelta"
 	"crew-go/schema"
 )
@@ -12,7 +15,7 @@ type streamedToolCalls struct {
 	byID         map[string][]int
 }
 
-func (a *streamedToolCalls) add(chunk *schema.Message) {
+func (a *streamedToolCalls) add(chunk *schema.Message) error {
 	indices, _ := chunk.Annotations[streamdelta.ToolCallIndices].(map[int]int)
 	used := make(map[int]bool, len(chunk.ContentBlocks))
 	for _, index := range indices {
@@ -41,6 +44,14 @@ func (a *streamedToolCalls) add(chunk *schema.Message) {
 					break
 				}
 			}
+		} else if delta.Name == "" {
+			if delta.Arguments == "" {
+				continue
+			}
+			slot, found = a.anonymousSlot()
+			if !found {
+				return errors.New("anonymous tool argument fragment has no unique pending call")
+			}
 		}
 		if !found {
 			slot = len(a.blocks)
@@ -67,6 +78,26 @@ func (a *streamedToolCalls) add(chunk *schema.Message) {
 		}
 		call.Arguments += delta.Arguments
 	}
+	return nil
+}
+
+// anonymousSlot 找出无索引、ID 和名称的参数续片唯一可能属于的调用。完整对象已经闭合，
+// 非空参数不能再续在其后；多个调用同时未闭合时，猜最近一次会把参数送给错误的工具。
+func (a *streamedToolCalls) anonymousSlot() (int, bool) {
+	if len(a.blocks) == 1 {
+		return 0, true
+	}
+	slot := -1
+	for i, b := range a.blocks {
+		if json.Valid([]byte(b.Toolcall.Arguments)) {
+			continue
+		}
+		if slot >= 0 {
+			return 0, false
+		}
+		slot = i
+	}
+	return slot, slot >= 0
 }
 
 // unindexedSlot 匹配稍后才补索引的片段，候选唯一时才沿用原调用。

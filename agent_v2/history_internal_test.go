@@ -1021,3 +1021,25 @@ func TestStampHistoryAgent_StripsCallerAnnotation(t *testing.T) {
 		t.Errorf("改到了原消息的标注")
 	}
 }
+
+func TestHistoryWriter_QueuedMessageSnapshot(t *testing.T) {
+	st := &recordingHistoryStore{}
+	ctx, stop := newTestHistoryCtx(t, st, "snapshot")
+	msg := schema.ToolResultMessage("call", "已完成")
+	msg.Annotations = map[string]any{"labels": []string{"已提交"}}
+
+	st.mu.Lock()
+	recordHistory(ctx, "owner", "agent", []*schema.Message{msg})
+	msg.ContentBlocks[0].Toolresult.Content = "改写"
+	msg.Annotations["labels"].([]string)[0] = "改写"
+	st.mu.Unlock()
+	stop()
+
+	if len(st.batches) != 1 || len(st.batches[0]) != 1 {
+		t.Fatalf("写入批次不符：%v", st.batches)
+	}
+	saved := st.batches[0][0]
+	if saved.ContentBlocks[0].Toolresult.Content != "已完成" || saved.Annotations["labels"].([]string)[0] != "已提交" {
+		t.Fatalf("后端收到的历史与入队时不同：%+v", saved)
+	}
+}

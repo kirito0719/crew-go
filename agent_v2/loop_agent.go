@@ -187,7 +187,7 @@ func (l *LoopAgent) Run(ctx context.Context, session *RunSession, input *schema.
 	if err := rejectCompositeOverride(cfg.overrides()); err != nil {
 		return nil, err
 	}
-	startOffset := len(session.Events())
+	startOffset := session.eventCount()
 	hooks := l.hooks
 	if isFrameworkNil(hooks) {
 		hooks = hook.NoOpHooks{}
@@ -281,7 +281,7 @@ func (l *LoopAgent) Resume(ctx context.Context, sessionID string, opts ...Resume
 		return nil, fmt.Errorf("loop agent %q: ResumeActionReplan not supported (no plan node; only PlanAgent / BasicAgent / GraphAgent accept Replan)", l.Name())
 	}
 
-	startOffset := len(session.Events())
+	startOffset := session.eventCount()
 	// audit³ D1 fix: OnAgentStart Resume top-level fire (跟 PlanAgent 对齐)
 	agentInResume := &hook.AgentInput{}
 	ctx = enterGraphResumeTask(ctx, session)

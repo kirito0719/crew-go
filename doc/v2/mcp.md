@@ -29,6 +29,8 @@
 
 ## 3. 用法
 
+`WithHTTPHeader` 按 HTTP 请求头名称设置固定值。同名选项忽略大小写，最后一次设置生效。协商出的会话 ID 和协议版本由客户端按当前会话填写。[请求头回归](../../mcp/http_header_internal_test.go)
+
 ```go
 hub := mcp.NewHub(
     mcp.WithPartialStart(),                         // 个别 server 连不上不让 Start 失败

@@ -319,13 +319,14 @@ func callSkillRouterLLM(ctx context.Context, input string, candidates []skill.Sk
 		slog.WarnContext(ctx, "skill router: LLM call failed (non-control-flow), falling back", "err", err)
 		return "", "", nil
 	}
-	if out == nil || out.Content == "" {
+	text := schema.MessageText(out)
+	if text == "" {
 		slog.WarnContext(ctx, "skill router: LLM returned empty response")
 		return "", "", nil
 	}
-	chosen, why := parseRouterDecision(out.Content)
+	chosen, why := parseRouterDecision(text)
 	if chosen == "" {
-		slog.WarnContext(ctx, "skill router: LLM output unparseable", "content", out.Content)
+		slog.WarnContext(ctx, "skill router: LLM output unparseable", "content", text)
 	}
 	return chosen, why, nil
 }

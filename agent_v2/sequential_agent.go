@@ -215,7 +215,7 @@ func (s *SequentialAgent) Run(ctx context.Context, session *RunSession, input *s
 	if err := rejectCompositeOverride(cfg.overrides()); err != nil {
 		return nil, err
 	}
-	startOffset := len(session.Events())
+	startOffset := session.eventCount()
 	hooks := s.hooks
 	if isFrameworkNil(hooks) {
 		hooks = hook.NoOpHooks{}
@@ -318,7 +318,7 @@ func (s *SequentialAgent) Resume(ctx context.Context, sessionID string, opts ...
 		return nil, fmt.Errorf("sequential agent %q: ResumeActionReplan not supported (no plan node; only PlanAgent / BasicAgent / GraphAgent accept Replan)", s.Name())
 	}
 
-	startOffset := len(session.Events())
+	startOffset := session.eventCount()
 	// **audit⁴ C HIGH-1 fix**: Resume 也 fire OnAgentStart 与 Run 协议对称
 	// (跟 PlanAgent / GraphAgent / 6 编排 Resume 同款). Run 抛 Interrupt 时
 	// Run defer OnAgentEnd; Resume 入口再 fire OnAgentStart + defer OnAgentEnd —

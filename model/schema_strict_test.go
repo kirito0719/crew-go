@@ -196,20 +196,27 @@ func TestNormalize_InlineRef(t *testing.T) {
 	}
 }
 
-// TestNormalize_CyclicRef 验循环 $ref → strict 判 incompatible（无法内联）。
+// 同一棵树经 forced tool 和原生 strict 两条路径发送后，递归引用仍解析到正确的定义。
 func TestNormalize_CyclicRef(t *testing.T) {
+	const ref = "#/$defs/Loop"
 	in := map[string]any{
-		"type":       "object",
-		"properties": map[string]any{"self": map[string]any{"$ref": "#/$defs/Loop"}},
-		"$defs": map[string]any{
-			"Loop": map[string]any{
-				"type":       "object",
-				"properties": map[string]any{"next": map[string]any{"$ref": "#/$defs/Loop"}},
-			},
-		},
+		"$ref": ref,
+		"$defs": map[string]any{"Loop": map[string]any{
+			"type": "object", "properties": map[string]any{"next": map[string]any{"$ref": ref}},
+		}},
 	}
-	if _, compat := model.NormalizeJSONSchema(in, model.ProfileStrict); compat {
-		t.Error("循环 $ref 应 strictCompatible=false")
+	for _, profile := range []model.SchemaProfile{model.ProfileStrict, model.ProfileInlineDefs} {
+		out, compat := model.NormalizeJSONSchema(in, profile)
+		defs, _ := out["$defs"].(map[string]any)
+		loop, _ := defs["Loop"].(map[string]any)
+		properties, _ := loop["properties"].(map[string]any)
+		next, _ := properties["next"].(map[string]any)
+		if !compat || out["type"] != "object" || next["$ref"] != ref {
+			t.Fatalf("profile=%d 的递归定义无法解析，schema=%#v compatible=%t", profile, out, compat)
+		}
+		if profile == model.ProfileStrict && loop["additionalProperties"] != false {
+			t.Errorf("递归定义未做 strict 规范化：%v", loop)
+		}
 	}
 }
 
@@ -342,4 +349,31 @@ func toStrings(t *testing.T, v any) []string {
 		out[i] = s
 	}
 	return out
+}
+
+// 同名定义位于两个不同根分组，双向引用必须保留各自路径，包括 JSON Pointer 转义。
+func TestNormalizeMutualDefinitions(t *testing.T) {
+	const name = "A/B~"
+	const modern = "#/$defs/A~1B~0"
+	const legacy = "#/definitions/A~1B~0"
+	ref := func(path string) map[string]any { return map[string]any{"$ref": path} }
+	object := func(properties map[string]any) map[string]any {
+		return map[string]any{"type": "object", "properties": properties}
+	}
+	input := object(map[string]any{"left": ref(modern), "right": ref(legacy)})
+	input["$defs"] = map[string]any{name: object(map[string]any{"old": ref(legacy)})}
+	input["definitions"] = map[string]any{name: object(map[string]any{"new": ref(modern)})}
+	out, ok := model.NormalizeJSONSchema(input, model.ProfileInlineDefs)
+	if !ok {
+		t.Fatal("无法规范化相互引用的对象")
+	}
+	for _, tc := range []struct{ group, field, want string }{{"$defs", "old", legacy}, {"definitions", "new", modern}} {
+		defs, _ := out[tc.group].(map[string]any)
+		body, _ := defs[name].(map[string]any)
+		properties, _ := body["properties"].(map[string]any)
+		target, _ := properties[tc.field].(map[string]any)
+		if target["$ref"] != tc.want {
+			t.Fatalf("%s 的引用指向错误定义：%v", tc.group, out)
+		}
+	}
 }

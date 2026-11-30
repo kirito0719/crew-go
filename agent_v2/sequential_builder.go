@@ -172,14 +172,8 @@ func (b *SequentialAgentBuilder) Compile() (*compose_v2.Graph, error) {
 			} else {
 				// step 1+ 显式拼装"原始目标 + 上一步（prev name）产出"
 				prevName := b.steps[idx-1].Name
-				origContent := ""
-				if origMsg != nil {
-					origContent = origMsg.Content
-				}
-				prevContent := ""
-				if lastOut != nil {
-					prevContent = lastOut.Content
-				}
+				origContent := schema.MessageText(origMsg)
+				prevContent := schema.MessageText(lastOut)
 				// 框架拼的，不是用户说的——标出来让会话历史跳过。step 0 不标（它的
 				// stepInput 就是原始 user 输入本身，是真实发生的那一句）。
 				stepInput = MarkDerivedInput(schema.UserMessage(fmt.Sprintf(

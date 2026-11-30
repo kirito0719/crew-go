@@ -32,7 +32,7 @@ type assistantTurn struct {
 //
 // rawInputs 是流式时按块下标收下的 tool_use 参数原文（input_json_delta 依次拼接，没经过 SDK 的修补）；
 // Generate 传 nil。
-func (c *Client) interpret(ctx context.Context, resp *anthropic.BetaMessage, rawInputs map[int]string) (*assistantTurn, error) {
+func (c *Client) interpret(ctx context.Context, resp *anthropic.BetaMessage, rawInputs map[int]string, syntheticUser bool) (*assistantTurn, error) {
 	if err := c.checkStopReason(ctx, resp); err != nil {
 		return nil, err
 	}
@@ -53,8 +53,17 @@ func (c *Client) interpret(ctx context.Context, resp *anthropic.BetaMessage, raw
 		}
 		p := b.ToParam()
 		if b.Type == "tool_use" {
-			input := toolInput(string(b.Input))
-			args := string(input)
+			// 派发收到原始参数，畸形输入交给工具层按 invalid_arguments 拒绝。
+			// 只有回放给 Claude 的 input 必须为合法对象。SDK 流式累积会修补坏 JSON，
+			// 优先用实际收到的 delta；完全缺少 input 也不能当成合法的无参对象。
+			args := strings.TrimSpace(string(b.Input))
+			if raw, ok := rawInputs[i]; ok && raw != "" {
+				args = raw
+			}
+			if args == "" {
+				args = "null"
+			}
+			input := toolInput(args)
 			if i == cut {
 				args = truncatedArguments(rawInputs[i], args)
 				warn(ctx, "anthropic: max_tokens cut off a tool call, passing it on with unparseable arguments so it is rejected instead of run; raise max_tokens",
@@ -82,11 +91,17 @@ func (c *Client) interpret(ctx context.Context, resp *anthropic.BetaMessage, raw
 	}
 
 	calls := schema.GetToolCalls(&schema.Message{ContentBlocks: t.calls})
+	if resp.StopReason == anthropic.BetaStopReasonMaxTokens && t.text == "" && len(calls) == 0 {
+		return nil, c.streamError(fmt.Errorf("max_tokens reached before any answer or tool call"))
+	}
 	replay, err := encodeReplay(raws, t.text, calls)
 	if err != nil {
 		return nil, c.streamError(err)
 	}
 	t.annotations = map[string]any{AssistantContentAnnotation: replay}
+	if syntheticUser {
+		t.annotations[syntheticUserAnnotation] = true
+	}
 	if tr := transformationValues(resp.InputTransformations); len(tr) > 0 {
 		t.annotations[InputTransformationsAnnotation] = tr
 		first := resp.InputTransformations[0]
@@ -114,7 +129,7 @@ func (c *Client) interpret(ctx context.Context, resp *anthropic.BetaMessage, raw
 
 // checkStopReason 按结束原因判断输出能不能当正常结果（Generate 与流式共用）：
 //   - end_turn、tool_use、stop_sequence、max_tokens：可以。max_tokens 是被截断，要不要让业务看见
-//     另算，这里不当错误（同 model/openai 对 length 的处理）。
+//     由 interpret 检查是否已有可交付的文本或工具调用。
 //   - refusal：拒答（安全分类器或模型自己），返回 [RefusalError]，不可重试。已经流出的部分文本作废。
 //   - model_context_window_exceeded：输入加输出撑满了上下文窗口，返回包着
 //     model.ErrContextWindowExceeded 的错误（上下文压缩认得出，压缩后重试）。

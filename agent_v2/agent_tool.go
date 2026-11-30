@@ -283,7 +283,7 @@ func (t *agentTool) Call(ctx context.Context, args map[string]any) (*tool.Result
 				}
 				sb.WriteString(string(m.Role))
 				sb.WriteString(": ")
-				sb.WriteString(m.Content)
+				sb.WriteString(schema.MessageText(m))
 				first = false
 			}
 			inputStr = sb.String()
@@ -370,7 +370,7 @@ func (t *agentTool) Call(ctx context.Context, args map[string]any) (*tool.Result
 	if t.adapter != nil {
 		return tool.Success(t.adapter.AgentToolOutput(out)), nil
 	}
-	return tool.Success(out.Content), nil
+	return tool.Success(schema.MessageText(out)), nil
 }
 
 func (t *agentTool) handleError(ctx context.Context, err error, code, message string) (*tool.Result, error) {

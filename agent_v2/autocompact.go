@@ -663,7 +663,7 @@ func autoCompactRun(ctx context.Context, cfg *AutoCompactConfig, messages []*sch
 		return messages, errors.New("auto compact: model returned nil response")
 	}
 
-	summary := formatCompactSummary(resp.Content)
+	summary := formatCompactSummary(schema.MessageText(resp))
 	if summary == "" {
 		// 没解析到 <summary> → LLM 没遵循指令——按失败计入断路器
 		// （如果连续 N 次提示词不生效，跳过避免持续浪费 quota）
@@ -1134,7 +1134,7 @@ func firstNonInjectedSystem(sys []*schema.Message) string {
 		if v, ok := m.Annotations[StoreInjectedAnnotation].(bool); ok && v {
 			continue
 		}
-		return m.Content
+		return schema.MessageText(m)
 	}
 	return ""
 }

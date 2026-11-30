@@ -333,7 +333,7 @@ func (h *HandoffAgent) Run(ctx context.Context, session *RunSession, input *sche
 	if err := rejectCompositeOverride(cfg.overrides()); err != nil {
 		return nil, err
 	}
-	startOffset := len(session.Events())
+	startOffset := session.eventCount()
 	hooks := h.hooks
 	if isFrameworkNil(hooks) {
 		hooks = hook.NoOpHooks{}
@@ -430,7 +430,7 @@ func (h *HandoffAgent) Resume(ctx context.Context, sessionID string, opts ...Res
 		return nil, fmt.Errorf("handoff agent %q: ResumeActionReplan not supported (no plan node; only PlanAgent / BasicAgent / GraphAgent accept Replan)", h.Name())
 	}
 
-	startOffset := len(session.Events())
+	startOffset := session.eventCount()
 	// audit³ D1 fix: OnAgentStart Resume top-level fire (跟 PlanAgent 对齐)
 	agentInResume := &hook.AgentInput{}
 	ctx = enterGraphResumeTask(ctx, session)

@@ -36,6 +36,33 @@ func (a *interruptingAgent) Resume(_ context.Context, _ string, _ ...agent_v2.Re
 
 var _ agent_v2.Agent = (*interruptingAgent)(nil)
 
+func TestAgentAsToolReadsVisibleTextBlocks(t *testing.T) {
+	for _, flat := range []string{"", "已投影的答复"} {
+		child := agent_v2.NewBasicAgent(agent_v2.WithName("child"), agent_v2.WithModel(&stubModel{
+			responses: []*schema.Message{{
+				Role: schema.RoleAssistant, Content: flat, ReasoningContent: "内部推理",
+				ContentBlocks: []*schema.ContentBlock{
+					{Type: "text", Text: &schema.TextContentBlock{Text: "第一段"}},
+					{Type: "data", Data: &schema.DataContentBlock{}},
+					{Type: "thinking", Text: &schema.TextContentBlock{Text: "不可见块"}},
+					{Type: "text", Text: &schema.TextContentBlock{Text: "第二段"}},
+				},
+			}},
+		}))
+		result, err := agent_v2.AgentAsTool(child, agent_v2.WithAgentToolDescription("答复")).Call(context.Background(), map[string]any{"input": "答复"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := flat
+		if want == "" {
+			want = "第一段\n第二段"
+		}
+		if result == nil || !result.Success || result.Output != want {
+			t.Fatalf("父工具应收到 %q，实际为 %+v", want, result)
+		}
+	}
+}
+
 // TestAgentAsTool_PropagatesInterruptError 验证 audit Bug #1 修复：
 // sub-agent 抛 InterruptError 时 AgentAsTool.Call 必须 propagate 而非吞为 tool.Failure。
 //

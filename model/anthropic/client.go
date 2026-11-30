@@ -349,7 +349,7 @@ func (c *Client) Generate(ctx context.Context, messages []*schema.Message, opts 
 	if resp == nil {
 		return nil, &model.APIError{Provider: ProviderName, Err: errors.New("empty response")}
 	}
-	turn, err := c.interpret(ctx, resp, nil)
+	turn, err := c.interpret(ctx, resp, nil, req.syntheticUser)
 	if err != nil {
 		err = model.WithFailureUsage(err, usageOf(resp.Usage), ProviderName, string(resp.Model))
 		return nil, model.WithCompactedHistoryStart(err, req.compactedStart)
@@ -393,7 +393,7 @@ func (c *Client) Stream(ctx context.Context, messages []*schema.Message, opts ..
 		return nil, model.WithCompactedHistoryStart(c.requestError(err), req.compactedStart)
 	}
 	sr, send := schema.NewStreamReader[*schema.Message](8)
-	go c.consumeStream(ctx, cancel, stream, sr, send, req.compactedStart)
+	go c.consumeStream(ctx, cancel, stream, sr, send, req.compactedStart, req.syntheticUser)
 	return sr, nil
 }
 

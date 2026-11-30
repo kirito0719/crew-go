@@ -1191,7 +1191,7 @@ func (b *BasicAgentBuilder) Compile() (*compose_v2.Graph, error) {
 			// mock 模式 + Sub-5c 单测直接构造 ModelOutput{Usage:...} 绕开此真实路径未暴露 —
 			// 8 轮 audit + 单测全绿没抓到, 真 LLM 端到端集成验证才暴露 (印证 CLAUDE.md
 			// "mock 闭包绕开真实路径不算端到端覆盖").
-			originalText := out.Content
+			originalText := schema.MessageText(out)
 			runID, _ := out.Annotations[compose_v2.RunIDAnnotationKey].(string)
 			hookMessage := out
 			if hasModelHooks {
@@ -1246,7 +1246,8 @@ func (b *BasicAgentBuilder) Compile() (*compose_v2.Graph, error) {
 				}
 			}
 			// 输出归属来自原调用。钩子可原地改写标注，也可能返回多个请求共享的固定答复，补章要拷贝。
-			replaced := out != hookMessage || out.Content != originalText
+			replacement := schema.MessageText(out)
+			replaced := out != hookMessage || replacement != originalText
 			if runID != "" {
 				if cur, _ := out.Annotations[compose_v2.RunIDAnnotationKey].(string); cur != runID {
 					ann := make(map[string]any, len(out.Annotations)+1)
@@ -1270,8 +1271,8 @@ func (b *BasicAgentBuilder) Compile() (*compose_v2.Graph, error) {
 							"reason":      "hook_overrode_message",
 							"run_id":      runID,
 							"agent":       name,
-							"new_len":     len(out.Content),
-							"replacement": out.Content,
+							"new_len":     len(replacement),
+							"replacement": replacement,
 						},
 					})
 				}

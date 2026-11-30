@@ -87,7 +87,7 @@ func WithCallerHistoryCtx(ctx context.Context, msgs []*schema.Message) context.C
 				}
 			}
 		case schema.RoleAssistant:
-			t = schema.AssistantMessage(m.Content)
+			t = schema.AssistantMessage(schema.MessageText(m))
 		default:
 			continue
 		}

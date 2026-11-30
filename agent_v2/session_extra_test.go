@@ -1,8 +1,11 @@
 package agent_v2_test
 
 import (
+	"math/big"
+	"net/http"
 	"sync"
 	"testing"
+	"time"
 
 	"crew-go/agent_v2"
 	"crew-go/schema"
@@ -139,4 +142,100 @@ func TestRunSession_ForkLaneVsAddEventRace(t *testing.T) {
 
 	start.Done() // 同时放行
 	done.Wait()
+}
+
+func TestRunSession_EventSnapshotIsolation(t *testing.T) {
+	for _, operation := range []string{"append", "restore", "lane"} {
+		t.Run(operation, func(t *testing.T) {
+			s := agent_v2.NewRunSession()
+			msg := schema.ToolResultMessage("tool-id", "原文")
+			label := "已提交"
+			msg.Annotations = map[string]any{"label": &label}
+			source := agent_v2.NewExitEvent("worker", msg)
+			events := []*agent_v2.AgentEvent{source}
+			switch operation {
+			case "append":
+				s.AddEvent(source)
+			case "restore":
+				s.RestoreEvents(events)
+				events[0] = nil
+			case "lane":
+				child := s.ForkLane()
+				child.AddEvent(source)
+				agent_v2.CommitLaneEvents(s, child)
+				child.Events()[0].Output.Message.Content = "子分支修改"
+			}
+			source.Action.Exit = false
+			msg.ContentBlocks[0].Toolresult.ToolCallId = "已被改写"
+			label = "来源已修改"
+			check := func() {
+				t.Helper()
+				evs := s.Events()
+				if len(evs) != 1 || evs[0] == nil || !evs[0].Action.Exit {
+					t.Fatalf("应保留一条原始退出事件，实际 %v", evs)
+				}
+				m := evs[0].Output.Message
+				if m.Content != "原文" || schema.GetToolResultID(m) != "tool-id" || *m.Annotations["label"].(*string) != "已提交" {
+					t.Fatalf("存储的消息受外部修改影响：%+v", m)
+				}
+			}
+			check()
+			read := s.Events()[0]
+			read.Action.Exit = false
+			read.Output.Message.Content = "读取后修改"
+			*s.History()[0].Annotations["label"].(*string) = "历史视图修改"
+			check()
+		})
+	}
+}
+
+// 快照只读数据字段。真实句柄保留对象身份，也不应执行标注类型自定义的序列化逻辑。
+type sessionHandle struct{ mu sync.Mutex }
+
+type sessionCloser struct{ Name string }
+
+func (*sessionCloser) Close() error { return nil }
+
+func (*sessionHandle) MarshalJSON() ([]byte, error) { panic("unexpected marshaler call") }
+
+func TestSessionSnapshotsStandardDataAndRetainsHandles(t *testing.T) {
+	at := time.Unix(1, 0).UTC()
+	count := big.NewInt(123)
+	ratio := big.NewRat(3, 4)
+	precise := new(big.Float).SetPrec(256).SetFloat64(0.25)
+	lock := new(sync.Mutex)
+	handle := new(sessionHandle)
+	client := new(http.Client)
+	closer := &sessionCloser{Name: "fake connection"}
+	msg := schema.AssistantMessage("记录")
+	msg.Annotations = map[string]any{"at": &at, "counter": count, "ratio": ratio, "precise": precise, "lock": lock, "handle": handle, "client": client, "closer": closer}
+	s := agent_v2.NewRunSession()
+	s.AddEvent(agent_v2.NewExitEvent("worker", msg))
+	at = time.Time{}
+	count.SetInt64(456)
+	ratio.SetInt64(3)
+	precise.SetPrec(64).SetInt64(99)
+	for _, read := range []func() *schema.Message{
+		func() *schema.Message { return s.Events()[0].Output.Message },
+		func() *schema.Message { return s.HistoryForRaw("worker")[0] },
+	} {
+		ann := read().Annotations
+		gotTime := ann["at"].(*time.Time)
+		gotCount := ann["counter"].(*big.Int)
+		gotRatio := ann["ratio"].(*big.Rat)
+		gotFloat := ann["precise"].(*big.Float)
+		if gotRatio.Cmp(big.NewRat(3, 4)) != 0 || gotFloat.Cmp(big.NewFloat(0.25)) != 0 || gotFloat.Prec() != 256 {
+			t.Errorf("快照丢失数值或精度: %v, %v (%d 位)", gotRatio, gotFloat, gotFloat.Prec())
+		}
+		if gotTime.Unix() != 1 || gotCount.Int64() != 123 {
+			t.Errorf("快照的时间或数字有误: %v %v", gotTime, gotCount)
+		}
+		if ann["lock"] != lock || ann["handle"] != handle || ann["client"] != client || ann["closer"] != closer {
+			t.Error("快照复制了进程内句柄")
+		}
+		*gotTime = time.Time{}
+		gotCount.SetInt64(789)
+		gotRatio.SetInt64(99)
+		gotFloat.SetInt64(88)
+	}
 }

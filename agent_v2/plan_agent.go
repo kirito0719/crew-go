@@ -429,7 +429,7 @@ func (p *PlanAgent) Run(ctx context.Context, session *RunSession, input *schema.
 	if err := rejectCompositeOverride(cfg.overrides()); err != nil {
 		return nil, err
 	}
-	startOffset := len(session.Events())
+	startOffset := session.eventCount()
 
 	// **audit #5 阶段 1 follow-up HIGH-A fix**: PlanAgent.Run hook 顺序对齐 Resume +
 	// 其他 8 编排——之前 defer OnAgentEnd (line 357) 在 OnAgentStart (line 389) **之前**
@@ -480,7 +480,7 @@ func (p *PlanAgent) Run(ctx context.Context, session *RunSession, input *schema.
 	effectiveMsg := adoptHookInput(agentIn, input)
 	effectiveContent := ""
 	if len(agentIn.Messages) > 0 && agentIn.Messages[len(agentIn.Messages)-1] != nil {
-		effectiveContent = effectiveMsg.Content
+		effectiveContent = schema.MessageText(effectiveMsg)
 	}
 	// 注入 user input 审计事件——在消费**之后**用改写后消息（四编排 review GA-M1
 	// 波及面：与其余 7 编排同序，hook 替换式改写须进审计，否则审计存原文而
@@ -553,7 +553,7 @@ func (p *PlanAgent) Resume(ctx context.Context, sessionID string, opts ...Resume
 	//   3. defer OnAgentEnd (OnAgentStart 成功后注册)
 	//   4. cm + buildPlanGraph
 
-	startOffset := len(session.Events())
+	startOffset := session.eventCount()
 
 	// 8-method 协议：Resume 入口 fire OnAgentStart 与 Run 协议对称（各 1 次）.
 	// HITL Resume 闭环: Run 抛 Interrupt 时 Run defer OnAgentEnd; Resume 入口再 fire
@@ -911,7 +911,7 @@ func (p *PlanAgent) buildPlanGraph(ctx context.Context, session *RunSession, gra
 			if err != nil {
 				return "", err
 			}
-			return out.Content, nil
+			return schema.MessageText(out), nil
 		})
 	}
 
@@ -942,7 +942,7 @@ func (p *PlanAgent) buildPlanGraph(ctx context.Context, session *RunSession, gra
 		if err != nil {
 			return "", err
 		}
-		return out.Content, nil
+		return schema.MessageText(out), nil
 	})
 
 	// 3. 注册 default executor dispatcher
@@ -969,7 +969,7 @@ func (p *PlanAgent) buildPlanGraph(ctx context.Context, session *RunSession, gra
 			if err != nil {
 				return "", err
 			}
-			return out.Content, nil
+			return schema.MessageText(out), nil
 		})
 	}
 

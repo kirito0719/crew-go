@@ -42,12 +42,18 @@ func (b *adaptiveMockBoxWithActivate) ActivateSkill(_ context.Context, name stri
 
 // routerStubModel 实现 model.ChatModel 返预设 router decision JSON。
 type routerStubModel struct {
+	blocks   bool
 	response string // LLM 输出原文
 	calls    int    // 被调次数
 }
 
 func (m *routerStubModel) Generate(_ context.Context, _ []*schema.Message, _ ...model.Option) (*schema.Message, error) {
 	m.calls++
+	if m.blocks {
+		msg := schema.AssistantMessage("")
+		msg.ContentBlocks = []*schema.ContentBlock{{Text: &schema.TextContentBlock{Text: m.response}}}
+		return msg, nil
+	}
 	return schema.AssistantMessage(m.response), nil
 }
 func (m *routerStubModel) Stream(_ context.Context, _ []*schema.Message, _ ...model.Option) (*schema.StreamReader[*schema.Message], error) {
@@ -139,7 +145,7 @@ func TestSelectSkillAdaptive_AdaptiveLLMRouter(t *testing.T) {
 		{Skill: skill.SkillDescriptor{Name: "a"}, Score: 0.9},
 		{Skill: skill.SkillDescriptor{Name: "b"}, Score: 0.8},
 	}}
-	stub := &routerStubModel{response: `{"skill_name":"b","reason":"b matches better"}`}
+	stub := &routerStubModel{blocks: true, response: `{"skill_name":"b","reason":"b matches better"}`}
 	cfg := &SkillSelectorConfig{Model: stub}
 	sel, _ := selectSkillAdaptive(context.Background(), "x", box, cfg, false)
 	if sel.Strategy != "llm_router" {

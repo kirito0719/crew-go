@@ -16,6 +16,7 @@ import (
 
 	"crew-go/agent_v2"
 	"crew-go/decision"
+	"crew-go/model"
 	"crew-go/model/openai"
 	"crew-go/schema"
 )
@@ -264,4 +265,34 @@ func runLLMRoute(t *testing.T, scoringReply string, status int, threshold float6
 		t.Fatalf("应因 %q 升级并实际执行技术分支，事件=%+v，结果=%+v，调用=%d/%d/%d", reason, action, final, classifier.Load(), tech.Load(), billing.Load())
 	}
 	return action
+}
+
+type blockRouteModel struct {
+	model.ChatModel
+	t *testing.T
+}
+
+func (m blockRouteModel) Generate(_ context.Context, msgs []*schema.Message, _ ...model.Option) (*schema.Message, error) {
+	if len(msgs) != 2 || msgs[1].Content != "业务问题" {
+		m.t.Fatalf("模型应收到业务问题，实际 %v", msgs)
+	}
+	score := -0.1
+	return &schema.Message{Role: schema.RoleAssistant, ReasoningContent: "B",
+		ContentBlocks: []*schema.ContentBlock{{Text: &schema.TextContentBlock{Text: "A"}}},
+		Metadata: &schema.MessageMetadata{Model: "scored", FinishReason: "stop",
+			Logprobs: []*schema.LogProbContent{{LogProb: schema.LogProb{TokenText: "A", Logprob: &score}}}},
+	}, nil
+}
+
+func TestLLMRouteDeciderReadsVisibleBlocks(t *testing.T) {
+	decide := decision.NewLLMRouteDecider(blockRouteModel{t: t}, func(decision.LLMRouteSample) (float64, bool) { return 0.9, true })
+	plain := schema.UserMessage("业务问题")
+	blocks := schema.UserMessage("")
+	blocks.ContentBlocks = []*schema.ContentBlock{{Text: &schema.TextContentBlock{Text: "业务问题"}}}
+	for _, input := range []*schema.Message{plain, blocks} {
+		got, err := decide(t.Context(), agent_v2.RouteRequest{Input: input, Candidates: []agent_v2.RoutingChoice{{Name: "billing"}, {Name: "tech"}}})
+		if err != nil || got.Target != "billing" || got.Confidence != 0.9 {
+			t.Errorf("应按可见词元 A 选 billing，实际 %+v，错误 %v", got, err)
+		}
+	}
 }

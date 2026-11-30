@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"reflect"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -255,6 +256,9 @@ func (c *Client) Stream(ctx context.Context, messages []*schema.Message, opts ..
 
 // --- 内部实现 ---
 
+// OpenAI 模型经兼容网关调用时仍使用官方输出预算字段，第三方模型沿用其协议的 max_tokens。
+var openAIChatModel = regexp.MustCompile(`^(?:openai/)?(?:gpt-[0-9]|o[1-9][0-9]*(?:-|$))`)
+
 func (c *Client) buildRequest(messages []*schema.Message, o *model.Options, stream bool) (*openaiRequest, error) {
 	modelName := c.model
 	if o.Model != nil && *o.Model != "" { // 空的覆盖不算（跟 model.RequestConfig、anthropic 客户端一致）
@@ -283,7 +287,11 @@ func (c *Client) buildRequest(messages []*schema.Message, o *model.Options, stre
 		req.Temperature = o.Temperature
 	}
 	if o.MaxTokens != nil {
-		req.MaxTokens = o.MaxTokens
+		if c.baseURL == "https://api.openai.com/v1" || openAIChatModel.MatchString(modelName) {
+			req.MaxCompletionTokens = o.MaxTokens
+		} else {
+			req.MaxTokens = o.MaxTokens
+		}
 	}
 	if o.TopP != nil {
 		req.TopP = o.TopP
@@ -829,6 +837,9 @@ func convertMessages(msgs []*schema.Message, provider string, toolMedia ChatTool
 			// 否则 DeepSeek/Qwen3 thinking 第 2 轮 400（ISSUE-89）。非 thinking 为空不发。
 			ReasoningContent: m.ReasoningContent,
 		}
+		if m.Role == schema.RoleAssistant || m.Role == schema.RoleSystem || m.Role == "developer" {
+			om.Content = schema.MessageText(m)
+		}
 		if m.Role == schema.RoleUser {
 			parts, err := userContentParts(m, provider)
 			if err != nil {
@@ -889,16 +900,17 @@ func convertMessages(msgs []*schema.Message, provider string, toolMedia ChatTool
 // --- OpenAI API 类型 ---
 
 type openaiRequest struct {
-	Model         string               `json:"model"`
-	Messages      []openaiMessage      `json:"messages"`
-	Stream        bool                 `json:"stream,omitempty"`
-	StreamOptions *openaiStreamOptions `json:"stream_options,omitempty"`
-	Temperature   *float32             `json:"temperature,omitempty"`
-	MaxTokens     *int                 `json:"max_tokens,omitempty"`
-	TopP          *float32             `json:"top_p,omitempty"`
-	Stop          []string             `json:"stop,omitempty"`
-	Tools         []openaiTool         `json:"tools,omitempty"`
-	ToolChoice    string               `json:"tool_choice,omitempty"`
+	Model               string               `json:"model"`
+	Messages            []openaiMessage      `json:"messages"`
+	Stream              bool                 `json:"stream,omitempty"`
+	StreamOptions       *openaiStreamOptions `json:"stream_options,omitempty"`
+	Temperature         *float32             `json:"temperature,omitempty"`
+	MaxTokens           *int                 `json:"max_tokens,omitempty"`
+	MaxCompletionTokens *int                 `json:"max_completion_tokens,omitempty"`
+	TopP                *float32             `json:"top_p,omitempty"`
+	Stop                []string             `json:"stop,omitempty"`
+	Tools               []openaiTool         `json:"tools,omitempty"`
+	ToolChoice          string               `json:"tool_choice,omitempty"`
 	// ResponseFormat 结构化输出路径 1（json_object / json_schema）。nil 不发（自由文本）。
 	ResponseFormat *openaiResponseFormat `json:"response_format,omitempty"`
 

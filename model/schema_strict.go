@@ -2,6 +2,7 @@ package model
 
 import (
 	"fmt"
+	"maps"
 	"reflect"
 	"sort"
 	"strings"
@@ -58,8 +59,8 @@ var (
 // NormalizeJSONSchema 按 profile 规范化业务给的 JSONSchema（纯函数，深拷贝、不改原 map）。
 //
 // 返回规范化 schema + strictCompatible。strictCompatible 仅 ProfileStrict 有意义：报告
-// 这份 schema 能否满足 provider 的 strict 硬约束（根非 object、含无法解析或循环的 $ref
-// → false）。agent 层据此 fail-fast 或降级（见 doc/v2/structured-output.md §4.7）。
+// 这份 schema 能否满足 provider 的 strict 硬约束（根非 object、含无法解析的 $ref
+// → false）。根定义里的递归引用在输出中保留对应的定义。
 // ProfileInlineDefs 恒返 true（弱档本不保证 strict）。
 func NormalizeJSONSchema(s map[string]any, profile SchemaProfile) (map[string]any, bool) {
 	if s == nil {
@@ -68,8 +69,20 @@ func NormalizeJSONSchema(s map[string]any, profile SchemaProfile) (map[string]an
 	defs := map[string]map[string]any{}
 	collectDefs(s, "$defs", defs)
 	collectDefs(s, "definitions", defs)
-	n := &schemaNormalizer{profile: profile, defs: defs, compatible: true}
+	n := &schemaNormalizer{profile: profile, defs: defs, recursive: map[string]bool{}, compatible: true}
 	out := n.node(s, map[string]bool{})
+	// 重建定义时以全部递归目标为边界。互相引用的定义不会因先从哪一条属性进入而改变。
+	anchors := maps.Clone(n.recursive)
+	for ref := range n.recursive {
+		group, encoded, _ := strings.Cut(strings.TrimPrefix(ref, "#/"), "/")
+		name := unescapeDefName.Replace(encoded)
+		bucket, ok := out[group].(map[string]any)
+		if !ok {
+			bucket = map[string]any{}
+			out[group] = bucket
+		}
+		bucket[name] = n.node(n.defs[ref], anchors)
+	}
 	if profile == ProfileInlineDefs {
 		return out, true
 	}
@@ -82,6 +95,7 @@ func NormalizeJSONSchema(s map[string]any, profile SchemaProfile) (map[string]an
 type schemaNormalizer struct {
 	profile    SchemaProfile
 	defs       map[string]map[string]any
+	recursive  map[string]bool
 	compatible bool
 }
 
@@ -95,7 +109,7 @@ func (n *schemaNormalizer) node(s map[string]any, visiting map[string]bool) map[
 	var strippedNotes []string
 
 	for k, v := range s {
-		// $defs/definitions 已提取供内联，输出不保留（嵌套 $defs P0 不处理）。
+		// 根定义已提取供内联，实际遇到递归引用时再把对应定义放回根。
 		if k == "$defs" || k == "definitions" {
 			continue
 		}
@@ -162,25 +176,25 @@ func (n *schemaNormalizer) applyStrictObject(out map[string]any, strippedNotes [
 	out["required"] = req
 }
 
-// inlineRef 把 $ref 替换为其 $defs 目标的规范化副本（环 / 未解析 → strict 不兼容）。
+// inlineRef 内联可展开的引用。遇到环时留下引用，在栈展开时保存其规范化定义。
 func (n *schemaNormalizer) inlineRef(s map[string]any, ref string, visiting map[string]bool) map[string]any {
-	name, ok := refName(ref)
-	if !ok {
-		n.compatible = false
+	if ref == "#" || visiting[ref] {
+		if ref != "#" {
+			n.recursive[ref] = true
+		}
+		if len(s) > 1 && n.profile == ProfileStrict {
+			n.compatible = false // 无法内联的引用带兄弟约束，不能保证严格档可接受。
+		}
 		return copyMap(s)
 	}
-	target, found := n.defs[name]
+	target, found := n.defs[ref]
 	if !found {
 		n.compatible = false
 		return copyMap(s)
 	}
-	if visiting[name] {
-		n.compatible = false // 循环 $ref：strict 无法内联
-		return copyMap(s)
-	}
-	visiting[name] = true
+	visiting[ref] = true
 	resolved := n.node(target, visiting)
-	delete(visiting, name)
+	delete(visiting, ref)
 	// $ref 兄弟键（description 等）合并进解析结果；$ref 自身丢弃。ProfileStrict 下兄弟键
 	// 同样须走 node() 的 per-key strict 过滤（strip minLength/pattern、oneOf→anyOf、strip
 	// title/default）——否则未过滤的兄弟键（如 {"$ref":..,"minLength":10}）泄漏进 strict
@@ -255,23 +269,16 @@ func collectDefs(root map[string]any, key string, out map[string]map[string]any)
 	}
 	for name, v := range raw {
 		if m, ok := v.(map[string]any); ok {
-			out[name] = m
+			out["#/"+key+"/"+escapeDefName.Replace(name)] = m
 		}
 	}
 }
 
-// refName 解析 "#/$defs/Name" / "#/definitions/Name" → "Name"。其他形式返 false。
-func refName(ref string) (string, bool) {
-	for _, p := range []string{"#/$defs/", "#/definitions/"} {
-		if strings.HasPrefix(ref, p) {
-			name := ref[len(p):]
-			if name != "" && !strings.Contains(name, "/") {
-				return name, true
-			}
-		}
-	}
-	return "", false
-}
+// 本地定义名在 JSON Pointer 中需转义斜杠与波浪线。
+var (
+	escapeDefName   = strings.NewReplacer("~", "~0", "/", "~1")
+	unescapeDefName = strings.NewReplacer("~1", "/", "~0", "~")
+)
 
 // hasObjectShape 判定根 schema 是否是 object（strict 要求根必 object）。
 func hasObjectShape(s map[string]any) bool {

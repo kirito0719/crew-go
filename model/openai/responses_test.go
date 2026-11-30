@@ -322,3 +322,84 @@ func TestResponsesGenerate_PreservesRefusalWithoutReplayingAnotherCredentialsIte
 		t.Fatal(err)
 	}
 }
+
+// 从块式存档读取纯文本角色，媒体仍由 User 的内容块协议投影，拥有相同可见文本的 Responses 快照可继续复用。
+func TestHistoryTextBlocksOnWire(t *testing.T) {
+	block := func(s string) *schema.ContentBlock {
+		return &schema.ContentBlock{Type: "text", Text: &schema.TextContentBlock{Text: s}}
+	}
+	hidden := block("非文本块中的字段")
+	hidden.Type = "thinking"
+	in := []*schema.Message{
+		{Role: schema.RoleSystem, ContentBlocks: []*schema.ContentBlock{block("甲"), block("乙")}},
+		{Role: schema.RoleAssistant, ContentBlocks: []*schema.ContentBlock{block("上轮"), hidden}},
+		{Role: schema.RoleAssistant, Content: "平面", ContentBlocks: []*schema.ContentBlock{block("旧副本")}},
+		{Role: schema.RoleUser, Content: "问题", ContentBlocks: []*schema.ContentBlock{block("补充"), hidden}},
+	}
+	for _, responses := range []bool{false, true} {
+		trans := responsesTransport(func(r *http.Request) (*http.Response, error) {
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				return nil, err
+			}
+			key := "messages"
+			if responses {
+				key = "input"
+			}
+			items, _ := body[key].([]any)
+			if len(items) != len(in) {
+				t.Fatalf("实际消息=%v", items)
+			}
+			for i, want := range []string{"甲\n乙", "上轮", "平面"} {
+				item := items[i].(map[string]any)
+				if item["content"] != want || item["role"] != string(in[i].Role) {
+					t.Errorf("消息 %d=%v，期望 %q", i, item, want)
+				}
+			}
+			last, _ := json.Marshal(items[3])
+			if strings.Count(string(last), "问题") != 1 || strings.Count(string(last), "补充") != 1 || strings.Contains(string(last), hidden.Text.Text) {
+				t.Errorf("用户内容重复或丢失：%s", last)
+			}
+			if responses {
+				return responsesOK(responsesFinalTurn), nil
+			}
+			return responsesOK(`{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`), nil
+		})
+		var c model.ChatModel = openai.NewClient("test", "gpt-test", openai.WithHTTPClient(&http.Client{Transport: trans}))
+		if responses {
+			c = responsesMock(trans)
+		}
+		if _, err := c.Generate(t.Context(), in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var n int
+	client := responsesMock(func(r *http.Request) (*http.Response, error) {
+		n++
+		if n > 1 {
+			body, err := responsesBody(r)
+			if err != nil {
+				return nil, err
+			}
+			input, _ := json.Marshal(body["input"])
+			want := n == 2
+			if strings.Contains(string(input), "opaque-native-value") != want || !want && !strings.Contains(string(input), "已编辑") {
+				t.Errorf("有效文本与原生回放不匹配：%s", input)
+			}
+		}
+		return responsesOK(responsesToolTurn), nil
+	})
+	msg, err := client.Generate(t.Context(), []*schema.Message{schema.UserMessage("继续")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := block(msg.Content)
+	msg.Content = ""
+	msg.ContentBlocks = append(msg.ContentBlocks, b)
+	for _, text := range []string{b.Text.Text, "已编辑"} {
+		b.Text.Text = text
+		if _, err := client.Generate(t.Context(), []*schema.Message{msg}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

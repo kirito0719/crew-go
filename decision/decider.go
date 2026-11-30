@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"crew-go/agent_v2"
+	"crew-go/schema"
 )
 
 // DefaultRouteInstructions 是路由决策方默认的问题描述。
@@ -149,10 +150,7 @@ func NewRouteDecider(c *Client, opts ...DeciderOption) agent_v2.RouteDecider {
 
 // defaultRouteState 取输入消息的文本作为待判断的内容。
 func defaultRouteState(_ context.Context, req agent_v2.RouteRequest) (any, error) {
-	if req.Input == nil {
-		return "", nil
-	}
-	return req.Input.Content, nil
+	return schema.MessageText(req.Input), nil
 }
 
 // isEmptyState 报告有没有可判断的内容。按编成 JSON 之后判断：null、空白字符串、空对象、

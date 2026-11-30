@@ -65,6 +65,8 @@ m := openai.NewCompatible(openai.Preset{
 | **provider 强类型 helper** | `deepseek.WithThinkingOption(bool) model.Option`<br>`qwen.WithEnableThinkingOption(bool) model.Option` | 各 provider 的 thinking 开关（内部包 `model.WithExtraBody`，wire 各不同） |
 | **agent per-Run 透传** | `agent_v2.WithRunModelOptions(...model.Option) RunOption`<br>`agent_v2.WithResumeModelOptions(...model.Option) ResumeOption` | 把 model.Option 串到本次 Run/Resume 的每次主推理 model 调用（含 ReactiveCompact retry）。例外：`WithToolChoice(required)` 只管到模型第一次调工具为止、之后复位（强制是为了让模型先去调工具；调过之后还强制，模型就永远不能以文本收尾、一路烧到轮次预算的最后一轮）；「调过工具」按模型发起过调用算、不看结果（失败、被拒的也算）；只有第一批全是框架的 tool_search、且解锁出新工具的不算（它只是把别的工具解锁出来，开了渐进披露时第一轮往往只能调它，强制要留给解锁出来的那件）；只豁免这一批，什么都没解锁的、之后再检索的照算（不然检索不到、或工具库比轮次预算大时，模型一路检索烧到最后一轮），这一轮没有工具可绑时也摘掉 |
 
+Chat Completions 在 OpenAI 官方端点及通过兼容网关使用 GPT、o 系列标准模型名时，将 `model.WithMaxTokens` 映射为 `max_completion_tokens`。兼容网关上其他模型使用 `max_tokens`。 [Chat Completions API](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)
+
 ### 3.2 业务用法（页面开关）
 
 ```go
@@ -141,7 +143,8 @@ thinking 块带签名，签名绑定它产生时的前缀（`system`、`tools`�
 - 相邻同角色消息合并（tool 与 user 都映射成 user）；user 消息里 `tool_result` 排最前；`ToolresultContentBlock.IsError` → `is_error: true`（工具调用失败时置上：框架合成的失败结果与业务工具返回 `tool.Failure` 都算，OnToolEnd 改写结论时同步；审批拒绝不算失败、不置）。
 - `tool_choice`：`required` 与 `auto` 都不发（Opus 5.5 对强制选工具返回 400），`none` 原样发；`StructuredCapability` 报 `SupportsToolChoiceRequired=false`、`SupportsJSONSchema=true`（`output_config.format`）、`SupportsJSONObject=false`（`json_object` 直接报错）。工具按名字排序，`ToolInfo.Extra["strict"] == true` 的发 `strict: true`。
 - 流式空闲超时：`WithStreamIdleTimeout(d)`，默认 5 分钟（<= 0 关闭）；只算等数据的时间，ping 也续期，超时报 `anthropic.ErrStreamIdleTimeout`（可重试，建流之后发生、fallback 不因它切换候选）。同 openai 兼容客户端的 `openai.WithStreamIdleTimeout`。
-- 结束原因：`refusal` → `*anthropic.RefusalError`（包 `model.ErrContentFiltered`，不可重试）；`model_context_window_exceeded` → 包 `model.ErrContextWindowExceeded`；`max_tokens` 按完整处理（同 openai 的 `length`）。
+- 结束原因为 `refusal` 时返回包装 `model.ErrContentFiltered` 的 `*anthropic.RefusalError`，`model_context_window_exceeded` 返回包装 `model.ErrContextWindowExceeded` 的错误。遇到 `max_tokens` 时，有正文或工具调用便交付截断结果。仅有思考或空内容时返回错误，从 `model.UsageFromError` 可读取本轮用量。
+- 转换后只剩 system，或末轮是 assistant 时，客户端补入一条 user 续写提示。此规则也适用于原生 API 允许 assistant 预填的 Claude 4.5 及更早模型。直接调用适配器并以 assistant 收尾，会请求新的答复；需要指定答复格式时可使用 system 指示或结构化输出。由适配器掌握消息投影时，响应记录布尔标记，下一轮按固定提示恢复签名前缀。PDF 的 URL 来源接受 HTTP(S)，其他存储中的 PDF 可由调用方读取后填入 base64 文件正文。 [Claude Messages](https://platform.claude.com/docs/en/build-with-claude/working-with-messages)
 - 用量：`InputTokens` 含 cache 读写两部分，`CachedInputTokens` = cache 读，`CacheCreationInputTokens` = cache 写，`OutputTokens` 是 API 的 `output_tokens` 原样（含 thinking，计费口径），`ThinkTokens` = 其中的 `output_tokens_details.thinking_tokens`。服务端回退时只计接着答的那次尝试（被拒的那次在 `usage.iterations` 里，不汇总）。服务端压缩那一步的用量也不在顶层 usage 里（顶层只算模型答的那一轮，`InputTokens` 就是压缩之后的上下文，按它估上下文大小仍然对），每次压缩一项记在标注 `anthropic.compaction`（`anthropic.Compactions(msg)` 读；iterations 没报而 content 里有 compaction 块时补一项 0）。
 - 采样参数（`model.WithTemperature` / `WithTopP`）原样转发：Opus 4.7 起的 Opus 模型只要带上就返回 400，Fable 5.1 / Haiku 5.5 只接受默认值；确定性失败、不重试。
 

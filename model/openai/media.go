@@ -68,7 +68,7 @@ func userContentParts(m *schema.Message, provider string) ([]openaiContentPart, 
 
 func userContentPart(block *schema.ContentBlock, provider string) (openaiContentPart, error) {
 	switch {
-	case block.Text != nil && block.Text.Text != "":
+	case schema.IsTextBlock(block) && block.Text.Text != "":
 		return openaiContentPart{Type: "text", Text: block.Text.Text}, nil
 	case block.ImageUrl != nil:
 		if block.ImageUrl.ImageUrl == nil || block.ImageUrl.ImageUrl.Url == "" {

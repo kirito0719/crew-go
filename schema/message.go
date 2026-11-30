@@ -1,9 +1,11 @@
 package schema
 
 import (
-	"crew-go/modules/common"
 	crand "crypto/rand"
 	"encoding/hex"
+	"strings"
+
+	"crew-go/modules/common"
 )
 
 // 类型别名——重新导出 modules/common 里定义的消息与 I/O 类型（那里是这些类型唯一的定义处；最初按
@@ -63,6 +65,29 @@ const (
 )
 
 // --- 辅助构造函数 ---
+
+// IsTextBlock 判断内容块是否携带可见文本字段。支持存量消息省略类型，显式指定的非文本类型按其自身协议处理。
+func IsTextBlock(block *ContentBlock) bool {
+	return block != nil && block.Text != nil && (block.Type == "" || block.Type == string(ContentBlockTypeText))
+}
+
+// MessageText 取消息的可见文本。已有平面正文时直接返回；只有内容块时，
+// 按顺序用换行连接非空文本块。推理、媒体和工具调用不进入这份文本投影。
+func MessageText(msg *Message) string {
+	if msg == nil {
+		return ""
+	}
+	if msg.Content != "" {
+		return msg.Content
+	}
+	var parts []string
+	for _, block := range msg.ContentBlocks {
+		if IsTextBlock(block) && block.Text.Text != "" {
+			parts = append(parts, block.Text.Text)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
 
 // SystemMessage 创建系统消息。
 func SystemMessage(content string) *Message {
