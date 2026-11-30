@@ -157,7 +157,7 @@ func runFixture(ctx context.Context, c fixture, llm model.ChatModel) (observatio
 		if err == nil {
 			rec.o.Outcome = "success"
 			if final := agent_v2.FinalMessage(events); final != nil {
-				rec.o.Final = final.Content
+				rec.o.Final = schema.MessageText(final)
 			}
 			break
 		}
@@ -204,7 +204,7 @@ func compare(want expectations, got observations) error {
 		errs = append(errs, fmt.Errorf("approvals got %v, want %v", got.Approvals, want.Approvals))
 	}
 	if !slices.EqualFunc(want.Calls, got.Calls, func(a, b invocation) bool {
-		return a.Name == b.Name && reflect.DeepEqual(a.Args, b.Args)
+		return a.Name == b.Name && maps.EqualFunc(a.Args, b.Args, reflect.DeepEqual)
 	}) {
 		errs = append(errs, fmt.Errorf("tool calls got %v, want %v", got.Calls, want.Calls))
 	}

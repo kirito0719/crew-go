@@ -381,9 +381,11 @@ mp := sdkmetric.NewMeterProvider(
 
 消息按 GenAI 约定的 JSON 结构编码（`role` + `parts`）。part 类型：`text`、`reasoning`、`tool_call`、
 `tool_call_response`；多模态块里图片 / 音频 / 文件有 URL 的记 `uri`，内联数据（`data:` URI、base64）记 `blob`，
-都带 `modality` 与 `mime_type`；结构化数据块记 `type=data`。每段文本先脱敏（`WithRedactPatterns`）再截断
-（`WithMaxContentChars`），内联数据同样截断。工具参数与结果是合法 JSON 时先解码再编码一遍，把 `\uXXXX` 转义
-还原成字符再脱敏——模型常把中文写成转义形式，正则在转义文本上匹配不到，读的人解码后看到的却是明文。框架合成的「未完成工具调用的记账」消息
+都带 `modality` 与 `mime_type`。结构化数据块记 `type=data`。工具参数、结果、消息正文和错误详情是完整 JSON 时，
+框架把对象与数组中的密码、API 密钥、访问令牌等凭据字段值替换为 `[REDACTED]`，事件元数据里的同名属性直接省略。
+业务消息本身保留原值。工具参数和结果还会先还原 JSON 字符转义，再按 `WithRedactPatterns` 匹配。
+自由文本中的敏感信息由应用提供正则。每段内容在脱敏后按 `WithMaxContentChars` 截断，内联数据同样截断。
+框架合成的「未完成工具调用的记账」消息
 （`agent_v2.IsUnresolvedCallsRecord`）不会被当成最终答复。
 
 ## 5. 中断与续跑的状态

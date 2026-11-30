@@ -258,7 +258,7 @@ const maxErrChars = 1024
 // errText 是错误信息写进 span 之前的处理：先脱敏再截断——反过来的话，跨在截断点上的敏感片段会被截成
 // 半段、正则匹配不上，前半段原样漏出去。
 func (o *Observability) errText(s string) string {
-	return truncate(o.redactString(s), maxErrChars)
+	return truncate(o.redactString(s, false), maxErrChars)
 }
 
 // finish 写结局、收尾 span。只有第一次调用生效（OnError 与结束钩子可能都想收尾同一个 span）。

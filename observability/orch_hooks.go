@@ -200,6 +200,9 @@ var contentMetadataKeys = map[string]bool{"replacement": true}
 func (o *Observability) eventAttrs(ev agent_v2.Event) []attribute.KeyValue {
 	var attrs []attribute.KeyValue
 	for k, v := range ev.Metadata {
+		if credentialField.MatchString(k) {
+			continue
+		}
 		if contentMetadataKeys[k] {
 			if x, ok := v.(string); ok && o.recordContent {
 				attrs = append(attrs, attribute.String(k, o.text(x)))

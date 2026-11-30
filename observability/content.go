@@ -2,6 +2,7 @@ package observability
 
 import (
 	"encoding/json"
+	"regexp"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -9,8 +10,9 @@ import (
 	"crew-go/schema"
 )
 
-// redactString 把命中 WithRedactPatterns 的片段换成 [REDACTED]。没配时原样返回。
-func (o *Observability) redactString(s string) string {
+// redactString 先遮盖 JSON 中明确的凭据字段，再按调用方的正则处理业务敏感信息。
+func (o *Observability) redactString(s string, normalizeJSON bool) string {
+	s = maskJSONCredentials(s, normalizeJSON)
 	for _, re := range o.redact {
 		s = re.ReplaceAllString(s, "[REDACTED]")
 	}
@@ -34,17 +36,24 @@ func truncate(s string, max int) string {
 
 // text 是写进内容属性之前对每段文本的处理：脱敏、截断。
 func (o *Observability) text(s string) string {
-	return truncate(o.redactString(s), o.maxContent)
+	return truncate(o.redactString(s, false), o.maxContent)
 }
 
 // jsonText 处理可能是 JSON 的文本（工具参数、工具结果）：合法 JSON 先解码再编码一遍，把 \uXXXX 转义还原成
 // 字符再脱敏——模型常把中文写成转义形式，正则在转义文本上匹配不到，读的人解码后看到的却是明文。
 func (o *Observability) jsonText(s string) string {
-	return o.text(normalizeJSON(s))
+	return truncate(o.redactString(s, true), o.maxContent)
 }
 
-// normalizeJSON 把合法 JSON 规整成不转义的形式；不是合法 JSON 时原样返回。
-func normalizeJSON(s string) string {
+// 字段边界限定匹配范围，使 prompt_token_count、secretary 和分页游标等业务字段保留原值。
+var credentialField = regexp.MustCompile(`(?i)(^|[_-])(api[_-]?key|secret[_-]?key|secret[_-]?access[_-]?key|private[_-]?key|client[_-]?secret|secret|password|passwd|authorization|cookie|credentials?|access[_-]?token|refresh[_-]?token|id[_-]?token|x[_-](amz|goog)[_-]signature)$`)
+
+// maskJSONCredentials 处理完整 JSON。普通正文保留原排版，工具的结构化输入输出还要还原转义以供正则匹配。
+func maskJSONCredentials(s string, normalize bool) string {
+	trimmed := strings.TrimSpace(s)
+	if !normalize && (trimmed == "" || (trimmed[0] != '{' && trimmed[0] != '[')) {
+		return s
+	}
 	if !json.Valid([]byte(s)) {
 		return s
 	}
@@ -54,6 +63,9 @@ func normalizeJSON(s string) string {
 	if err := dec.Decode(&v); err != nil {
 		return s
 	}
+	if masked := maskCredentialValues(v); !masked && !normalize {
+		return s
+	}
 	var b strings.Builder
 	enc := json.NewEncoder(&b)
 	enc.SetEscapeHTML(false)
@@ -61,6 +73,29 @@ func normalizeJSON(s string) string {
 		return s
 	}
 	return strings.TrimSuffix(b.String(), "\n")
+}
+
+// maskCredentialValues 仅修改刚从文本解码出的快照。
+func maskCredentialValues(v any) bool {
+	masked := false
+	switch v := v.(type) {
+	case map[string]any:
+		for k, child := range v {
+			if credentialField.MatchString(k) {
+				v[k] = "[REDACTED]"
+				masked = true
+			} else if maskCredentialValues(child) {
+				masked = true
+			}
+		}
+	case []any:
+		for _, child := range v {
+			if maskCredentialValues(child) {
+				masked = true
+			}
+		}
+	}
+	return masked
 }
 
 // 下面几个类型按 GenAI 语义约定的 JSON 结构（gen_ai.input.messages 等）编码消息。
