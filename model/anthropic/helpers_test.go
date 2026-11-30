@@ -19,6 +19,16 @@ import (
 type captured struct {
 	header http.Header
 	body   map[string]any
+	raw    []byte
+}
+
+func (c captured) jsonFields(t *testing.T) map[string]json.RawMessage {
+	t.Helper()
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(c.raw, &fields); err != nil {
+		t.Fatal(err)
+	}
+	return fields
 }
 
 // recorder 记下桩服务收到的全部请求，测试据此断言「发出去的是什么」。
@@ -66,7 +76,7 @@ func newServer(t *testing.T, respond func(w http.ResponseWriter, r *http.Request
 		if err := dec.Decode(&body); err != nil {
 			t.Errorf("请求体不是 JSON 对象: %v\n%s", err, raw)
 		}
-		n := rec.add(captured{header: r.Header.Clone(), body: body})
+		n := rec.add(captured{header: r.Header.Clone(), body: body, raw: raw})
 		respond(w, r, n)
 	}))
 	t.Cleanup(srv.Close)

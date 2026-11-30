@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"reflect"
 	"slices"
 	"strings"
 
@@ -67,9 +66,13 @@ func (c *Client) buildRequest(ctx context.Context, messages []*schema.Message, o
 	if len(tools) > 0 {
 		params.Tools = tools
 	}
+	patches, err := encodeBodyPatches(c.extraBody, o.ExtraBody)
+	if err != nil {
+		return nil, fmt.Errorf("anthropic: merge extra body: %w", err)
+	}
 	// tool_choice 只在真有工具时发（零工具配 tool_choice 是 400）。「有没有工具」看合并 ExtraBody
 	// 之后的请求体：ExtraBody 带了 tools 时整个替换掉上面这组。
-	if choice, ok := toolChoice(o.ToolChoice); ok && wireHasTools(len(tools), c.extraBody, o.ExtraBody) {
+	if choice, ok := toolChoice(o.ToolChoice); ok && wireHasTools(len(tools), patches) {
 		params.ToolChoice = choice
 	}
 
@@ -160,12 +163,12 @@ func (c *Client) buildRequest(ctx context.Context, messages []*schema.Message, o
 	params.Betas = dedupeBetas(append(betas, c.betas...))
 
 	req := &wireRequest{params: params, compactedStart: compactedStart}
-	if len(c.extraBody) > 0 || len(o.ExtraBody) > 0 {
+	if len(patches) > 0 {
 		body, err := json.Marshal(params)
 		if err != nil {
 			return nil, fmt.Errorf("anthropic: encode request: %w", err)
 		}
-		body, err = applyMergePatch(body, c.extraBody, o.ExtraBody)
+		body, err = applyMergePatch(body, patches)
 		if err != nil {
 			return nil, fmt.Errorf("anthropic: merge extra body: %w", err)
 		}
@@ -682,25 +685,14 @@ func toolChoice(tc *schema.ToolChoice) (anthropic.BetaToolChoiceUnionParam, bool
 	return anthropic.BetaToolChoiceUnionParam{}, false
 }
 
-// wireHasTools 判断合并 ExtraBody 之后的请求体里有没有工具：后合并的 ExtraBody 里出现 tools 键时
-// 以它为准（数组整体替换），null 或空数组表示没有。
-func wireHasTools(n int, extras ...map[string]any) bool {
-	has := n > 0
-	for _, extra := range extras {
-		v, ok := extra["tools"]
-		if !ok {
-			continue
-		}
-		has = false
-		if v != nil {
-			if rv := reflect.ValueOf(v); rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array {
-				has = rv.Len() > 0
-			} else {
-				has = true
-			}
+// wireHasTools 以最后一份带 tools 的补丁为准。补丁已经过 JSON 编码，null 与空数组均表示零工具。
+func wireHasTools(n int, patches []map[string]json.RawMessage) bool {
+	for i := len(patches) - 1; i >= 0; i-- {
+		if raw, ok := patches[i]["tools"]; ok {
+			return !bytes.Equal(raw, []byte("null")) && !bytes.Equal(raw, []byte("[]"))
 		}
 	}
-	return has
+	return n > 0
 }
 
 // dedupeBetas 去掉重复的 beta 值，保留首次出现的顺序。
@@ -717,18 +709,14 @@ func dedupeBetas(betas []anthropic.AnthropicBeta) []anthropic.AnthropicBeta {
 	return out
 }
 
-// applyMergePatch 按 RFC 7386 把 patches 依次合并进 JSON 对象 body：对象逐键递归合并，其他值整体
-// 替换，null 删除该键。patch 先经 JSON 往返归一（业务可能传结构体、map[string]string 等）。
-func applyMergePatch(body []byte, patches ...map[string]any) ([]byte, error) {
-	doc, err := decodeObject(body)
-	if err != nil {
-		return nil, err
-	}
-	for _, p := range patches {
-		if len(p) == 0 {
+// encodeBodyPatches 统一编码构造期和按次补丁，字段判定和合并复用同一份 JSON。
+func encodeBodyPatches(extras ...map[string]any) ([]map[string]json.RawMessage, error) {
+	var patches []map[string]json.RawMessage
+	for _, extra := range extras {
+		if len(extra) == 0 {
 			continue
 		}
-		raw, err := json.Marshal(p)
+		raw, err := json.Marshal(extra)
 		if err != nil {
 			return nil, err
 		}
@@ -736,43 +724,66 @@ func applyMergePatch(body []byte, patches ...map[string]any) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		mergeObject(doc, patch)
+		patches = append(patches, patch)
+	}
+	return patches, nil
+}
+
+// applyMergePatch 按 RFC 7386 依次合并 patch。对象逐键递归合并，其他值整体替换，null 删除该键。
+// 未触及的值保留原始 JSON，工具定义、系统消息和带签名的历史块沿用原来的键序和数值写法。
+func applyMergePatch(body []byte, patches []map[string]json.RawMessage) ([]byte, error) {
+	doc, err := decodeObject(body)
+	if err != nil {
+		return nil, err
+	}
+	for _, patch := range patches {
+		if err := mergeObject(doc, patch); err != nil {
+			return nil, err
+		}
 	}
 	return json.Marshal(doc)
 }
 
-// decodeObject 解一个 JSON 对象，数字保留原文（json.Number），重新编码时不变形。
-func decodeObject(raw []byte) (map[string]any, error) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	var m map[string]any
-	if err := dec.Decode(&m); err != nil {
+// decodeObject 只解开对象的直接子键，各值保留为原始 JSON。
+func decodeObject(raw []byte) (map[string]json.RawMessage, error) {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
 		return nil, err
 	}
 	if m == nil {
-		m = map[string]any{}
+		m = make(map[string]json.RawMessage)
 	}
 	return m, nil
 }
 
-// mergeObject 是 RFC 7386 的 MergePatch：patch 里的对象与 dst 里的对象递归合并；dst 里没有对象时
-// 当作空对象合并（patch 对象里的 null 同样被去掉）。
-func mergeObject(dst, patch map[string]any) {
+// mergeObject 仅在补丁值是对象时解析相应子树。原值缺失或为其他类型时，从空对象开始合并。
+func mergeObject(dst, patch map[string]json.RawMessage) error {
 	for k, v := range patch {
-		if v == nil {
+		if bytes.Equal(v, []byte("null")) {
 			delete(dst, k)
 			continue
 		}
-		pm, isObj := v.(map[string]any)
-		if !isObj {
+		if v[0] != '{' {
 			dst[k] = v
 			continue
 		}
-		dm, ok := dst[k].(map[string]any)
-		if !ok {
-			dm = map[string]any{}
+		pm, err := decodeObject(v)
+		if err != nil {
+			return err
 		}
-		mergeObject(dm, pm)
-		dst[k] = dm
+		dm := make(map[string]json.RawMessage)
+		if original := dst[k]; len(original) > 0 && original[0] == '{' {
+			if err := json.Unmarshal(original, &dm); err != nil {
+				return err
+			}
+		}
+		if err := mergeObject(dm, pm); err != nil {
+			return err
+		}
+		dst[k], err = json.Marshal(dm)
+		if err != nil {
+			return err
+		}
 	}
+	return nil
 }

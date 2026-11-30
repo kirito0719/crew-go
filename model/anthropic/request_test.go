@@ -3,6 +3,7 @@ package anthropic_test
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
@@ -183,6 +184,7 @@ func TestWithTools_ReturnsCopy(t *testing.T) {
 // TestToolChoice：required 降为不指定（Opus 5.5 对强制选工具 400）；none 原样发；没有工具时都不发。
 func TestToolChoice(t *testing.T) {
 	tools := model.WithTools([]*schema.ToolInfo{{Name: "f"}, {Name: "g"}})
+	none := model.WithToolChoice(schema.ToolChoiceNone)
 	cases := []struct {
 		name   string
 		opts   []model.Option
@@ -195,6 +197,11 @@ func TestToolChoice(t *testing.T) {
 		{"没有工具不发", []model.Option{model.WithToolChoice(schema.ToolChoiceNone)}, "", 0},
 		{"白名单滤光了也不发", []model.Option{tools, model.WithAllowedTools("h"), model.WithToolChoice(schema.ToolChoiceNone)}, "", 0},
 		{"白名单只留命中的", []model.Option{tools, model.WithAllowedTools("g")}, "", 1},
+		{"原始 JSON null 清除工具", []model.Option{tools, none, model.WithExtraBody(map[string]any{"tools": json.RawMessage(`null`)})}, "", 0},
+		{"原始 JSON 空数组替换工具", []model.Option{tools, none, model.WithExtraBody(map[string]any{"tools": json.RawMessage(`[ ]`)})}, "", 0},
+		{"原始 JSON 添加工具后发送 none", []model.Option{none, model.WithExtraBody(map[string]any{
+			"tools": json.RawMessage(`[{"name":"f","input_schema":{"type":"object"}}]`),
+		})}, `{"type":"none"}`, 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

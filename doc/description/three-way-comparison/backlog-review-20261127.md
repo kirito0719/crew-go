@@ -40,6 +40,10 @@
 
 **建议沿用默认策略，优先稳定同一工具回合的实际送模前缀。** 保留原始签名块的顺序和工具配对，减少无意的 System、工具顺序和 schema 变化。确需变更前缀时，在完整工具组之后切到新的回放边界，或按策略淘汰旧签名。宿主派发始终执行当前权限。用现有 `input_transformations` 标注和缓存读写量核对代价，严格模式用于兼容性验收和必须保留推理的调用。遇到确定性的绑定错误时，改变回放窗口或策略才重发。
 
+本地 HTTP 桩向 BasicAgent 返回 Claude 格式的摘要和签名块，回归覆盖工具审批、存档往返和冷续跑。旧实现只在续跑增加 `metadata` 就会重排工具定义和签名前的工具参数键。合并补丁时保留未触及值的原始 JSON，续跑请求沿用摘要、签名块和配对结果。实际前缀变更后的丢块次数及缓存读写量还需真 API 验收。 [本地请求回归](../../../model/anthropic/replay_resume_test.go)
+
+工具选择也按同一份 JSON 补丁判断。原始 JSON `null` 和空数组清空工具时，省略框架生成的 `tool_choice: none`。 [工具选择回归](../../../model/anthropic/request_test.go)
+
 ### Q11 · 工具审批与风险策略
 
 本地验证共享 MCP 目录按 Handoff 成员隔离检索范围、工具绑定及审批，允许记忆不跨任务，续跑使用原审批对应的参数。OpenAI Agents SDK 让宿主按解析后的参数决定是否审批，LangChain 支持 approve/edit/reject。MCP 要求将不受信服务器的工具标注视为不可信输入。[成员隔离](../../../agent_v2/tool_search_member_policy_test.go) · [按任务隔离审批](../../../agent_v2/approval_cross_task_test.go) · [OpenAI Approvals](https://openai.github.io/openai-agents-python/human_in_the_loop/) · [LangChain HITL](https://docs.langchain.com/oss/python/langchain/human-in-the-loop) · [MCP Tools](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)

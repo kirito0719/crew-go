@@ -120,6 +120,8 @@ thinking 模型（DeepSeek deepseek-reasoner / Qwen3 thinking 等）的 wire 协
 
 `WithExtraBody`（构造期）与 `model.WithExtraBody`（按次）按 **JSON merge patch（RFC 7386）** 并进请求体：对象逐键递归合并、null 删除键——跟 `model/openai` 的顶层整键覆盖不同，`{"output_config": {"effort": "high"}}` 不会冲掉 `output_config.format`。
 
+合并只展开被补丁修改的对象。仅更新 `metadata` 时，`system`、工具定义和带签名的历史沿用原来的 JSON 表示，包括工具参数中的键序和数字写法。`model.WithToolChoice` 生成的 `none` 只在合并 `ExtraBody` 后的工具列表非空时发出，补丁中的 JSON `null` 和 `[]` 都表示零工具。流式与非流式生成共用请求投影，计数从投影中选取端点接受的字段。 [审批续跑回归](../../model/anthropic/replay_resume_test.go) · [计数请求回归](../../model/anthropic/token_count_test.go)
+
 ### 5.2 assistant 消息原样回放
 
 thinking 块带签名，签名绑定它产生时的前缀（`system`、`tools`、之前的每条消息）；回放时 API 重算比对，对不上的块按 `prefix_mismatch_behavior` 丢掉或让请求 400。`schema.Message` 把文本拼成一个 `Content`、工具调用单列，从它重建 assistant 消息会改掉块的顺序与边界（Opus 5.5 的进度说明 thinking 块就夹在工具调用之间）。所以：
@@ -143,7 +145,7 @@ thinking 块带签名，签名绑定它产生时的前缀（`system`、`tools`�
 - 用量：`InputTokens` 含 cache 读写两部分，`CachedInputTokens` = cache 读，`CacheCreationInputTokens` = cache 写，`OutputTokens` 是 API 的 `output_tokens` 原样（含 thinking，计费口径），`ThinkTokens` = 其中的 `output_tokens_details.thinking_tokens`。服务端回退时只计接着答的那次尝试（被拒的那次在 `usage.iterations` 里，不汇总）。服务端压缩那一步的用量也不在顶层 usage 里（顶层只算模型答的那一轮，`InputTokens` 就是压缩之后的上下文，按它估上下文大小仍然对），每次压缩一项记在标注 `anthropic.compaction`（`anthropic.Compactions(msg)` 读；iterations 没报而 content 里有 compaction 块时补一项 0）。
 - 采样参数（`model.WithTemperature` / `WithTopP`）原样转发：Opus 4.7 起的 Opus 模型只要带上就返回 400，Fable 5.1 / Haiku 5.5 只接受默认值；确定性失败、不重试。
 
-调用方可用 `client.CountInputTokens(ctx, messages, opts...)` 获取 Claude 计数端点返回的输入 token 估计。它复用生成请求的可计数字段，保留签名 thinking、工具参数和合并后的 `ExtraBody`。调用方显式发起计数，Agent 的本地压缩阈值沿用消息估算。计费及缓存指标以生成响应的 `Usage` 为准。 [Anthropic token counting](https://platform.claude.com/docs/en/build-with-claude/token-counting)
+调用方可用 `client.CountInputTokens(ctx, messages, opts...)` 获取 Claude 计数端点返回的输入 token 估计。它从合并后的生成请求里选取可计数字段，保留其中的签名 thinking 和工具参数。调用方显式发起计数，Agent 的本地压缩阈值沿用消息估算。计费及缓存指标以生成响应的 `Usage` 为准。 [Anthropic token counting](https://platform.claude.com/docs/en/build-with-claude/token-counting)
 
 ### 5.4 跟 crew-go 其他功能的冲突
 

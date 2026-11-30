@@ -1,6 +1,7 @@
 package anthropic_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -13,12 +14,13 @@ import (
 )
 
 func TestCountInputTokens_ReusesSignedThinkingAndRequestOptions(t *testing.T) {
+	const rawInput = `{"region":"east","id":9007199254740993}`
 	srv, rec := newServer(t, func(w http.ResponseWriter, r *http.Request, n int) {
 		switch n {
 		case 1:
 			replyJSON(w, http.StatusOK, message([]any{
 				map[string]any{"type": "thinking", "thinking": "", "signature": "opaque-signature"},
-				map[string]any{"type": "tool_use", "id": "lookup-id", "name": "lookup", "input": map[string]any{"id": json.Number("9007199254740993")}},
+				map[string]any{"type": "tool_use", "id": "lookup-id", "name": "lookup", "input": json.RawMessage(rawInput)},
 			}, "tool_use", nil))
 		case 2:
 			if r.Method != http.MethodPost || r.URL.Path != "/v1/messages/count_tokens" {
@@ -60,8 +62,9 @@ func TestCountInputTokens_ReusesSignedThinkingAndRequestOptions(t *testing.T) {
 		t.Fatal(err)
 	}
 	countReq, generated := rec.at(t, 1), rec.at(t, 2)
+	countFields, generatedFields := countReq.jsonFields(t), generated.jsonFields(t)
 	for _, key := range []string{"model", "system", "messages", "tools", "thinking", "output_config", "cache_control"} {
-		if got, want := canon(t, countReq.body[key]), canon(t, generated.body[key]); got != want || got == "null" {
+		if got, want := countFields[key], generatedFields[key]; len(got) == 0 || !bytes.Equal(got, want) {
 			t.Errorf("计数的 %s = %s，生成请求 = %s", key, got, want)
 		}
 	}
@@ -73,8 +76,8 @@ func TestCountInputTokens_ReusesSignedThinkingAndRequestOptions(t *testing.T) {
 	if got := str(countReq.body, "messages", 1, "content", 0, "signature"); got != "opaque-signature" {
 		t.Fatalf("恢复的签名 = %q", got)
 	}
-	if got := str(countReq.body, "messages", 1, "content", 1, "input", "id"); got != "9007199254740993" {
-		t.Fatalf("大整数在计数请求中失真，实际 %s", got)
+	if !bytes.Contains(countFields["messages"], []byte(`"input":`+rawInput)) {
+		t.Fatalf("计数请求应保留工具参数的键序及大整数，实际 %s", countFields["messages"])
 	}
 	if got := str(countReq.body, "output_config", "effort"); got != "high" {
 		t.Errorf("计数应使用按次合并的 effort，实际 %q", got)
