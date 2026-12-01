@@ -4,7 +4,7 @@
 
 [逐条核验台账](backlog-audit.md)记录关闭、归并、已决和待验收的证据。[历史 TODO 快照](todo-history.md)保留原表、旧优先级快照和审计过程。
 
-共 **18 项**。P1 **0**、P2 **3**、P3 **15**。待决 **11**、验收 **7**。Q13 已实现待写历史恢复和按提交状态送模。[Q13 决策与回归](../description/three-way-comparison/conversation-history.md#q13-提交投影和待写恢复)
+共 **18 项**。P1 **0**、P2 **3**、P3 **15**。待决 **10**、验收 **8**。Q08 已完成本地修复，转入 Claude 实机验收。Q13 已实现待写历史恢复和按提交状态送模。[Q13 决策与回归](../description/three-way-comparison/conversation-history.md#q13-提交投影和待写恢复)
 
 [2026-11-27 本地验证与设计建议](../description/three-way-comparison/backlog-review-20261127.md)逐项记录 7 项验收的本地结果、剩余前置条件及 11 项设计的行业对照和 crew-go 取舍。
 
@@ -21,7 +21,7 @@
 - **Q12。** 后台工作进程可报告阶段和证据，挂起和接手保留最新已提交进度。visit、自动重放策略和目标驱动调度仍需各自的契约及场景。[后台任务](../v2/durable-background-agent.md#阶段进度与证据)
 - **Q17。** 已在本地观察 PostgreSQL 的表达式索引在不同查询计划下的表现。历史保留期、导出和索引选型需要部署负载。MicroCompact 转存可单独设置保留期。[转存契约](../v2/context-compaction.md)
 
-发布验收另按前置条件安排。A02、A09 需要发布候选或目标环境。A03 需要脱敏的业务请求及每条请求的正确分支，例如“查发货进度”交给订单物流，“查退款进度”交给退货退款，再用候选模型测接管门槛。A05、A06 以及 A07、A15 的真模型部分需要相应供应商和可用凭据。[路由样本格式](../../example/decision/routing_eval/dataset.go)
+发布验收另按前置条件安排。A02、A09 需要发布候选或目标环境。A03 需要脱敏的业务请求及每条请求的正确分支，例如“查发货进度”交给订单物流，“查退款进度”交给退货退款，再用候选模型测接管门槛。A05、A06、Q08 以及 A07、A15 的真模型部分需要相应供应商和可用凭据。[路由样本格式](../../example/decision/routing_eval/dataset.go)
 
 ## P2 · 业务回归与发布验收
 
@@ -42,7 +42,7 @@
 | Q01 | 待决 | 可插拔 Sandbox 的一致性边界 | 现有 `Sandbox` 和工具适配器只提供约定及单测。确定哪些文件、网络、进程及取消语义由每个应用实现保证，是否要落可共享 conformance。 [现行契约](../v2/sandbox.md) · [接口](../../sandbox/sandbox.go) |
 | Q05 | 待决 | 引入 AgenticMessage 或继续使用现行消息契约 | 对照现行 `schema.Message`、历史与流式适配器，决定是否需要双格式。依赖明确的跨 provider/消息生命周期诉求。 [演进状态](../description/three-way-comparison/eino-langgraph-upgrades.md) |
 | Q06 | 待决 | 故障分析 RCA 立项 | 已有设计提案。确认业务场景、知识来源和可信验收样本，再选择最小实现范围。 [设计](../v2/fault-analysis-system.md) |
-| Q08 | 待决 | 让 Claude 的签名 thinking 与压缩、工具和缓存前缀共存 | 服务端压缩从有效摘要开始回放，超窗重试按实际摘要窗口裁剪。调整无关 `ExtraBody` 字段时保留签名历史和工具定义的原始序列化。剩余真 API 验收核对 System 与工具集实际变化时的丢块和缓存读写量。历史 TODO 321、352、525。 [送模契约](../v2/model-adaptation.md#54-跟-crew-go-其他功能的冲突) · [本地回归](../../model/anthropic/replay_resume_test.go) |
+| Q08 | 验收 | 让 Claude 的签名 thinking 与压缩、工具和缓存前缀共存 | 服务端压缩从有效摘要开始回放，超窗重试按实际摘要窗口裁剪。调整无关 `ExtraBody` 字段时保留签名历史和工具定义的原始序列化。剩余真 API 验收核对 System 与工具集实际变化时的丢块和缓存读写量。历史 TODO 321、352、525。 [送模契约](../v2/model-adaptation.md#54-跟-crew-go-其他功能的冲突) · [本地回归](../../model/anthropic/replay_resume_test.go) |
 | Q11 | 待决 | 工具审批如何按风险升级和允许模型请求 | Handoff 共享 MCP 目录的成员审批与执行已回归。风险默认行为、异步观察转同步确认、模型主动申请及理由仍需业务风险策略。历史 TODO 410、417、438。 |
 | Q12 | 待决 | 框架任务状态和调度约束的演进 | 阶段进度及租约接手已验收。检查 visit/化身、按调用单元声明 replay-safety、节点外围部署的预算、goal 的显式激活。历史 TODO 356、407、574。 |
 | Q13 | 待决 | 历史留存和放弃记录 | 已落实可恢复待写批次、条件否决的审计保留和提交投影。用户放弃时原话与状态的留存范围按应用策略决定。历史 TODO 106、448 及 ISSUE-98。 [实现与复核](../description/three-way-comparison/conversation-history.md#q13-提交投影和待写恢复) |
