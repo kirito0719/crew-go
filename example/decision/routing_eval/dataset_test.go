@@ -113,3 +113,19 @@ func writeFixture(t *testing.T, dir, name, data string) string {
 	}
 	return path
 }
+
+func TestExternalRoutesMustBeUsablePredictions(t *testing.T) {
+	for _, name := range []string{"desk/sales", "desk#1", "desk@1", "__end__", fallbackBranch, noRoute, "__start__"} {
+		t.Run(name, func(t *testing.T) {
+			file := writeFixture(t, t.TempDir(), "routes.json", strings.Replace(testRoutes, `"order"`, fmt.Sprintf("%q", name), 1))
+			_, err := loadScenarios(file)
+			if name == "__start__" {
+				if err != nil {
+					t.Fatalf("合法分支被拒绝: %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), name) {
+				t.Fatalf("场景应定位不可用分支 %q，实际 %v", name, err)
+			}
+		})
+	}
+}

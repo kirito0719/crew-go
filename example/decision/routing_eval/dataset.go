@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"strings"
+
+	"crew-go/agent_v2"
 )
 
 //go:embed cases.jsonl cases_hard.jsonl cases_real.jsonl
@@ -276,6 +278,12 @@ func loadScenarios(path string) ([]scenario, error) {
 		for _, r := range sc.Routes {
 			if strings.TrimSpace(r.Name) == "" || names[r.Name] || strings.TrimSpace(r.DescZH) == "" {
 				return nil, fmt.Errorf("%s: scenario %q requires unique route names and desc_zh (route %q)", path, sc.ID, r.Name)
+			}
+			if err := agent_v2.ValidateRoutingBranchName(r.Name); err != nil {
+				return nil, fmt.Errorf("%s: scenario %q: %w", path, sc.ID, err)
+			}
+			if r.Name == noRoute {
+				return nil, fmt.Errorf("%s: scenario %q: route %q is reserved for missing predictions", path, sc.ID, r.Name)
 			}
 			names[r.Name] = true
 		}

@@ -224,6 +224,18 @@ func WithRoutingMaxRetries(n int) RoutingOption {
 	return func(r *RoutingAgent) { r.retryCfg = compose_v2.SimpleRetry(n) }
 }
 
+// ValidateRoutingBranchName 校验 [RoutingAgent.AddBranch] 接受的业务分支名。
+// 名称需符合存档命名空间规则，且不能占用图终点或内部兜底分支。
+func ValidateRoutingBranchName(name string) error {
+	if err := compose_v2.ValidateNodeIDForNS(name); err != nil {
+		return err
+	}
+	if name == fallbackBranchName || name == string(compose_v2.EndNode) {
+		return fmt.Errorf("reserved routing branch name %q", name)
+	}
+	return nil
+}
+
 // AddBranch 追加候选分支。链式。
 //
 // 构造期 panic 的情形：agent 为 nil（含 typed nil）、name 不符合 ns 命名规范（含 "/" "#" "@"
@@ -234,22 +246,8 @@ func (r *RoutingAgent) AddBranch(name string, ag Agent) *RoutingAgent {
 	if IsNilAgent(ag) {
 		panic(fmt.Sprintf("RoutingAgent.AddBranch: name %q has nil agent (含 Go typed nil interface 陷阱)", name))
 	}
-	// 名字会拼进分支的节点 ID 与存档命名空间，不符合 ns 命名规范的在构造期就报，不等到 Run 期
-	// 建图时才发现、还被外层当成可重试的错误。
-	if err := compose_v2.ValidateNodeIDForNS(name); err != nil {
-		panic(fmt.Sprintf("RoutingAgent.AddBranch: name %q invalid for ns: %v", name, err))
-	}
-	// 拒绝框架保留名 "__fallback__"：配了 WithRoutingFallback 时，它在建图时注册成这个名字的
-	// 内部分支，业务同名要到 Run 期建图才报重名。没配兜底时同名分支其实能用，这里一律拒绝，
-	// 免得以后加上兜底才炸。
-	if name == fallbackBranchName {
-		panic(fmt.Sprintf("RoutingAgent.AddBranch: name %q 是框架保留名（fallback 内部用），请换名", name))
-	}
-	// 路由目标 "__end__" 会被当成图的终点：同名分支永远跑不到，选中它的请求 Run 返回
-	// err == nil 且没有产出。只拒这一个名字——分支节点带 worker_ 前缀，"__start__" 不会撞名。
-	// 低层 RoutingAgentBuilder.AddBranch 也拦，这里早一步在构造期报出来。
-	if name == string(compose_v2.EndNode) {
-		panic(fmt.Sprintf("RoutingAgent.AddBranch: name %q 会被当成图的终点，请换名", name))
+	if err := ValidateRoutingBranchName(name); err != nil {
+		panic(fmt.Sprintf("RoutingAgent.AddBranch: %v", err))
 	}
 	// 重名校验：低层 builder 在 Run 期建图时也会报重名，这里提前到构造期。与
 	// ParallelAgent.AddBranch / PlanAgent.AddSubAgent 协议对称。

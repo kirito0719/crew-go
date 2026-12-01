@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
@@ -58,8 +59,13 @@ func (c *Client) CountInputTokens(ctx context.Context, messages []*schema.Messag
 	if err != nil {
 		return 0, c.requestError(err)
 	}
-	if resp == nil || !resp.JSON.InputTokens.Valid() || resp.InputTokens < 0 {
-		return 0, &model.APIError{Provider: ProviderName, Err: errors.New("invalid token counting response")}
+	// SDK 的整数字段也接受字符串，并会截断小数。预算只采用原始响应里真实报告的非负整数。
+	if resp != nil {
+		n, err := strconv.ParseInt(resp.JSON.InputTokens.Raw(), 10, 64)
+		if err == nil && n >= 0 {
+			return n, nil
+		}
 	}
-	return resp.InputTokens, nil
+
+	return 0, &model.APIError{Provider: ProviderName, Err: errors.New("invalid token counting response")}
 }

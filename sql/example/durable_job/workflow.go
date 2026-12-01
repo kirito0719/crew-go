@@ -71,7 +71,7 @@ func newRunner(ctx context.Context, db *dbsql.DB, service jobService) (*runner, 
 }
 
 func (r *runner) create(ctx context.Context, id, input string, deadline time.Time) error {
-	// 先记任务身份与幂等键，提交作业在图内进行。
+	// 先记任务身份与幂等键，提交作业在图内进行。外部系统的键保留期需覆盖在途提交和重放窗口。
 	_, err := r.db.ExecContext(ctx, "INSERT INTO job_wait (id, input, deadline) VALUES (?, ?, ?)",
 		id, input, deadline.UnixMilli())
 	return err
@@ -91,7 +91,17 @@ func (r *runner) waitForJob(ctx context.Context, _ compose_v2.Channels) ([]compo
 	if err != nil {
 		return nil, err
 	}
-	if j.handle == "" {
+	// 首次执行也可能已过截止时间。先核对已完成的外部结果，再决定是否提交。
+	if now := time.Now(); j.decision == "" && j.handle == "" && j.deadline <= now.UnixMilli() {
+		if err := r.reconcileDecision(ctx, j, now); err != nil {
+			return nil, err
+		}
+		j, err = r.load(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if j.handle == "" && j.decision != completed {
 		j.handle, err = r.recoverHandle(ctx, j)
 		if err != nil {
 			return nil, err
@@ -136,10 +146,15 @@ func (r *runner) recoverHandle(ctx context.Context, j job) (string, error) {
 	return handle, err
 }
 
-func (r *runner) choose(ctx context.Context, id, decision, result string) error {
+func (r *runner) choose(ctx context.Context, id, decision string, remote *externalJob) error {
 	// 完成回调、取消与超时在同一槽竞争，先落库的一方决定终态。
-	_, err := r.db.ExecContext(ctx, "UPDATE job_wait SET decision = ?, result = ? WHERE id = ? AND decision = ''",
-		decision, result, id)
+	var result, handle string
+	if remote != nil {
+		result, handle = remote.result, remote.handle
+	}
+	_, err := r.db.ExecContext(ctx, `UPDATE job_wait SET decision = ?, result = ?,
+		handle = CASE WHEN handle = '' THEN ? ELSE handle END WHERE id = ? AND decision = ''`,
+		decision, result, handle, id)
 	return err
 }
 
@@ -241,10 +256,10 @@ func (r *runner) reconcileDecision(ctx context.Context, j job, now time.Time) er
 		return err
 	}
 	if remote != nil && remote.completed {
-		return r.choose(ctx, j.id, completed, remote.result)
+		return r.choose(ctx, j.id, completed, remote)
 	}
 	if j.deadline <= now.UnixMilli() {
-		return r.choose(ctx, j.id, timedOut, "")
+		return r.choose(ctx, j.id, timedOut, nil)
 	}
 	return nil
 }
@@ -278,7 +293,7 @@ func (r *runner) callback(w http.ResponseWriter, req *http.Request) {
 			http.Error(w, "job result unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		if err := r.choose(ctx, body.ID, completed, remote.result); err != nil {
+		if err := r.choose(ctx, body.ID, completed, remote); err != nil {
 			http.Error(w, "job result could not be saved", http.StatusServiceUnavailable)
 			return
 		}

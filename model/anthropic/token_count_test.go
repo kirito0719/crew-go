@@ -110,3 +110,24 @@ func TestCountInputTokens_ReportsProviderFailure(t *testing.T) {
 		t.Fatalf("缺少 input_tokens 的响应应报错，实际 %d, %v", n, err)
 	}
 }
+
+func TestCountInputTokensIntegerBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		raw   string
+		want  int64
+		valid bool
+	}{
+		{"0", 0, true}, {"9007199254740993", 9007199254740993, true}, {"9223372036854775807", 9223372036854775807, true},
+		{"1.5", 0, false}, {"-1", 0, false}, {"9223372036854775808", 0, false}, {`"2"`, 0, false}, {"null", 0, false},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			srv, _ := newServer(t, func(w http.ResponseWriter, _ *http.Request, _ int) {
+				replyJSON(w, http.StatusOK, map[string]any{"input_tokens": json.RawMessage(tc.raw)})
+			})
+			n, err := newClient(srv).CountInputTokens(t.Context(), []*schema.Message{schema.UserMessage("计数")})
+			if (err == nil) != tc.valid || n != tc.want {
+				t.Fatalf("input_tokens=%s 得到 %d, %v", tc.raw, n, err)
+			}
+		})
+	}
+}

@@ -87,11 +87,12 @@ func TestDurableJob_CallbackBeforeCheckpointWakesOriginalTask(t *testing.T) {
 func TestDurableJob_CompletionTimeoutCancelHaveOneOutcome(t *testing.T) {
 	a, b, provider := fixture(t)
 	ctx := t.Context()
-	now := time.Now()
+	// 将仲裁时刻放在首次派发之后，alpha 到期时与完成和取消竞争。
+	arbitrationTime := time.Now().Add(time.Minute)
 	for _, id := range []string{"alpha", "beta"} {
-		deadline := now.Add(time.Hour)
+		deadline := arbitrationTime.Add(time.Hour)
 		if id == "alpha" {
-			deadline = now
+			deadline = arbitrationTime
 		}
 		if err := a.create(ctx, id, "request-"+id, deadline); err != nil {
 			t.Fatal(err)
@@ -113,19 +114,19 @@ func TestDurableJob_CompletionTimeoutCancelHaveOneOutcome(t *testing.T) {
 	})
 	wg.Go(func() {
 		<-start
-		if err := b.choose(ctx, "alpha", cancelled, ""); err != nil {
+		if err := b.choose(ctx, "alpha", cancelled, nil); err != nil {
 			t.Error(err)
 		}
 	})
 	wg.Go(func() {
 		<-start
-		if err := b.choose(ctx, "alpha", timedOut, ""); err != nil {
+		if err := b.choose(ctx, "alpha", timedOut, nil); err != nil {
 			t.Error(err)
 		}
 	})
 	close(start)
 	wg.Wait()
-	if err := b.reconcile(ctx, now); err != nil {
+	if err := b.reconcile(ctx, arbitrationTime); err != nil {
 		t.Fatal(err)
 	}
 	winner, err := b.load(ctx, "alpha")
@@ -147,7 +148,7 @@ func TestDurableJob_CompletionTimeoutCancelHaveOneOutcome(t *testing.T) {
 	if status := sendCallback(ctx, a, "alpha"); status != http.StatusAccepted {
 		t.Fatalf("duplicate callback status %d", status)
 	}
-	if err := a.choose(ctx, "alpha", cancelled, ""); err != nil {
+	if err := a.choose(ctx, "alpha", cancelled, nil); err != nil {
 		t.Fatal(err)
 	}
 	assertJob(t, b, "alpha", winner.handle, winner.decision, winner.result)
@@ -158,7 +159,7 @@ func TestDurableJob_ScanRecoversMissedNotificationBeforeTimeout(t *testing.T) {
 	a, b, provider := fixture(t)
 	ctx := t.Context()
 	now := time.Now()
-	if err := a.create(ctx, "missed", "request", now); err != nil {
+	if err := a.create(ctx, "missed", "request", now.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.drive(ctx, "missed"); err != nil {
@@ -167,7 +168,7 @@ func TestDurableJob_ScanRecoversMissedNotificationBeforeTimeout(t *testing.T) {
 	if err := provider.complete(ctx, "missed", "recovered-artifact"); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.reconcile(ctx, now); err != nil {
+	if err := b.reconcile(ctx, now.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	assertJob(t, b, "missed", "", completed, "recovered-artifact")
@@ -200,7 +201,7 @@ func TestDurableJob_LateNotificationAfterCancellationAcknowledged(t *testing.T) 
 	if err := a.drive(ctx, "cancel"); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.choose(ctx, "cancel", cancelled, ""); err != nil {
+	if err := b.choose(ctx, "cancel", cancelled, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.drive(ctx, "cancel"); err != nil {
@@ -261,5 +262,75 @@ func assertBuildCount(t *testing.T, db *dbsql.DB, want int) {
 	var n int
 	if err := db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM builds").Scan(&n); err != nil || n != want {
 		t.Fatalf("external system created %d builds, want %d: %v", n, want, err)
+	}
+}
+
+// 外部已完成并发出通知，句柄写入前应用退出。即使外部随后回收作业，已保存的结果也足以交付。
+func TestDurableJob_RecordedCompletionSurvivesProviderRetention(t *testing.T) {
+	a, b, provider := fixture(t)
+	ctx := t.Context()
+	if err := a.create(ctx, "retired", "request", time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	handle, err := provider.submit(ctx, "retired", "request")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.complete(ctx, "retired", "artifact"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.reconcileDecision(ctx, job{id: "retired"}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.db.ExecContext(ctx, "DELETE FROM builds WHERE id='retired'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.reconcile(ctx, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	assertBuildCount(t, provider.db, 0)
+	j, err := b.load(ctx, "retired")
+	if err != nil || j.handle != handle || !j.delivered || j.result != "artifact" || j.decision != completed {
+		t.Fatalf("已提交的产物未交付: %+v, %v", j, err)
+	}
+}
+
+func TestDurableJob_ExpiredAtInitialDispatch(t *testing.T) {
+	a, _, provider := fixture(t)
+	ctx := t.Context()
+	if err := a.create(ctx, "expired-at-start", "request", time.Now().Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.drive(ctx, "expired-at-start"); err != nil {
+		t.Fatal(err)
+	}
+	assertBuildCount(t, provider.db, 0)
+	j, err := a.load(ctx, "expired-at-start")
+	if err != nil || !j.delivered || j.decision != timedOut {
+		t.Fatalf("到期任务未正确结算: %+v, %v", j, err)
+	}
+}
+
+// 旧版可能先持久化完成结果、后写句柄。外部服务已不可用时，两个宿主仍可交付同一份回执。
+func TestDurableJob_LegacyReceiptWithoutHandle(t *testing.T) {
+	a, b, provider := fixture(t)
+	ctx := t.Context()
+	if err := a.create(ctx, "legacy", "request", time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.ExecContext(ctx, "UPDATE job_wait SET decision='completed', result='artifact' WHERE id='legacy'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range []*runner{b, a} {
+		if status := sendCallback(ctx, host, "legacy"); status != http.StatusAccepted {
+			t.Fatalf("完成回执重放状态 %d", status)
+		}
+		j, err := host.load(ctx, "legacy")
+		if err != nil || !j.delivered || j.handle != "" || j.result != "artifact" || j.decision != completed {
+			t.Fatalf("旧回执未交付：%+v, %v", j, err)
+		}
 	}
 }
