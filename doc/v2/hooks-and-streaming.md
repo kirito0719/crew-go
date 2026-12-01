@@ -201,7 +201,7 @@ OnModelEnd (final 完整)       ↓ (final 走 session.Events 写审计)
 - **chunk 流** — `EventSink.Send(Event{Type:"chunk"})` → `OnNodeEvent` → 业务 SSE — **不写 session**
 - **final 流** — `OnModelEnd` 拿到聚合完整 message → 业务 hook 写审计/billing — **进 session.Events**
 
-业务**不应**自己拼 chunk 算 final — 框架自动聚合.
+多个分片分别携带结束原因和用量时，最终消息的 `Metadata` 同时保留两者。用量取模型最后报告的累计值，逐词元概率按分片顺序拼接。[回归测试](../../agent_v2/stream_fallback_test.go)
 
 ## 7. mid-stream Interrupt + reset_stream + run_id (R10-A)
 

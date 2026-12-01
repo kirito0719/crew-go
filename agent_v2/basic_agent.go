@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"maps"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -4084,18 +4085,8 @@ func streamOrGenerate(ctx context.Context, llm model.ChatModel, in []*schema.Mes
 		// 上层编排能看到。merge 策略 last-write-wins 让最后一 chunk
 		// 的 annotation 覆盖之前——业务一般在最终 chunk 设 annotation 表达"提交"。
 		mergedAnnotations map[string]any
-		// finalUsage Round 8 集成验证 fix: stream 末尾 usage chunk (openai client
-		// include_usage 返 choices 空 + Metadata.Usage 非空) 的 token. 聚合循环捕获,
-		// finalize 设到 out.Metadata.Usage 让 OnModelEnd / observability token metric
-		// 拿到. 之前聚合只取 Content/ToolCalls/Annotations 漏 Usage → stream 模式 token
-		// 全失效 (真 deepseek 集成验证暴露).
-		finalUsage *schema.MessageUsage
-		// finalModel response model name (跨 provider 集成验证 fix) — observability
-		// gen_ai.request.model / response.model 用. 聚合捕获, finalize 设 out.Metadata.Model.
-		finalModel string
-		// finalSystem provider 名 (gen_ai.provider.name) — model client 透传, 聚合捕获,
-		// finalize 设 out.Metadata.System 让 OnModelEnd 记 gen_ai.provider.name span attr.
-		finalSystem string
+		mergedMetadata    schema.MessageMetadata
+		hasMetadata       bool
 		// onlyChunk / chunkCount：流里只有一个片段时整条采用它（见循环之后）。
 		onlyChunk  *schema.Message
 		chunkCount int
@@ -4140,7 +4131,7 @@ func streamOrGenerate(ctx context.Context, llm model.ChatModel, in []*schema.Mes
 				})
 				compose_v2.ForgetStream(ctx, runID) // 撤过了：所在的尝试作废时不再撤一次
 			}
-			return nil, model.WithFailureUsage(fmt.Errorf("stream recv: %w", recvErr), finalUsage, finalSystem, finalModel)
+			return nil, model.WithFailureUsage(fmt.Errorf("stream recv: %w", recvErr), mergedMetadata.Usage, mergedMetadata.System, mergedMetadata.Model)
 		}
 		if chunk == nil {
 			continue
@@ -4162,17 +4153,28 @@ func streamOrGenerate(ctx context.Context, llm model.ChatModel, in []*schema.Mes
 		if chunk.Refusal != "" {
 			finalRefusal.WriteString(chunk.Refusal)
 		}
-		// Round 8 集成验证 fix: 捕获 stream chunk 的 token (include_usage) + model name
-		// (response model, observability gen_ai.request.model label 用).
-		if chunk.Metadata != nil {
-			if chunk.Metadata.Usage != nil {
-				finalUsage = chunk.Metadata.Usage
+		// 标量和累计用量保留最近报告的值。结束帧之后还可能有独立用量帧。
+		if md := chunk.Metadata; md != nil {
+			hasMetadata = true
+			if md.Created != 0 {
+				mergedMetadata.Created = md.Created
 			}
-			if chunk.Metadata.Model != "" {
-				finalModel = chunk.Metadata.Model
+			if md.Model != "" {
+				mergedMetadata.Model = md.Model
 			}
-			if chunk.Metadata.System != "" {
-				finalSystem = chunk.Metadata.System
+			if md.System != "" {
+				mergedMetadata.System = md.System
+			}
+			if md.Usage != nil {
+				mergedMetadata.Usage = md.Usage
+			}
+			if md.FinishReason != "" {
+				mergedMetadata.FinishReason = md.FinishReason
+			}
+			if mergedMetadata.Logprobs == nil {
+				mergedMetadata.Logprobs = slices.Clone(md.Logprobs)
+			} else {
+				mergedMetadata.Logprobs = append(mergedMetadata.Logprobs, md.Logprobs...)
 			}
 		}
 		// merge chunk Annotations 到最终 message（last-write-wins）——见 mergedAnnotations
@@ -4204,8 +4206,7 @@ func streamOrGenerate(ctx context.Context, llm model.ChatModel, in []*schema.Mes
 		}
 	}
 
-	// 只有一个片段时它就是整条消息，整条采用。增量拼接是给多个片段用的：只拼内容、推理、拒答、工具调用、
-	// 标注与用量。保留单片段的消息 ID、非工具内容块和结束原因，使 fallback 包装的 Generate 答复完整往返。
+	// 单片段是整条消息。原样采用以保留消息 ID、非工具内容块等只属于整条消息的字段。
 	if chunkCount == 1 {
 		out := withRunID(onlyChunk, runID)
 		delete(out.Annotations, streamdelta.ToolCallIndices)
@@ -4233,10 +4234,8 @@ func streamOrGenerate(ctx context.Context, llm model.ChatModel, in []*schema.Mes
 		out.Annotations[k] = v
 	}
 	out.Annotations[compose_v2.RunIDAnnotationKey] = runID
-	// Round 8 集成验证 fix: finalize 设 out.Metadata 让 OnModelEnd 拿到 stream token +
-	// model name (observability gen_ai.llm.tokens.total / gen_ai.request.model label).
-	if finalUsage != nil || finalModel != "" || finalSystem != "" {
-		out.Metadata = &schema.MessageMetadata{Usage: finalUsage, Model: finalModel, System: finalSystem}
+	if hasMetadata {
+		out.Metadata = &mergedMetadata
 	}
 	return out, nil
 }

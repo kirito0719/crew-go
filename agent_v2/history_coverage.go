@@ -59,7 +59,9 @@ func (b historyWrite) append(ctx context.Context, store HistoryStore, key Histor
 	c := b.coverage
 	if c != nil && c.valid {
 		if recoverable, ok := c.store.(*RecoverableHistoryStore); ok {
-			tail, matched, err := recoverable.write(ctx, key, b.msgs, &c.tail, b.boundary, true)
+			tail, matched, err := recoverable.write(ctx, key, pendingHistoryWrite{
+				Messages: b.msgs, After: &c.tail, Boundary: b.boundary, Fallback: true, ReceiptOnly: true,
+			})
 			c.valid = err == nil && matched && tail != "" && tail != c.tail
 			if c.valid {
 				c.tail = tail

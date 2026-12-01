@@ -183,11 +183,23 @@ func historyCommitID(attempt string) string {
 	return "crew-history-commit:" + attempt
 }
 
+// historyCommitIdentity 仅识别任务为其自身尝试签发的系统提交记录。
+func historyCommitIdentity(m *schema.Message) (attempt, task string) {
+	if m == nil || m.Role != schema.RoleSystem {
+		return "", ""
+	}
+	attempt, _ = m.Annotations[historyCommitAnnotation].(string)
+	task, _ = m.Annotations[HistoryTaskAnnotation].(string)
+	if task == "" || m.ID != historyCommitID(attempt) || !strings.HasPrefix(attempt, historyAttemptPrefix(task)) {
+		return "", ""
+	}
+	return attempt, task
+}
+
 func sameHistoryCommitRecord(a, b *schema.Message) bool {
-	attempt, ok := b.Annotations[historyCommitAnnotation].(string)
-	task, _ := b.Annotations[HistoryTaskAnnotation].(string)
-	return ok && attempt != "" && a.ID == b.ID && a.Role == schema.RoleSystem && b.Role == schema.RoleSystem &&
-		task != "" && a.Annotations[historyCommitAnnotation] == attempt && a.Annotations[HistoryTaskAnnotation] == task
+	attempt, task := historyCommitIdentity(b)
+	return attempt != "" && a != nil && a.Role == schema.RoleSystem && a.ID == b.ID &&
+		a.Annotations[historyCommitAnnotation] == attempt && a.Annotations[HistoryTaskAnnotation] == task
 }
 
 func commitHistoryAttempt(ctx context.Context, signal compose_v2.Signal) error {
@@ -216,15 +228,15 @@ func commitHistoryAttempt(ctx context.Context, signal compose_v2.Signal) error {
 		if target.writer != nil {
 			target.writer.waitDrained(ctx)
 		}
-		if err := appendHistoryCommit(ctx, target, marker, signal.Dest, task.id); err != nil {
+		if err := appendHistoryCommit(ctx, target, marker, task.id); err != nil {
 			result = errors.Join(result, err)
 		}
 	}
 	return result
 }
 
-func appendHistoryCommit(ctx context.Context, target historyCommitTarget, marker *schema.Message, attempt, task string) error {
-	query := HistoryQuery{MessageID: marker.ID, Task: task, Limit: 1}
+func appendHistoryCommit(ctx context.Context, target historyCommitTarget, marker *schema.Message, task string) error {
+	query := HistoryQuery{MessageID: marker.ID, Task: task}
 	reader := target.store
 	recoverable, canRecover := target.store.(*RecoverableHistoryStore)
 	if canRecover {
@@ -233,11 +245,15 @@ func appendHistoryCommit(ctx context.Context, target historyCommitTarget, marker
 	}
 	page, err := reader.Load(ctx, target.key, query)
 	if err == nil && slices.ContainsFunc(page.Messages, func(m *schema.Message) bool {
-		return m != nil && query.Matches(m) && m.Annotations[historyCommitAnnotation] == attempt
+		return sameHistoryCommitRecord(m, marker)
 	}) {
 		return nil
 	}
-	if err != nil && !canRecover {
+	if canRecover {
+		_, _, err := recoverable.write(ctx, target.key, pendingHistoryWrite{Messages: []*schema.Message{marker}, Boundary: -1})
+		return err
+	}
+	if err != nil {
 		return err
 	}
 	return target.store.Append(ctx, target.key, []*schema.Message{marker})
@@ -266,12 +282,7 @@ func LoadCommittedHistory(ctx context.Context, hs HistoryStore, key HistoryKey) 
 	}
 	accepted := make(map[string]string)
 	for _, m := range msgs {
-		if m == nil || m.Role != schema.RoleSystem {
-			continue
-		}
-		attempt, _ := m.Annotations[historyCommitAnnotation].(string)
-		task, _ := m.Annotations[HistoryTaskAnnotation].(string)
-		if attempt != "" && task != "" && m.ID == historyCommitID(attempt) && strings.HasPrefix(attempt, historyAttemptPrefix(task)) {
+		if attempt, task := historyCommitIdentity(m); attempt != "" {
 			accepted[attempt] = task
 		}
 	}
@@ -323,7 +334,8 @@ func (v *historyCommitView) includes(ctx context.Context, m *schema.Message, loc
 		if !checked {
 			query := HistoryQuery{Task: task, MessageID: historyCommitID(attempt)}
 			err := v.source.scanBackward(ctx, query, historyPageMin, true, func(proof *schema.Message, _ HistoryCursor) bool {
-				committed = proof.Role == schema.RoleSystem && proof.Annotations[historyCommitAnnotation] == attempt
+				recordAttempt, recordTask := historyCommitIdentity(proof)
+				committed = recordAttempt == attempt && recordTask == task
 				return committed
 			}, nil)
 			if err != nil {

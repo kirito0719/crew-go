@@ -82,6 +82,7 @@ func (s *SSEWriter) Reject(status int, code, message string) error {
 // writeReject 写开流之前的拒绝：status + JSON 体 {"code", "message"}（还没有 SSEWriter 的那几处也用它，形状一致）。
 func writeReject(w http.ResponseWriter, status int, code, message string) error {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	if err := json.NewEncoder(w).Encode(rejectBody{Code: code, Message: message}); err != nil {
 		return fmt.Errorf("agui: write reject body: %w", err)

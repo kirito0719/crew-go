@@ -45,6 +45,8 @@ Docker / 本地 subprocess 等；**框架不带内置后端**，由业务实现 
 **单一沙箱入口**：所有沙箱内文件读写 / 搜索 / 脚本执行都走 `command` 参数（一段 bash），禁止 LLM 用
 自带的本地 `read_file` / `bash` 等访问沙箱路径。非零 exit 前缀标注 `[exit N]` 回灌，让 LLM 看到命令成败。
 
+构造时传入 nil 后端（含 typed nil）会立即 panic。调用前已取消的请求直接返回上下文错误，后端调用次数为零。命令派发后，工具把同一上下文传给后端；远端进程能否终止取决于后端实现。
+
 并发安全：工具无状态、`Sandbox` 后端字段建后只读——BasicAgent 多 tool_call fanout 并发调 `Exec` 无需额外同步。
 
 ---

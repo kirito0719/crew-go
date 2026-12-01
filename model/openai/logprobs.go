@@ -16,7 +16,7 @@ func (t chatTokenLogprob) toSchema() schema.LogProb {
 	return schema.LogProb{TokenText: t.Token, Bytes: t.Bytes, Logprob: t.Logprob}
 }
 
-// decodeChatLogprobs 读取非流式 Chat Completions 的可见输出概率，保留顺序与缺失位置。
+// decodeChatLogprobs 读取 Chat Completions 整条答复或当前分片的可见输出概率，保留顺序与缺失位置。
 func decodeChatLogprobs(raw json.RawMessage) []*schema.LogProbContent {
 	if len(raw) == 0 {
 		return nil

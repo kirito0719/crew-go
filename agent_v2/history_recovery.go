@@ -49,6 +49,8 @@ type pendingHistoryWrite struct {
 	After    *HistoryCursor    `json:"after,omitempty"`
 	Boundary int               `json:"boundary"`
 	Fallback bool              `json:"fallback,omitempty"`
+	// 普通追加只能由本批回执确认。旧待写记录缺少此字段，仅单条无条件提交标记可按尝试身份补认。
+	ReceiptOnly bool `json:"receipt_only,omitempty"`
 }
 
 type historyUnverifiedAppender interface {
@@ -62,7 +64,7 @@ func (h *RecoverableHistoryStore) namespace(key HistoryKey) store.Namespace {
 
 // Append 持久化待写批次后追加历史。失败批次可由后续读写或 Recover 补写。
 func (h *RecoverableHistoryStore) Append(ctx context.Context, key HistoryKey, msgs []*schema.Message) error {
-	_, _, err := h.write(ctx, key, msgs, nil, -1, false)
+	_, _, err := h.write(ctx, key, pendingHistoryWrite{Messages: msgs, Boundary: -1, ReceiptOnly: true})
 	return err
 }
 
@@ -71,7 +73,7 @@ func (h *RecoverableHistoryStore) HistoryAppendOwner() HistoryStore { return h }
 
 // AppendAfter 按给定尾游标追加，继续保留压缩边界的条件追加语义。
 func (h *RecoverableHistoryStore) AppendAfter(ctx context.Context, key HistoryKey, after HistoryCursor, msgs []*schema.Message, boundary int) (HistoryCursor, bool, error) {
-	return h.write(ctx, key, msgs, &after, boundary, false)
+	return h.write(ctx, key, pendingHistoryWrite{Messages: msgs, After: &after, Boundary: boundary, ReceiptOnly: true})
 }
 
 // Load 先处理待写批次，再按查询读取历史库。
@@ -167,7 +169,8 @@ func decodePendingHistory(item *store.SearchItem) (pendingHistoryWrite, error) {
 	return batch, nil
 }
 
-func (h *RecoverableHistoryStore) write(ctx context.Context, key HistoryKey, msgs []*schema.Message, after *HistoryCursor, boundary int, fallback bool) (HistoryCursor, bool, error) {
+func (h *RecoverableHistoryStore) write(ctx context.Context, key HistoryKey, batch pendingHistoryWrite) (HistoryCursor, bool, error) {
+	msgs, after, boundary := batch.Messages, batch.After, batch.Boundary
 	if key.Owner == "" || key.ConvID == "" {
 		return "", false, errors.New("history key is incomplete")
 	}
@@ -185,7 +188,7 @@ func (h *RecoverableHistoryStore) write(ctx context.Context, key HistoryKey, msg
 	}
 	ns := h.namespace(key)
 	id := h.nextID()
-	batch := pendingHistoryWrite{Messages: make([]*schema.Message, len(msgs)), After: after, Boundary: boundary, Fallback: fallback}
+	batch.Messages = make([]*schema.Message, len(msgs))
 	for i, m := range msgs {
 		if m != nil {
 			copy := *m
@@ -335,6 +338,7 @@ func (h *RecoverableHistoryStore) receiptTail(ctx context.Context, key HistoryKe
 		fallback = historyFallbackMessages(base, batch.Boundary)
 	}
 	last, fallbackLast := lastHistoryRecord(base), lastHistoryRecord(fallback)
+	commitMarker := !batch.ReceiptOnly && batch.After == nil && len(base) == 1
 	q := HistoryQuery{Limit: 1}
 	if fallbackLast >= 0 && base[last].ID == fallback[fallbackLast].ID {
 		q.MessageID = base[last].ID
@@ -344,7 +348,7 @@ func (h *RecoverableHistoryStore) receiptTail(ctx context.Context, key HistoryKe
 			return "", false, err
 		}
 		for _, m := range page.Messages {
-			if m != nil && (m.Annotations[historyWriteReceipt] == id || sameHistoryCommitRecord(m, base[last])) {
+			if m != nil && (m.Annotations[historyWriteReceipt] == id || commitMarker && sameHistoryCommitRecord(m, base[last])) {
 				matched := m.Annotations[historyWriteFallback] != true
 				trailing := len(base) - 1 - last
 				if !matched {

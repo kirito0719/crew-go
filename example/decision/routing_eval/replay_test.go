@@ -1,10 +1,14 @@
 package main
 
 import (
+	"context"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func TestReplayScansThresholdsWithoutCredentials(t *testing.T) {
@@ -84,4 +88,41 @@ func TestScanThresholdsRejectsInvalid(t *testing.T) {
 			t.Errorf("expected a validation error for %q", input)
 		}
 	}
+}
+
+func TestRunRejectsInvalidCascadeThreshold(t *testing.T) {
+	for _, value := range []float64{math.NaN(), -0.1, 1.1} {
+		opt := options{systems: []string{"cascade"}, conds: []string{"zh"}, replay: true, cascadeMin: value, outDir: t.TempDir()}
+		if err := run(opt); err == nil || !strings.Contains(err.Error(), "-cascade-threshold") {
+			t.Errorf("无效阈值 %v 应报告参数错误，得到 %v", value, err)
+		}
+	}
+}
+
+type failingEvalSystem struct {
+	calls int
+}
+
+func (*failingEvalSystem) key() string                          { return "fixture" }
+func (*failingEvalSystem) signature(condition, evalCase) string { return "fixture" }
+func (s *failingEvalSystem) decide(context.Context, scenario, evalCase, condition) record {
+	s.calls++
+	return record{Err: "unavailable"}
+}
+
+func TestRetryCancellationDoesNotDispatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		s := &failingEvalSystem{}
+		time.AfterFunc(time.Second, cancel)
+		rec := decideWithRetry(ctx, job{sys: s}, evalCase{ID: "sample"})
+		if s.calls != 1 || rec.Attempts != 1 || rec.Err == "" || rec.ID != "sample" {
+			t.Fatalf("退避中取消后调用 %d 次，记录 %+v", s.calls, rec)
+		}
+		rec = decideWithRetry(ctx, job{sys: s}, evalCase{ID: "next"})
+		if s.calls != 1 || rec.Attempts != 0 || rec.Err == "" || rec.ID != "next" {
+			t.Fatalf("已取消时调用 %d 次，记录 %+v", s.calls, rec)
+		}
+	})
 }

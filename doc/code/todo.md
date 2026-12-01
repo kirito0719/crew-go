@@ -15,6 +15,17 @@
 
 当前部署使用独立存档。A02 和 A09 中共用存档的升级、故障切换和跨副本续跑验收暂缓。发版 CI、实际使用的后端及单实例入口验收仍有各自的完成条件。
 
+## 2026-12-01 本地复核
+
+| 登记项 | 本地验证与修复 | 剩余验收条件 |
+| --- | --- | --- |
+| A03 | 用三条合成请求回放决策模型和 Qwen 的路由结果。修复升级阈值非法时未在入口报错，以及退避期间取消后仍再次调用模型的问题。 [路由评测回归](../../example/decision/routing_eval/replay_test.go) | 用人工标注的业务请求和候选服务实测错路由、承接率和 P95。 |
+| A05、A06、A07、A15、Q05、Q08 | 本地 Qwen/A2A 跑通挂起、补答和续跑。用兼容 HTTP 流复现结束帧与用量帧分开时结束原因丢失，修复多片聚合并核对逐词元概率。 [HTTP 回归](../../agent_v2/thinking_replay_http_test.go) · [流式聚合](../../agent_v2/stream_fallback_test.go) | 真服务的推理变体、计费、上下文清理、隐藏 token 和签名缓存仍需各自的供应商。Q05 的消息类型演进取决于具体内容块需求。 |
+| A02、A09、Q27 | 本地重跑旧 Redis 键迁移和 Plan Web 挂起续跑。SQLite 上三个 AG-UI HTTP 服务验证断线重连、旧版本缺失返回 409、恢复后只执行旧分支。修复按 owner 查询时 404 可被代理缓存的问题。 [运行回执](../../sql/agui_run_store_test.go) · [挂起版本](../../sql/agui_workflow_version_test.go) | 发布候选 CI、目标入口鉴权及代理需要目标环境。通用状态迁移仍需真实的新旧状态结构。 |
+| Q01、Q11、Q14 | 沙箱工具在构造时拒绝空后端，在派发前检查取消；桩验证执行中的取消能传回。用共享 MCP 目录重跑跨成员检索、审批及工具派发隔离。 [沙箱回归](../../sandbox/tool_test.go) · [成员策略](../../agent_v2/tool_search_member_policy_test.go) | 沙箱运行时的隔离和远端终止需实际后端。默认审批和 Code Mode 可执行范围需应用策略。 |
+| Q12、Q13 | SQLite 重跑进程退出接手和历史写入确认丢失。修复可恢复历史把批末旧提交标记误认为本批回执的问题，覆盖过期游标和同标记前有新正文的批次。 [历史回归](../../agent_v2/history_recovery_internal_test.go) | 外部副作用的重放契约、任务预算，以及放弃任务的原话保留范围需应用决定。 |
+| Q06、Q17、Q18 | Q06 的指标、调用链和变更关联已有本地桩记录。本轮重跑 SQLite 转存保留期，以及固定图和 Plan 的三个对照任务。 [既有 RCA 探针记录](../description/three-way-comparison/backlog-review-20261127.md#q06--故障分析-rca) · [转存](../../sql/microcompact_retention_test.go) · [规划对照](../../example/decision/trajectory_eval/plan_comparison_test.go) | RCA 准确率需要标注事故；数据保留和索引需要部署负载；Plan、Reflect 的接管门槛需要任务评分和人审标准。 |
+
 ## 本地实测后的未决条件
 
 - **Q01、Q11、Q14。** 共享 MCP 工具目录已验证各成员独立的检索、绑定、审批与派发。沙箱能力、风险策略及 Code Mode 需要对应使用场景。

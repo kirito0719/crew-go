@@ -111,7 +111,8 @@ func TestThinkingHTTPReplayAcrossRunsAndConsumerClose(t *testing.T) {
 					_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"reasoning_content":"-continued"}}]}`+"\n\n")
 				}
 				fmt.Fprintf(w, `data: {"choices":[{"delta":{"role":"assistant","content":"answer-%d"},"finish_reason":"stop"}]}`+
-					"\n\ndata: [DONE]\n\n", call)
+					"\n\n", call)
+				_, _ = io.WriteString(w, `data: {"choices":[],"usage":{"total_tokens":37}}`+"\n\ndata: [DONE]\n\n")
 			}))
 			t.Cleanup(server.Close)
 			m := provider.client(server.URL)
@@ -129,9 +130,13 @@ func TestThinkingHTTPReplayAcrossRunsAndConsumerClose(t *testing.T) {
 				if enabled {
 					reasoning = fmt.Sprintf("reason-%d-continued", i)
 				}
-				if reply := agent_v2.FinalMessage(events); reply == nil ||
+				reply := agent_v2.FinalMessage(events)
+				if reply == nil ||
 					reply.Content != fmt.Sprintf("answer-%d", i) || reply.ReasoningContent != reasoning {
 					t.Fatalf("第 %d 轮的聚合答复错误: %+v", i, reply)
+				}
+				if meta := reply.Metadata; meta == nil || meta.FinishReason != "stop" || meta.Usage == nil || meta.Usage.TotalTokens != 37 {
+					t.Fatalf("第 %d 轮的结束原因和末片用量应同时保留: %+v", i, meta)
 				}
 			}
 

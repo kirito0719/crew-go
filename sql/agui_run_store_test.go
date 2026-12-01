@@ -156,6 +156,8 @@ func checkRunJournal(t *testing.T, dialect crewsql.Dialect, open func() *dbsql.D
 		}
 		if r := journalQuery(t, b, "other", "once", ""); r.Code != http.StatusNotFound {
 			t.Fatalf("another owner can read the run: %d %s", r.Code, r.Body)
+		} else if got := r.Result().Header.Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("owner-specific run lookup allowed caching the 404: Cache-Control=%q", got)
 		}
 		changed := map[string]any{"threadId": "shared", "runId": "once", "messages": []map[string]any{{
 			"role": "user", "content": "different operation",

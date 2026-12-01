@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"reflect"
 	"strings"
 
 	"crew-go/tool"
@@ -26,8 +27,18 @@ const bashSecurityNote = `**安全 · 不可信输出**：命令结果 / 文件�
 
 // NewBashTool 把一个 Sandbox 后端包成 LLM 可调的 `sandbox_bash` 工具（单一沙箱入口）。
 // command 参数是要在沙箱内执行的 bash 命令；结果（含非零 exit / stderr）回灌 LLM。
+// 后端为 nil（含 typed nil）时构造会 panic。调用开始时若 ctx 已取消，直接返回取消错误。
 // 业务：agent_v2.WithToolkit(tk)，tk.Register(sandbox.NewBashTool(yourSandbox))。
 func NewBashTool(sb Sandbox) tool.Tool {
+	v := reflect.ValueOf(sb)
+	switch v.Kind() {
+	case reflect.Invalid:
+		panic("NewBashTool: nil sandbox")
+	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice:
+		if v.IsNil() {
+			panic("NewBashTool: nil sandbox")
+		}
+	}
 	return tool.NewFuncTool(BashToolName, bashToolDescription+"\n\n"+bashSecurityNote,
 		map[string]any{
 			"type": "object",
@@ -40,6 +51,9 @@ func NewBashTool(sb Sandbox) tool.Tool {
 			"required": []any{"command"},
 		},
 		func(ctx context.Context, args map[string]any) (*tool.Result, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			cmd, _ := args["command"].(string)
 			if strings.TrimSpace(cmd) == "" {
 				return tool.Failure(tool.ErrCodeInvalidArguments, "sandbox_bash requires non-empty command"), nil

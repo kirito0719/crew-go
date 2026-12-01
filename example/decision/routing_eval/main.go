@@ -127,6 +127,9 @@ func run(opt options) error {
 	if opt.replay && opt.rerun {
 		return fmt.Errorf("-replay and -rerun are mutually exclusive")
 	}
+	if math.IsNaN(opt.cascadeMin) || opt.cascadeMin < 0 || opt.cascadeMin > 1 {
+		return fmt.Errorf("-cascade-threshold must be a number in [0, 1]")
+	}
 	thresholds, err := scanThresholds(opt.thresholds)
 	if err != nil {
 		return err
@@ -411,6 +414,12 @@ func decideWithRetry(ctx context.Context, jb job, c evalCase) record {
 	var rec record
 	const maxAttempts = 3
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			if attempt == 1 {
+				rec.Err = err.Error()
+			}
+			break
+		}
 		ictx, cancel := context.WithTimeout(ctx, 90*time.Second)
 		rec = jb.sys.decide(ictx, c.scenario, c, jb.cond)
 		cancel()

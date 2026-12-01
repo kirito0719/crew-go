@@ -719,11 +719,13 @@ func (c *Client) handleStreamEvent(ctx context.Context, ev sseEvent, st *streamS
 		msg.Annotations = map[string]any{streamdelta.ToolCallIndices: toolCallIndices}
 	}
 	finishReason := chunk.Choices[0].FinishReason
-	if finishReason != "" || streamUsage != nil || chunk.Model != "" || c.system != "" {
+	logprobs := decodeChatLogprobs(chunk.Choices[0].Logprobs)
+	if finishReason != "" || streamUsage != nil || chunk.Model != "" || c.system != "" || logprobs != nil {
 		msg.Metadata = &schema.MessageMetadata{
 			FinishReason: finishReason,
 			Model:        chunk.Model, // observability gen_ai.request.model / response.model
 			System:       c.system,    // observability gen_ai.provider.name
+			Logprobs:     logprobs,
 		}
 		// deepseek 格式: usage 附在末尾 content chunk (Round 8 fix)
 		if streamUsage != nil {
@@ -1049,6 +1051,7 @@ type openaiStreamChunk struct {
 }
 
 type openaiStreamChoice struct {
-	Delta        openaiMessage `json:"delta"`
-	FinishReason string        `json:"finish_reason"`
+	Delta        openaiMessage   `json:"delta"`
+	FinishReason string          `json:"finish_reason"`
+	Logprobs     json.RawMessage `json:"logprobs"`
 }

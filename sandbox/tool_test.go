@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"crew-go/sandbox"
 )
@@ -111,4 +112,59 @@ func TestNewBashTool_FramesUntrustedOutput(t *testing.T) {
 	if out2, _ := res2.Output.(string); out == out2 {
 		t.Fatalf("nonce 应每次随机（两次框定不该完全相同）")
 	}
+}
+
+func TestNewBashToolRejectsMissingBackend(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sb   sandbox.Sandbox
+	}{{"nil", nil}, {"typed nil", (*stubSandbox)(nil)}} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("缺少沙箱后端时应在构造阶段报错")
+				}
+			}()
+			sandbox.NewBashTool(tc.sb)
+		})
+	}
+}
+
+func TestNewBashToolSkipsCanceledCommand(t *testing.T) {
+	sb := &stubSandbox{result: &sandbox.ExecResult{Output: "executed"}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	res, err := sandbox.NewBashTool(sb).Call(ctx, map[string]any{"command": "pwd"})
+	if sb.gotCmd != "" || res != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("已取消的调用派发了 %q，结果 %v，错误 %v", sb.gotCmd, res, err)
+	}
+}
+
+type waitingSandbox chan string
+
+func (started waitingSandbox) Exec(ctx context.Context, cmd string) (*sandbox.ExecResult, error) {
+	started <- cmd
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestNewBashToolPropagatesCancellationDuringExecution(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		started := make(waitingSandbox, 1)
+		tl := sandbox.NewBashTool(started)
+		done := make(chan error, 1)
+		go func() {
+			_, err := tl.Call(ctx, map[string]any{"command": "pwd"})
+			done <- err
+		}()
+		if cmd := <-started; cmd != "pwd" {
+			t.Fatalf("后端收到 %q", cmd)
+		}
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("后端取消错误未传回调用方：%v", err)
+		}
+	})
 }

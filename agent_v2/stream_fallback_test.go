@@ -482,6 +482,70 @@ func TestStreamOrGenerate_RefusalDeltasAreAggregated(t *testing.T) {
 	}
 }
 
+func TestStreamOrGenerate_MultiChunkMetadata(t *testing.T) {
+	first := &schema.LogProbContent{LogProb: schema.LogProb{TokenText: "甲"}}
+	second := &schema.LogProbContent{LogProb: schema.LogProb{TokenText: "乙"}}
+	usage := &schema.MessageUsage{TotalTokens: 12}
+	sr, send := schema.NewStreamReader[*schema.Message](3)
+	send(&schema.Message{Content: "甲", Metadata: &schema.MessageMetadata{
+		Created: 123, Model: "resolved", System: "local", Logprobs: []*schema.LogProbContent{first},
+		Usage: &schema.MessageUsage{TotalTokens: 10},
+	}})
+	send(&schema.Message{Content: "乙", Metadata: &schema.MessageMetadata{
+		FinishReason: "length", Logprobs: []*schema.LogProbContent{second},
+	}})
+	send(&schema.Message{Metadata: &schema.MessageMetadata{Usage: usage}})
+	schema.CloseSend(sr)
+	h := &captureModelHook{}
+	_, err := runStreamProbe(t, &streamProbeModel{reader: sr}, agent_v2.WithHooks(h))
+	if !errors.Is(err, errStopAfterModel) || h.got == nil {
+		t.Fatalf("模型结束钩子未拿到聚合答复: %v", err)
+	}
+	want := &schema.MessageMetadata{Created: 123, Model: "resolved", System: "local", Usage: usage,
+		FinishReason: "length", Logprobs: []*schema.LogProbContent{first, second}}
+	if !reflect.DeepEqual(h.got.Metadata, want) {
+		t.Fatalf("流式元数据应保留结束原因、最后一次用量和逐词元概率: got %+v, want %+v", h.got.Metadata, want)
+	}
+}
+
+func TestBasicAgent_OpenAIStreamLogprobs(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		textFrame     string
+		metadataFrame string
+		want          []*schema.LogProbContent
+	}{
+		{"两片词元概率", `{"content":[{"token":"A","bytes":[65],"logprob":0}]}`,
+			`{"content":[null,{"token":"B","top_logprobs":[{"token":"C","logprob":-1.5}]}]}`,
+			[]*schema.LogProbContent{
+				{LogProb: schema.LogProb{TokenText: "A", Bytes: []int32{65}, Logprob: new(0.0)}},
+				nil,
+				{LogProb: schema.LogProb{TokenText: "B"}, TopLogprobs: []*schema.LogProb{{TokenText: "C", Logprob: new(-1.5)}}},
+			}},
+		{"显式空列表", "null", `{"content":[]}`, []*schema.LogProbContent{}},
+		{"未报告可用概率", "null", `{"content":[{"token":"A","logprob":"invalid"}]}`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprintf(w, "data: "+`{"choices":[{"delta":{"content":"AB"},"logprobs":%s}]}`+"\n\n", tc.textFrame)
+				_, _ = fmt.Fprintf(w, "data: "+`{"choices":[{"delta":{},"logprobs":%s}]}`+"\n\n", tc.metadataFrame)
+				_, _ = io.WriteString(w, "data: "+`{"choices":[{"delta":{},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
+			}))
+			defer srv.Close()
+			h := &captureModelHook{}
+			_, err := runStreamProbe(t, openai.NewClient("k", "m", openai.WithBaseURL(srv.URL)), agent_v2.WithHooks(h))
+			if !errors.Is(err, errStopAfterModel) || h.got == nil || h.got.Content != "AB" ||
+				h.got.Metadata == nil || h.got.Metadata.FinishReason != "stop" {
+				t.Fatalf("流式正文与终态应完整到达模型结束钩子，msg=%+v err=%v", h.got, err)
+			}
+			if got := h.got.Metadata.Logprobs; !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("逐词元概率应保持顺序及缺失位置，got %#v, want %#v", got, tc.want)
+			}
+		})
+	}
+}
+
 // describeMessage 把消息里这组用例关心的字段写成一行，失败信息里对比用。
 func describeMessage(m *schema.Message) string {
 	var b strings.Builder
