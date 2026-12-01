@@ -161,11 +161,11 @@ func WithReflectMaxRetries(n int) ReflectOption {
 
 // WithEvaluator 设 evaluator sub-agent——LLM 看 actor 输出判断"达标 / 未达标"。
 //
-// 优先级：Reflector(fn) > Evaluator(agent) + ReflectorAgent(agent) > EvalFunc。
+// 与 WithReflector、WithEvalFunc 互斥。可配 WithReflectorAgent 提供修改意见。
 //
 // 解析 evaluator 输出：
-//  1. msg.Annotations["goal_matched"] bool 直接用
-//  2. 消息可见文本 trim 后小写匹配 "yes" / "ok" / "approved" / "true" → GoalMatched=true
+//  1. 提供 goal_matched 标注时，只接受布尔值 true 为达标
+//  2. 缺少该标注时，消息可见文本 trim 后小写匹配 "yes" / "ok" / "approved" / "true" / "passed" / "good" → GoalMatched=true
 //  3. 其他 → GoalMatched=false（继续循环）
 //
 // 与 ReflectorAgent 配合：未达标时 reflector_agent 跑产 Opinion 喂下一轮 actor。
@@ -523,8 +523,8 @@ func (r *ReflectAgent) buildComposeGraph(
 // = 评审自己说过的话，且看不到 goal 判不了 "goal matched"）。
 //
 // **GoalMatched 解析规则**：
-//   - msg.Annotations["goal_matched"] bool 直接用
-//   - 否则 trim(content).lower() 匹配 "yes" / "ok" / "approved" / "true" / "passed" / "good" → true
+//   - 提供 goal_matched 标注时，只接受布尔值 true 为达标
+//   - 缺少该标注时 trim(content).lower() 匹配 "yes" / "ok" / "approved" / "true" / "passed" / "good" → true
 //   - 其他 → false（critique = 输出全文，feedback 阶段喂 reflectorAgent）
 func (r *ReflectAgent) evaluatorReflector(parentSession *RunSession) Reflector {
 	evaluator := r.evaluator
@@ -601,15 +601,14 @@ func synthesizeFeedbackInput(goal, output *schema.Message, critique string) *sch
 
 // parseGoalMatched 解析 evaluator 输出的 GoalMatched bool。
 //
-// 优先级：annotations["goal_matched"] bool > content trim 关键字。
+// 显式结构化结论优先；仅缺少标注时读取可见文本。
 func parseGoalMatched(msg *schema.Message) bool {
 	if msg == nil {
 		return false
 	}
-	if msg.Annotations != nil {
-		if v, ok := msg.Annotations["goal_matched"].(bool); ok {
-			return v
-		}
+	if raw, exists := msg.Annotations["goal_matched"]; exists {
+		matched, _ := raw.(bool)
+		return matched
 	}
 	switch strings.TrimSpace(strings.ToLower(schema.MessageText(msg))) {
 	case "yes", "ok", "approved", "true", "passed", "good":

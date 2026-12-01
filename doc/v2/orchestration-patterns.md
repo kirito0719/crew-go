@@ -713,7 +713,7 @@ type ReflectOpinion struct {
 }
 ```
 
-**档 2（`WithEvaluator(ag)`）evaluator 输出怎么解析为"是否达标"**（`reflect_agent.go::parseGoalMatched`）：① 优先读 evaluator output `Annotations["goal_matched"].(bool)`（业务 evaluator 显式注入最可靠）；② 无该 annotation 时 fallback——content 经 `TrimSpace` + `ToLower` 后**精确全串等于** `yes` / `ok` / `approved` / `true` / `passed` / `good` 之一才视为达标（`switch` case **精确相等，非子串匹配**）。**业务自定义 evaluator agent 应显式设 `goal_matched` annotation**——带解释的输出（如 `"yes, looks good"` / `"not good enough"`）因非精确全串相等都**不**会被判达标，只靠纯关键字极易漏判。
+**档 2（`WithEvaluator(ag)`）evaluator 输出怎么解析为"是否达标"**（`reflect_agent.go::parseGoalMatched`）：① 优先读 evaluator output `Annotations["goal_matched"].(bool)`（字段存在时只有布尔值 true 表示达标，显式 null 或字符串按未达标处理）；② 无该 annotation 时 fallback——content 经 `TrimSpace` + `ToLower` 后**精确全串等于** `yes` / `ok` / `approved` / `true` / `passed` / `good` 之一才视为达标（`switch` case **精确相等，非子串匹配**）。**业务自定义 evaluator agent 应显式设 `goal_matched` annotation**——带解释的输出（如 `"yes, looks good"` / `"not good enough"`）因非精确全串相等都**不**会被判达标，只靠纯关键字极易漏判。
 
 ### 9.4 关键不变量
 

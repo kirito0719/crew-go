@@ -1,5 +1,7 @@
 # 2026-11-27 · 18 项待办的本地验证与设计建议
 
+本文记录 11 月 27 日的建议，现行结论见[12 月 1 日设计决定](design-decisions-20261201.md)。
+
 基线为 `test` 的 `e42134e`。从 Git 导出源码快照，在空模型凭据环境运行四模块 `make test`，并补跑嵌套存档 12/12、Plan Web mock SSE、A2A HITL 冒烟及下列定向回归。`make test-integration` 的 9 个教学 mock 通过，12 个真模型用例跳过。模型替身访问本机 HTTP，路由替身使用仓内样本。当前上线计划对共用存档的验收仍暂缓。[18 项待办](../../code/todo.md) · [冒烟命令](../smoke-test-recipes.md)
 
 ## 7 项验收的本地结果
@@ -18,7 +20,7 @@
 
 ### Q01 · Sandbox 后端一致性
 
-本地 `NewBashTool` 回归覆盖参数转发、退出码、传输错误、空结果及输出标识。当前后端缺少退出码时也返回零，不能据此判断命令成功。OpenAI Agents SDK 用 capabilities 和 permissions 表达可用能力，按部署选客户端和隔离后端。[crew-go 接口](../../../sandbox/sandbox.go) · [工具回归](../../../sandbox/tool_test.go) · [OpenAI Sandbox Concepts](https://openai.github.io/openai-agents-python/sandbox/guide/) · [Sandbox Clients](https://openai.github.io/openai-agents-python/sandbox/clients/)
+本地 `NewBashTool` 回归覆盖参数转发、退出码、传输错误、空结果及输出标识。11 月 27 日的接口在后端缺少退出码时也返回零，不能据此判断命令成功。OpenAI Agents SDK 用 capabilities 和 permissions 表达可用能力，按部署选客户端和隔离后端。[crew-go 接口](../../../sandbox/sandbox.go) · [工具回归](../../../sandbox/tool_test.go) · [OpenAI Sandbox Concepts](https://openai.github.io/openai-agents-python/sandbox/guide/) · [Sandbox Clients](https://openai.github.io/openai-agents-python/sandbox/clients/)
 
 **建议保留窄接口，随首个实际后端引入能力声明和 conformance。** 先定义工具确实依赖的可观察契约，包括输出上限、退出状态是否已知、调用取消后远端进程是否终止，以及挂载、网络和进程的授权边界。接入方显式选择后端并声明能力。用受控命令测试终止和权限，调用方收到 `context.Canceled` 只能验证调用端取消。
 

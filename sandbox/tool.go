@@ -69,7 +69,7 @@ func NewBashTool(sb Sandbox) tool.Tool {
 		})
 }
 
-// formatResult 把 ExecResult 组织成回灌 LLM 的文本：非零 exit 前缀标注让 LLM 看到命令成败；
+// formatResult 在输出首行标注后端报告的退出码或未知状态。
 // 有分离 stdout/stderr 时都带，否则用 Output。
 func formatResult(r *ExecResult) string {
 	body := r.Output
@@ -85,10 +85,10 @@ func formatResult(r *ExecResult) string {
 		}
 		body = b.String()
 	}
-	if r.ExitCode != 0 {
-		return fmt.Sprintf("[exit %d]\n%s", r.ExitCode, body)
+	if r.ExitCode == nil {
+		return "[exit unknown]\n" + body
 	}
-	return body
+	return fmt.Sprintf("[exit %d]\n%s", *r.ExitCode, body)
 }
 
 // frameUntrusted 把沙箱输出包进带随机 nonce 的不可信数据标签——沙箱内容（第三方 / marketplace

@@ -2,6 +2,9 @@
 
 ## 部署前
 
+- 沙箱后端将 `ExecResult.ExitCode` 从 `int` 改为 `*int`。能取得退出码时传入其地址，未知时保留 nil。消费工具文本的代码需要识别边界标签内的状态行，包括 `[exit 0]` 和 `[exit unknown]`。[沙箱输出](../v2/sandbox.md)
+- 自定义 Reflect evaluator 声明 `goal_matched` 时请返回布尔值。显式 null 和字符串现在按未达标处理，纯文本 evaluator 仍可省略该字段。[评估规则](../v2/orchestration-patterns.md)
+
 - 嵌套调用挂起时可保存已入队的历史输入快照，BasicAgent 使用前言实际写入的版本。续跑在原历史分区回查并补写缺失记录，已有记录保持一份。旧档仍沿用原有的输入结算标记。[历史契约](../description/three-way-comparison/conversation-history.md)
 
 - 内置 Agent 和编排钩子链按回调采纳上下文。后续钩子沿用当前执行范围，仍可接收由前一跳合法派生的应用值和环境。自定义组合钩子可调用 `compose_v2.CallHook` 应用同一规则。[钩子契约](../v2/hooks.md)

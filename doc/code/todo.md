@@ -4,13 +4,13 @@
 
 [逐条核验台账](backlog-audit.md)记录关闭、归并、已决和待验收的证据。[历史 TODO 快照](todo-history.md)保留原表、旧优先级快照和审计过程。
 
-共 **18 项**。P1 **0**、P2 **3**、P3 **15**。待决 **10**、验收 **8**。Q08 已完成本地修复，转入 Claude 实机验收。Q13 已实现待写历史恢复和按提交状态送模。[Q13 决策与回归](../description/three-way-comparison/conversation-history.md#q13-提交投影和待写恢复)
+共 **15 项**。P1 **0**、P2 **3**、P3 **12**。验收 **8**、等待业务或环境输入 **7**。原 10 项的框架设计已选定，Q05、Q11、Q13 已结案。[10 项设计决定及本地验证](../description/three-way-comparison/design-decisions-20261201.md)。Q08 已完成本地修复，转入 Claude 实机验收。Q13 已实现待写历史恢复和按提交状态送模。[Q13 决策与回归](../description/three-way-comparison/conversation-history.md#q13-提交投影和待写恢复)
 
 [2026-11-27 本地验证与设计建议](../description/three-way-comparison/backlog-review-20261127.md)逐项记录 7 项验收的本地结果、剩余前置条件及 11 项设计的行业对照和 crew-go 取舍。
 
 - **缺陷**已有当前复现，或可从实际生产调用路径确认契约不一致。
 - **能力缺口**对应现有实现边界外的功能，完成条件独立列出。
-- **待决**需要选择业务边界、回放语义或设计选项。
+- **待输入**已有框架取舍，需具体业务或部署条件才能实施下一步。
 - **验收**需要集成、凭据、目标环境，或先复核旧探针在当前版本上的结果。
 
 当前部署使用独立存档。A02 和 A09 中共用存档的升级、故障切换和跨副本续跑验收暂缓。发版 CI、实际使用的后端及单实例入口验收仍有各自的完成条件。
@@ -26,11 +26,7 @@
 | Q12、Q13 | SQLite 重跑进程退出接手和历史写入确认丢失。修复可恢复历史把批末旧提交标记误认为本批回执的问题，覆盖过期游标和同标记前有新正文的批次。 [历史回归](../../agent_v2/history_recovery_internal_test.go) | 外部副作用的重放契约、任务预算，以及放弃任务的原话保留范围需应用决定。 |
 | Q06、Q17、Q18 | Q06 的指标、调用链和变更关联已有本地桩记录。本轮重跑 SQLite 转存保留期，以及固定图和 Plan 的三个对照任务。 [既有 RCA 探针记录](../description/three-way-comparison/backlog-review-20261127.md#q06--故障分析-rca) · [转存](../../sql/microcompact_retention_test.go) · [规划对照](../../example/decision/trajectory_eval/plan_comparison_test.go) | RCA 准确率需要标注事故；数据保留和索引需要部署负载；Plan、Reflect 的接管门槛需要任务评分和人审标准。 |
 
-## 本地实测后的未决条件
-
-- **Q01、Q11、Q14。** 共享 MCP 工具目录已验证各成员独立的检索、绑定、审批与派发。沙箱能力、风险策略及 Code Mode 需要对应使用场景。
-- **Q12。** 后台工作进程可报告阶段和证据，挂起和接手保留最新已提交进度。visit、自动重放策略和目标驱动调度仍需各自的契约及场景。[后台任务](../v2/durable-background-agent.md#阶段进度与证据)
-- **Q17。** 已在本地观察 PostgreSQL 的表达式索引在不同查询计划下的表现。历史保留期、导出和索引选型需要部署负载。MicroCompact 转存可单独设置保留期。[转存契约](../v2/context-compaction.md)
+## 外部验收条件
 
 发布验收另按前置条件安排。A02、A09 需要发布候选或目标环境。A03 需要脱敏的业务请求及每条请求的正确分支，例如“查发货进度”交给订单物流，“查退款进度”交给退货退款，再用候选模型测接管门槛。A05、A06、Q08 以及 A07、A15 的真模型部分需要相应供应商和可用凭据。[路由样本格式](../../example/decision/routing_eval/dataset.go)
 
@@ -42,7 +38,7 @@
 | A03 | 验收 | 路由模型接管门槛 | 仓内已有真服务报告与按输入、配置指纹做的离线回放。用当前业务的脱敏样本、人工标签及候选模型结果确定错路由率、承接率和端到端 P95 门槛。 [历史实测](../../example/decision/routing_eval/REPORT.md) · [接入和评测](../v2/route-decider.md) · [回放测试](../../example/decision/routing_eval/replay_test.go) |
 | A05 | 验收 | Qwen 真模型链路和 A2A | 本地 HTTP 桩已覆盖真实 Qwen 客户端的工具分片、A2A 挂起补答及续跑 artifact。发布时用现有 `llm_smoke` 验实际模型，并按发布范围覆盖编排矩阵、Skill Action、工具审批与存档 durability。依赖 `QWEN_API_KEY`。 [本地回归](../../example/a2a/llm_smoke/main_test.go) · [冒烟命令](../description/smoke-test-recipes.md) |
 
-## P3 · 窄路径、扩展与设计决策
+## P3 · 发布验收与待输入项
 
 | ID | 类型 | 待办 | 完成条件和证据 |
 | --- | --- | --- | --- |
@@ -50,19 +46,18 @@
 | A07 | 验收 | 跑齐 thinking 多轮回放、关停和 provider 变体 | 本地 HTTP 桩已覆盖 Qwen、DeepSeek 三轮回放、按请求关闭 thinking 和推理中途关闭流。真模型继续用现有集成入口验收。Anthropic 的空闲和计费见 A06。历史 TODO 570。 [本地回归](../../agent_v2/thinking_replay_http_test.go) |
 | A09 | 验收 | Plan Web 生产入口与生命周期 | 本地验证 HTTPS 反代、Cookie 隔离、挂起与终态 TTL、SSE 背压及成功终态写入故障恢复。目标入口仍需验鉴权、代理设置及故障恢复。共享 Redis 迁移、双副本切换和跨副本续跑暂缓。 [ISSUE-90](../issue/issue-90-plan-chat-web-lifecycle-prod.md) · [恢复回归](../../example/orchestration/plan_chat_web/completion_recovery_test.go) |
 | A15 | 验收 | 把 Anthropic 回放的隐藏 thinking 纳入预算核对 | `CountInputTokens` 已通过签名回放与请求字段的本地回归。用 `TestSmoke_ThinkingInputTokens` 比较签名、可见文本、实际输入用量与本地估算，确定压缩触发点。需要 Anthropic 凭据。历史 TODO 329。 [计数入口](../../model/anthropic/token_count.go) · [实测用例](../../example/model/anthropic_smoke/anthropic_smoke_test.go) |
-| Q01 | 待决 | 可插拔 Sandbox 的一致性边界 | 现有 `Sandbox` 和工具适配器只提供约定及单测。确定哪些文件、网络、进程及取消语义由每个应用实现保证，是否要落可共享 conformance。 [现行契约](../v2/sandbox.md) · [接口](../../sandbox/sandbox.go) |
-| Q05 | 待决 | 引入 AgenticMessage 或继续使用现行消息契约 | 对照现行 `schema.Message`、历史与流式适配器，决定是否需要双格式。依赖明确的跨 provider/消息生命周期诉求。 [演进状态](../description/three-way-comparison/eino-langgraph-upgrades.md) |
-| Q06 | 待决 | 故障分析 RCA 立项 | 已有设计提案。确认业务场景、知识来源和可信验收样本，再选择最小实现范围。 [设计](../v2/fault-analysis-system.md) |
+| Q01 | 待输入 | 真实 Sandbox 后端一致性 | 选定后端后验证远端进程终止、网络、挂载及资源限制。可空退出码和工具侧取消契约已落地。 [沙箱契约](../v2/sandbox.md) |
+| Q06 | 待输入 | 只读 RCA 试点 | 提供脱敏标注事故和数据源，比较固定取证图的错误归因率与调查时间，再评估动态补查。 [应用提案](../v2/fault-analysis-system.md) |
 | Q08 | 验收 | 让 Claude 的签名 thinking 与压缩、工具和缓存前缀共存 | 服务端压缩从有效摘要开始回放，超窗重试按实际摘要窗口裁剪。调整无关 `ExtraBody` 字段时保留签名历史和工具定义的原始序列化。剩余真 API 验收核对 System 与工具集实际变化时的丢块和缓存读写量。历史 TODO 321、352、525。 [送模契约](../v2/model-adaptation.md#54-跟-crew-go-其他功能的冲突) · [本地回归](../../model/anthropic/replay_resume_test.go) |
-| Q11 | 待决 | 工具审批如何按风险升级和允许模型请求 | Handoff 共享 MCP 目录的成员审批与执行已回归。风险默认行为、异步观察转同步确认、模型主动申请及理由仍需业务风险策略。历史 TODO 410、417、438。 |
-| Q12 | 待决 | 框架任务状态和调度约束的演进 | 阶段进度及租约接手已验收。检查 visit/化身、按调用单元声明 replay-safety、节点外围部署的预算、goal 的显式激活。历史 TODO 356、407、574。 |
-| Q13 | 待决 | 历史留存和放弃记录 | 已落实可恢复待写批次、条件否决的审计保留和提交投影。用户放弃时原话与状态的留存范围按应用策略决定。历史 TODO 106、448 及 ISSUE-98。 [实现与复核](../description/three-way-comparison/conversation-history.md#q13-提交投影和待写恢复) |
-| Q14 | 待决 | Sandbox/Code Mode 与框架信任边界 | 共享工具目录已验证授权化检索和审批隔离。可执行能力与隔离模型按 Q01 的实际 Sandbox 目标制定。历史 TODO 408、414、439。 |
-| Q17 | 待决 | Store、历史及压缩数据的保留和成本 | 核对 HistoryStore 留存和导出、PG 表达式索引与 CASE 类型守卫成本、AutoCompact 体量及摘要边界格式。晚到前文的批量查重和 PG 本地查询计划已验证。以实际负载决定索引、保留和导出策略。历史 TODO 425、493、500 及 ISSUE-99。 |
-| Q18 | 待决 | 决策模型推广至其他决策点 | RoutingAgent 已有；Reflect 评估/Plan 规划等先明确各自结果、错误和人审策略，避免套用路由阈值。历史 TODO 293。 |
-| Q27 | 待决 | 持久化业务状态演进与按执行 namespace 查历史 | ISSUE-70 Phase 4 的通用状态迁移需要版本化调用方。SelfHistoryByNS 希望按执行 namespace 查写入记录，先核对执行位置能否成为历史身份。 [ISSUE-70](../issue/issue-70-checkpoint-evolution.md) |
+| Q12 | 待输入 | 业务写入重放与持久额度 | 给出实际写操作的幂等键、权威回执、计量单位和预算耗尽策略后再扩展。 [后台任务](../v2/durable-background-agent.md) |
+| Q14 | 待输入 | Code Mode 试点 | 提供可对照的多工具任务轨迹和实际隔离后端，验证授权、重放及模型轮数收益。 |
+| Q17 | 待输入 | 数据保留、导出与索引 | 确认各类数据期限、导出目标和脱敏要求，以及数据库真实负载后，再验证导出恢复、清理范围与索引成本。 |
+| Q18 | 待输入 | Plan、Reflect 决策模型试点 | 提供代表性任务、评分细则、人审与误放行成本，再决定启用范围。 [固定图和规划对照](../../example/decision/trajectory_eval/plan_comparison_test.go) |
+| Q27 | 待输入 | 版本化业务状态迁移 | 给出首组源、目标状态结构及回退要求后设计具体转换。启用版本绑定的旧任务继续由原版本工厂处理。 [挂起版本回归](../../sql/agui_workflow_version_test.go) |
 
 ## 已关闭及归并去向
+
+- **Q05、Q11、Q13 已决。** 消息沿用 `schema.Message`，审批由宿主针对实际调用决定，历史保留原记录并投影已提交内容。应用留存和导出条件归 Q17。[10 项设计决定及本地验证](../description/three-way-comparison/design-decisions-20261201.md)。
 
 - **Q21 已关闭。** 共享任务凭已保存的终态记录继续清档和历史收尾。进程内 TTL/LRU 及可捕获的初次 Run 异常退出保留补写入口。缺少终态证据时保留仍可定位的任务和历史。[历史收尾复核](backlog-audit.md#悬空工具调用历史收尾--test-e185749)
 

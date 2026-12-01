@@ -28,7 +28,7 @@ func (s *stubSandbox) Exec(_ context.Context, cmd string) (*sandbox.ExecResult, 
 // TestNewBashTool_ForwardsCommandAndReturnsOutput 验 sandbox_bash 把 command 原样转发给
 // Sandbox.Exec、并把 Output 回灌。
 func TestNewBashTool_ForwardsCommandAndReturnsOutput(t *testing.T) {
-	stub := &stubSandbox{result: &sandbox.ExecResult{Output: "hello world"}}
+	stub := &stubSandbox{result: &sandbox.ExecResult{Output: "hello world", ExitCode: new(0)}}
 	tl := sandbox.NewBashTool(stub)
 	if tl.Name() != sandbox.BashToolName {
 		t.Fatalf("tool name = %q, want %q", tl.Name(), sandbox.BashToolName)
@@ -40,7 +40,7 @@ func TestNewBashTool_ForwardsCommandAndReturnsOutput(t *testing.T) {
 	if stub.gotCmd != "cat /workspace/x/SKILL.md" {
 		t.Fatalf("Sandbox.Exec 收到的 command 不对: %q", stub.gotCmd)
 	}
-	if out, _ := res.Output.(string); !strings.Contains(out, "hello world") {
+	if out, _ := res.Output.(string); !strings.Contains(out, "\n[exit 0]\nhello world\n") {
 		t.Fatalf("tool result 不含 Exec Output: %v", res.Output)
 	}
 }
@@ -63,11 +63,23 @@ func TestNewBashTool_EmptyCommandRejected(t *testing.T) {
 
 // TestNewBashTool_NonZeroExitAnnotated 验非零 exit 前缀标注（让 LLM 看到命令失败）。
 func TestNewBashTool_NonZeroExitAnnotated(t *testing.T) {
-	stub := &stubSandbox{result: &sandbox.ExecResult{Output: "boom", ExitCode: 2}}
+	stub := &stubSandbox{result: &sandbox.ExecResult{Output: "boom", ExitCode: new(2)}}
 	tl := sandbox.NewBashTool(stub)
 	res, _ := tl.Call(context.Background(), map[string]any{"command": "false"})
 	if out, _ := res.Output.(string); !strings.Contains(out, "exit 2") {
 		t.Fatalf("非零 exit 应标注，got %q", res.Output)
+	}
+}
+
+func TestNewBashToolMissingExitStatus(t *testing.T) {
+	sb := &stubSandbox{result: &sandbox.ExecResult{Output: "done"}}
+	res, err := sandbox.NewBashTool(sb).Call(t.Context(), map[string]any{"command": "pwd"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, _ := res.Output.(string)
+	if !strings.Contains(out, "\n[exit unknown]\ndone\n") {
+		t.Fatalf("未报告退出状态时输出为 %q", out)
 	}
 }
 

@@ -94,6 +94,45 @@ func TestReflect_SubAgent_AnnotationGoalMatched(t *testing.T) {
 	}
 }
 
+// 评估器显式给了结构化结论时，以字段为准；达到轮次上限仍保留最后一稿。
+func TestReflectEvaluatorStructuredVerdict(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		annotations map[string]any
+		matched     bool
+	}{
+		{"absent", nil, true},
+		{"true", map[string]any{"goal_matched": true}, true},
+		{"false", map[string]any{"goal_matched": false}, false},
+		{"null", map[string]any{"goal_matched": nil}, false},
+		{"string", map[string]any{"goal_matched": "true"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			actor := &fixedAgentDynamic{name: "writer", respFn: func() *schema.Message {
+				calls++
+				return schema.AssistantMessage("draft")
+			}}
+			vote := schema.AssistantMessage("approved")
+			vote.Annotations = tc.annotations
+			reflect := agent_v2.NewReflectAgent(agent_v2.WithReflectName("review"), agent_v2.WithReflectMaxRounds(2),
+				agent_v2.WithEvaluator(&fixedAgent{name: "judge", resp: vote})).WithActor(actor)
+			events, err := reflect.Run(t.Context(), agent_v2.NewRunSession(), schema.UserMessage("write"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			final := agent_v2.FinalMessage(events)
+			wantCalls := 2
+			if tc.matched {
+				wantCalls = 1
+			}
+			if final == nil || final.Content != "draft" || final.Annotations["reflect_goal_matched"] != tc.matched || calls != wantCalls {
+				t.Fatalf("终态为 %+v，actor 调用 %d 次，期望达标 %v、调用 %d 次", final, calls, tc.matched, wantCalls)
+			}
+		})
+	}
+}
+
 // fixedAgentDynamic 是动态版 fixedAgent——每次 Run 调 respFn() 拿 message。
 type fixedAgentDynamic struct {
 	name   string

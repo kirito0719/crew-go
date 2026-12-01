@@ -16,10 +16,8 @@ type ExecResult struct {
 	// Stdout / Stderr 分离的输出——后端能分离时填（Output 留空或作主展示）；不分离的后端留空。
 	Stdout string
 	Stderr string
-	// ExitCode 命令退出码。后端拿不到时（如远程服务不返 exit code）为 0——**业务不应仅凭
-	// ExitCode==0 断定成功**，须看 Output（命令失败信息可能在 stderr 文本里），对齐
-	// "RPC 200 ≠ 命令成功"。
-	ExitCode int
+	// ExitCode 是后端报告的进程退出码。nil 表示未知；指向 0 表示已确认正常退出。
+	ExitCode *int
 }
 
 // Sandbox 是远端命令执行沙箱的可插拔后端——一个 Exec 撑起全部文件 / 脚本语义（read/write/ls

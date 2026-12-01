@@ -21,7 +21,7 @@ type ExecResult struct {
     Output   string // 命令输出（后端不分离 stdout/stderr 时全进此字段）
     Stdout   string // 后端能分离时填
     Stderr   string
-    ExitCode int    // 后端拿不到时为 0——业务不应仅凭 ExitCode==0 断成功，须看 Output
+    ExitCode *int   // nil 表示未知，new(0) 表示后端确认正常退出
 }
 
 type Sandbox interface {
@@ -43,7 +43,7 @@ Docker / 本地 subprocess 等；**框架不带内置后端**，由业务实现 
 
 `NewBashTool(sb Sandbox) tool.Tool` 把任意后端包成 LLM 可调的 `sandbox_bash`（常量 `BashToolName`）——
 **单一沙箱入口**：所有沙箱内文件读写 / 搜索 / 脚本执行都走 `command` 参数（一段 bash），禁止 LLM 用
-自带的本地 `read_file` / `bash` 等访问沙箱路径。非零 exit 前缀标注 `[exit N]` 回灌，让 LLM 看到命令成败。
+自带的本地 `read_file` / `bash` 等访问沙箱路径。随机边界标签内的正文首行标注 `[exit N]` 或 `[exit unknown]`。后端知道退出码时传其地址，例如 `new(0)`；旧后端曾用零代指未知时，改为留空。工具调用成功表示后端返回了结果，进程状态由标签内的首行表达。
 
 构造时传入 nil 后端（含 typed nil）会立即 panic。调用前已取消的请求直接返回上下文错误，后端调用次数为零。命令派发后，工具把同一上下文传给后端；远端进程能否终止取决于后端实现。
 
@@ -167,5 +167,5 @@ ag := agent_v2.NewBasicAgent(
 
 ## 5. 测试
 
-`sandbox/tool_test.go` 用 stub 后端验 `sandbox_bash` 的转发 / 空命令拒绝 / 非零 exit 标注 / 传输故障冒泡 /
+`sandbox/tool_test.go` 用 stub 后端验 `sandbox_bash` 的转发 / 空命令拒绝 / 已知零、非零和未知退出状态的标注 / 传输故障冒泡 /
 nil 结果防护 / 不可信输出框定。框架不带真实后端，端到端冒烟由接入方对自己的后端做。
