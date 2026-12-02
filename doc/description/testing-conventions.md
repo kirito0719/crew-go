@@ -44,6 +44,8 @@ CREW_TEST_PROVIDER=onepaas go test -count=1 -tags=integration -v -timeout=15m -r
 
 只跑编排对照时保留 `./example/decision/trajectory_eval`，指定 `-run '^TestAdv_OrchestrationComparison$'`。将 `-count` 改为 `3` 可从相同初始状态重复三次。每次试验的 `trial_result` 含服务和模型、判分、实际调用量、未报告用量的调用数及耗时。判分失败会使测试返回非零，并继续采集同轮其他样本。收到 HTTP 401 或 403 时结束当轮对照。达到上下文期限记为 `timeout`，其余可识别为 `model.APIError` 的请求错误记为 `provider_error`，其他失败记为 `failed`。普通教学用例未指定服务时仍优先使用千问，其次是 DeepSeek。[编排对照入口](../../example/decision/trajectory_eval/orchestration_live_test.go)
 
+同一组服务配置也可运行固定图的只读 Code Mode 对照。指定 `-run '^TestAdv_CodeModeComparison$'` 后，每条 `retrieval_result` 会记录两种读取方式的业务结果、模型用量、生成耗时和本地模板执行耗时。[实测结果和复跑命令](../../example/decision/trajectory_eval/code-mode-results.md)
+
 ### 千问默认用例的模型候选
 
 使用千问默认服务的测试和示例通过候选列表选模型，带日期的固定快照在前、滚动别名兜底。

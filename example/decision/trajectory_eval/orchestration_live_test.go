@@ -15,8 +15,8 @@ import (
 	"crew-go/model"
 )
 
-// TestAdv_OrchestrationComparison 在同一服务内按任务配对，不跨供应商归因模型或编排差异。
-func TestAdv_OrchestrationComparison(t *testing.T) {
+func liveComparisonClient(t *testing.T) (string, string, model.ChatModel) {
+	t.Helper()
 	envloader.Load()
 	switch strings.TrimSpace(os.Getenv("CREW_TEST_PROVIDER")) {
 	case "", "qwen", "deepseek":
@@ -28,20 +28,33 @@ func TestAdv_OrchestrationComparison(t *testing.T) {
 	if config == nil || config.ModelName == "" {
 		t.Fatal("缺少对照实验使用的模型名")
 	}
+	return provider, config.ModelName, llm
+}
+
+func comparisonOutcome(err error) (string, *model.APIError) {
+	var apiErr *model.APIError
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout", nil
+	case errors.As(err, &apiErr):
+		return "provider_error", apiErr
+	case err != nil:
+		return "failed", nil
+	default:
+		return "passed", nil
+	}
+}
+
+// TestAdv_OrchestrationComparison 在同一服务内按任务配对，不跨供应商归因模型或编排差异。
+func TestAdv_OrchestrationComparison(t *testing.T) {
+	provider, name, llm := liveComparisonClient(t)
 	for _, c := range trialCases() {
 		for _, strategy := range []string{"single", "fixed", "delegated"} {
 			var apiErr *model.APIError
 			t.Run(c.name+"/"+strategy, func(t *testing.T) {
 				got, err := runOrchestrationTrial(t, c, strategy, llm)
-				outcome := "passed"
-				switch {
-				case errors.Is(err, context.DeadlineExceeded):
-					outcome = "timeout"
-				case errors.As(err, &apiErr):
-					outcome = "provider_error"
-				case err != nil:
-					outcome = "failed"
-				}
+				outcome, cause := comparisonOutcome(err)
+				apiErr = cause
 				out := struct {
 					Provider string `json:"provider"`
 					Model    string `json:"model"`
@@ -50,7 +63,7 @@ func TestAdv_OrchestrationComparison(t *testing.T) {
 					Outcome  string `json:"outcome"`
 					Passed   bool   `json:"passed"`
 					trialMetrics
-				}{provider, config.ModelName, c.name, strategy, outcome, err == nil, got}
+				}{provider, name, c.name, strategy, outcome, err == nil, got}
 				line, encodeErr := json.Marshal(out)
 				if encodeErr != nil {
 					t.Fatal(encodeErr)
@@ -62,6 +75,44 @@ func TestAdv_OrchestrationComparison(t *testing.T) {
 			})
 			if apiErr != nil && (apiErr.StatusCode == 401 || apiErr.StatusCode == 403) {
 				t.Fatalf("%s 拒绝此次访问（HTTP %d），后续样本未派发", provider, apiErr.StatusCode)
+			}
+		}
+	}
+}
+
+// TestAdv_CodeModeComparison 使用相同固定图、业务来源与预算，分别记录逐次读取和受限程序的真实耗时及用量。
+func TestAdv_CodeModeComparison(t *testing.T) {
+	provider, name, llm := liveComparisonClient(t)
+	for i, c := range retrievalCases() {
+		modes := []string{"direct", "cell"}
+		if i%2 == 1 {
+			modes[0], modes[1] = modes[1], modes[0]
+		}
+		for _, mode := range modes {
+			var apiErr *model.APIError
+			t.Run(c.name+"/"+mode, func(t *testing.T) {
+				stats, err := runRetrievalTrial(t, c, mode, llm)
+				outcome, cause := comparisonOutcome(err)
+				apiErr = cause
+				row := struct {
+					Provider string `json:"provider"`
+					Model    string `json:"model"`
+					Case     string `json:"case"`
+					Mode     string `json:"mode"`
+					Outcome  string `json:"outcome"`
+					retrievalStats
+				}{provider, name, c.name, mode, outcome, stats}
+				raw, encodeErr := json.Marshal(row)
+				if encodeErr != nil {
+					t.Fatal(encodeErr)
+				}
+				t.Logf("retrieval_result %s", raw)
+				if err != nil {
+					t.Error(err)
+				}
+			})
+			if apiErr != nil && (apiErr.StatusCode == 401 || apiErr.StatusCode == 403) {
+				t.Fatalf("%s 拒绝访问（HTTP %d），结束本轮", provider, apiErr.StatusCode)
 			}
 		}
 	}
