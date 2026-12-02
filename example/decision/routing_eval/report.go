@@ -149,17 +149,21 @@ func (r *reporter) render(t tier, review bool) string {
 
 func (r *reporter) overview() {
 	r.p("## 概况\n\n")
-	r.p("| 系统 / 条件 | 有效样本 | 基础设施错误 | 准确率 | 95%% 置信区间 | 决策延迟 p50 / p90 | 端到端 p50 / p90 / p95 | 平均输入 token | 实际模型 |\n")
-	r.p("|---|---|---|---|---|---|---|---|---|\n")
+	r.p("| 系统 / 条件 | 有效样本 | 基础设施错误 | 准确率 | 95%% 置信区间 | 决策延迟 p50 / p90 | 末次调用 p50 / p90 / p95 | 平均输入 token | 实际模型 | 整次 P95 (ms) | 计时覆盖 |\n")
+	r.p("|---|---|---|---|---|---|---|---|---|---|---|\n")
 	for _, run := range r.runs {
 		var k, n, errs, inTok int
 		decide := make([]float64, 0, len(r.cases))
 		total := make([]float64, 0, len(r.cases))
+		wall := make([]float64, 0, len(r.cases))
 		models := map[string]int{}
 		for _, c := range r.cases {
 			rec, found := run.Records[c.ID]
 			if !found {
 				continue
+			}
+			if rec.WallMS != nil {
+				wall = append(wall, *rec.WallMS)
 			}
 			if rec.Err != "" {
 				errs++
@@ -176,13 +180,18 @@ func (r *reporter) overview() {
 				models[rec.Model]++
 			}
 		}
-		r.p("| %s | %d | %d | %s | %s | %s / %s ms | %s / %s / %s ms | %s | %s |\n",
+		wallP95 := "-"
+		if len(wall) > 0 && len(wall) == n+errs {
+			sort.Float64s(wall)
+			wallP95 = fmtMS(wall[int(math.Ceil(0.95*float64(len(wall))))-1])
+		}
+		r.p("| %s | %d | %d | %s | %s | %s / %s ms | %s / %s / %s ms | %s | %s | %s | %d/%d |\n",
 			run.label(), n, errs, pct(k, n), wilsonInterval(k, n),
 			fmtMS(percentile(decide, 50)), fmtMS(percentile(decide, 90)),
 			fmtMS(percentile(total, 50)), fmtMS(percentile(total, 90)), fmtMS(percentile(total, 95)),
-			fmtMean(inTok, n), joinCounts(models))
+			fmtMean(inTok, n), joinCounts(models), wallP95, len(wall), n+errs)
 	}
-	r.p("\n决策延迟：决策模型（Jev、百炼）是那次 HTTP 调用（含重试），qwen 是 classifier 的模型调用。端到端是最后一次 RoutingAgent.Run 的耗时。平均输入 token 按有效样本统计，累计各次尝试已报告的用量。旧版缓存只保存最后一次尝试的用量，精确复算需用 -rerun 重新采集。\n\n")
+	r.p("\n决策延迟：决策模型（Jev、百炼）是那次 HTTP 调用（含重试），qwen 是 classifier 的模型调用。末次调用取最后一次 RoutingAgent.Run。整次 P95 按最近秩统计所有有记录样本，含失败和外层退避。覆盖率为有整次计时的条数除以有记录条数，混有旧记录时整次 P95 留空。离线回放沿用采集时的测量。平均输入 token 按有效样本统计，累计各次尝试已报告的用量。旧版缓存只保存最后一次尝试的用量，精确复算需用 -rerun 重新采集。\n\n")
 }
 
 func (r *reporter) pairs() {
@@ -512,7 +521,7 @@ func (r *reporter) cascade() {
 			}
 		}
 		if !heading {
-			r.p("## 升级链实测\n\n| 系统 | 有效样本 | 自动承接 | 升级比例 | 自动承接错路由 | 端到端 P95 (ms) |\n|---|---|---|---|---|---|\n")
+			r.p("## 升级链实测\n\n| 系统 | 有效样本 | 自动承接 | 升级比例 | 自动承接错路由 | 末次调用 P95 (ms) |\n|---|---|---|---|---|---|\n")
 			heading = true
 		}
 		r.p("| %s | %d | %s | %s | %s | %s |\n", run.label(), n, pct(auto, n), pct(escalated, n), pct(wrong, auto), fmtMS(percentile(latencies, 95)))

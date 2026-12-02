@@ -127,7 +127,7 @@ func TestRetryCancellationDoesNotDispatch(t *testing.T) {
 			t.Fatalf("退避中取消后调用 %d 次，记录 %+v", s.calls, rec)
 		}
 		rec = decideWithRetry(ctx, job{sys: s}, evalCase{ID: "next"})
-		if s.calls != 1 || rec.Attempts != 0 || rec.Err == "" || rec.ID != "next" {
+		if s.calls != 1 || rec.Attempts != 0 || rec.WallMS != nil || rec.Err == "" || rec.ID != "next" {
 			t.Fatalf("已取消时调用 %d 次，记录 %+v", s.calls, rec)
 		}
 	})
@@ -152,8 +152,10 @@ func (m *meteredClassifier) Generate(_ context.Context, msgs []*schema.Message, 
 	}
 	m.calls++
 	if m.calls <= m.failures {
+		time.Sleep(30 * time.Millisecond)
 		return nil, model.WithFailureUsage(errors.New("provider interrupted"), &schema.MessageUsage{InputTokens: 7, OutputTokens: 2}, "fixture", "classifier")
 	}
+	time.Sleep(10 * time.Millisecond)
 	out := schema.AssistantMessage("order")
 	out.Metadata = &schema.MessageMetadata{Usage: &schema.MessageUsage{InputTokens: 11, OutputTokens: 3}}
 	return out, nil
@@ -163,10 +165,11 @@ func TestClassifierRetryUsage(t *testing.T) {
 	for _, tc := range []struct {
 		name                        string
 		failures, attempts, in, out int
+		wantWallMS                  float64
 	}{
-		{"success", 0, 1, 11, 3},
-		{"recovered", 1, 2, 18, 5},
-		{"exhausted", 3, 3, 21, 6},
+		{"success", 0, 1, 11, 3, 10},
+		{"recovered", 1, 2, 18, 5, 2040},
+		{"exhausted", 3, 3, 21, 6, 6090},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -176,6 +179,9 @@ func TestClassifierRetryUsage(t *testing.T) {
 				got := decideWithRetry(t.Context(), jb, c)
 				if got.Attempts != tc.attempts || llm.calls != tc.attempts || got.InTokens != tc.in || got.OutTokens != tc.out {
 					t.Fatalf("模型调用 %d 次，样本记录 %+v", llm.calls, got)
+				}
+				if got.WallMS == nil || *got.WallMS != tc.wantWallMS {
+					t.Fatalf("整次耗时未计入失败及退避: %+v，期望 %.0f ms", got, tc.wantWallMS)
 				}
 				if tc.failures < tc.attempts && (got.Pred != "order" || got.Err != "") || tc.failures == tc.attempts && got.Err == "" {
 					t.Fatalf("样本终态错误: %+v", got)

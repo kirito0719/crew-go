@@ -218,3 +218,22 @@ func TestExternalReplaySeparatesRouteNameAndDescription(t *testing.T) {
 		t.Fatalf("分支改名后仍回放了旧预测: %v", err)
 	}
 }
+
+func TestReportWallLatencyIncludesFailuresAndDistinguishesLegacy(t *testing.T) {
+	cases := []evalCase{{ID: "a", Gold: "order"}, {ID: "b", Gold: "order"}}
+	zero, failure := 0.0, 6090.0
+	records := map[string]record{"a": {Pred: "order", WallMS: &zero}, "b": {Err: "timeout", WallMS: &failure}}
+	run := runResult{System: "qwen", Cond: "zh", Pass: 1, Records: records}
+	report := func() string {
+		r := newReporter(cases, []runResult{run}, roles{qwen: "qwen"})
+		r.overview()
+		return r.b.String()
+	}
+	if got := report(); !strings.Contains(got, "| 6090 | 2/2 |") {
+		t.Fatalf("应纳入最终失败及零耗时的样本: %s", got)
+	}
+	records["a"] = record{Pred: "order", TotalMS: 5}
+	if got := report(); !strings.Contains(got, "| - | 1/2 |") {
+		t.Fatalf("旧缓存只有末次耗时，整次 P95 应留空: %s", got)
+	}
+}

@@ -118,6 +118,7 @@ type record struct {
 	OutTokens  int                `json:"out_tokens"`
 	DecideMS   float64            `json:"decide_ms"`
 	TotalMS    float64            `json:"total_ms"`
+	WallMS     *float64           `json:"wall_ms,omitempty"` // 首次派发到本次试验结束，旧缓存无此测量。
 	Attempts   int                `json:"attempts"`
 	Err        string             `json:"err,omitempty"`
 	Escalated  *bool              `json:"escalated,omitempty"`

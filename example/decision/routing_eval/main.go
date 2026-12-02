@@ -436,6 +436,7 @@ func caseApplies(c evalCase, cond condition) bool {
 // decideWithRetry 对单条样本做判定；基础设施错误（网络、限流、模型调用失败）重试，
 // 路由判错不重试。
 func decideWithRetry(ctx context.Context, jb job, c evalCase) record {
+	started := time.Now()
 	var rec record
 	const maxAttempts = 3
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
@@ -459,6 +460,10 @@ func decideWithRetry(ctx context.Context, jb job, c evalCase) record {
 		case <-time.After(time.Duration(attempt) * 2 * time.Second):
 		case <-ctx.Done():
 		}
+	}
+	if rec.Attempts > 0 {
+		elapsed := float64(time.Since(started)) / float64(time.Millisecond)
+		rec.WallMS = &elapsed
 	}
 	rec.ID = c.ID
 	rec.InputHash = inputHash(jb.sys, c.scenario, c, jb.cond)
