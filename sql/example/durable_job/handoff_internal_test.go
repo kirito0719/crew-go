@@ -102,7 +102,7 @@ func (s *receiptFaults) submit(ctx context.Context, id, input string) (string, e
 		return "", s.writeErr
 	}
 	h, err := s.buildService.submit(ctx, id, input)
-	if err == nil && s.submits == 1 {
+	if err == nil && s.submits == 1 && s.lostReply != nil {
 		return "", s.lostReply
 	}
 	return h, err
@@ -187,5 +187,28 @@ func TestOrderDenyAndRevocationBeforeWrite(t *testing.T) {
 			}
 			assertBuildCount(t, provider.db, 0)
 		})
+	}
+}
+
+// 工具获批并排入意图后，下游在首次提交时按当前写权限裁决。
+func TestOrderRevokedAfterQueueBeforeExternalSubmit(t *testing.T) {
+	a, b, provider := fixture(t)
+	ctx := t.Context()
+	id := approveOrder(t, a, agent_v2.ApprovalOptionApprove, true)
+	j, err := b.load(ctx, id)
+	if err != nil || j.input != "release" || j.handle != "" {
+		t.Fatalf("已获批的意图没有正确入队: %+v %v", j, err)
+	}
+	service := &receiptFaults{buildService: provider, writeErr: errors.New("permission revoked")}
+	b.service = service
+	for range 2 {
+		if err := b.reconcile(ctx, time.Now()); !errors.Is(err, service.writeErr) {
+			t.Fatalf("下游应拒绝新提交: %v", err)
+		}
+		assertBuildCount(t, provider.db, 0)
+	}
+	j, err = b.load(ctx, id)
+	if err != nil || j.handle != "" || j.delivered || j.decision != "" || service.submits != 2 {
+		t.Fatalf("拒绝提交后状态错误: %+v 请求数 %d，错误 %v", j, service.submits, err)
 	}
 }
