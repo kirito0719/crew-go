@@ -50,8 +50,8 @@ func (s buildService) submit(ctx context.Context, id, input string) (string, err
 func (s buildService) lookup(ctx context.Context, id string) (*externalJob, error) {
 	var remote externalJob
 	var state string
-	err := s.db.QueryRowContext(ctx, "SELECT handle, state, result FROM builds WHERE id = ?", id).
-		Scan(&remote.handle, &state, &remote.result)
+	err := s.db.QueryRowContext(ctx, "SELECT input, handle, state, result FROM builds WHERE id = ?", id).
+		Scan(&remote.input, &remote.handle, &state, &remote.result)
 	if errors.Is(err, dbsql.ErrNoRows) {
 		return nil, nil
 	}

@@ -24,8 +24,8 @@ const (
 )
 
 type externalJob struct {
-	handle, result string
-	completed      bool
+	input, handle, result string
+	completed             bool
 }
 
 // jobService 是外部作业系统的边界。重试用同一个 key。lookup 在作业不存在时返回 (nil, nil)。
@@ -91,23 +91,22 @@ func (r *runner) waitForJob(ctx context.Context, _ compose_v2.Channels) ([]compo
 	if err != nil {
 		return nil, err
 	}
-	// 首次执行也可能已过截止时间。先核对已完成的外部结果，再决定是否提交。
-	if now := time.Now(); j.decision == "" && j.handle == "" && j.deadline <= now.UnixMilli() {
-		if err := r.reconcileDecision(ctx, j, now); err != nil {
+	if j.handle == "" && j.decision != completed {
+		if err := r.reconcileDecision(ctx, j, time.Now()); err != nil {
 			return nil, err
 		}
+		// 查询下游期间取消、超时或完成回调都可能先落库。此处重新读取是新提交的准入点。
+		// 准入后交错的取消按在途请求处理，保存返回的句柄后再按原作业取消。
 		j, err = r.load(ctx, id)
 		if err != nil {
 			return nil, err
 		}
-	}
-	if j.handle == "" && j.decision != completed {
-		j.handle, err = r.recoverHandle(ctx, j)
-		if err != nil {
-			return nil, err
-		}
-		if j.handle != "" {
-			if _, err := r.db.ExecContext(ctx, "UPDATE job_wait SET handle = ? WHERE id = ?", j.handle, id); err != nil {
+		if j.decision == "" && j.handle == "" {
+			if j.deadline <= time.Now().UnixMilli() {
+				if err := r.choose(ctx, id, timedOut, nil); err != nil {
+					return nil, err
+				}
+			} else if err := r.submit(ctx, j); err != nil {
 				return nil, err
 			}
 		}
@@ -130,32 +129,66 @@ func (r *runner) waitForJob(ctx context.Context, _ compose_v2.Channels) ([]compo
 	return nil, err
 }
 
-func (r *runner) recoverHandle(ctx context.Context, j job) (string, error) {
-	if j.decision == timedOut || j.decision == cancelled {
-		// 已结束的任务只找回可能已经创建的作业，避免为取消动作新建作业。
-		remote, err := r.service.lookup(ctx, j.id)
-		if err != nil || remote == nil {
-			return "", err
-		}
-		return remote.handle, nil
+// lookup 核对外部回执与已持久化的业务输入、句柄，防止键被复用后接管另一笔作业。
+func (r *runner) lookup(ctx context.Context, j job) (*externalJob, error) {
+	remote, err := r.service.lookup(ctx, j.id)
+	if err != nil || remote == nil {
+		return nil, err
 	}
+	if remote.input != j.input || remote.handle == "" || (j.handle != "" && remote.handle != j.handle) {
+		return nil, fmt.Errorf("external job %q: receipt does not match stored intent", j.id)
+	}
+	return remote, nil
+}
+
+func (r *runner) submit(ctx context.Context, j job) error {
 	handle, err := r.service.submit(ctx, j.id, j.input)
-	if err == nil && handle == "" {
-		err = errors.New("external job returned an empty handle")
+	if err != nil {
+		return err
 	}
-	return handle, err
+	if handle == "" {
+		return errors.New("external job returned an empty handle")
+	}
+	return r.saveHandle(ctx, j.id, handle)
+}
+
+func (r *runner) saveHandle(ctx context.Context, id, handle string) error {
+	update, err := r.db.ExecContext(ctx, "UPDATE job_wait SET handle = ? WHERE id = ? AND handle = ''", handle, id)
+	return r.checkReceiptWrite(ctx, id, handle, update, err)
 }
 
 func (r *runner) choose(ctx context.Context, id, decision string, remote *externalJob) error {
 	// 完成回调、取消与超时在同一槽竞争，先落库的一方决定终态。
 	var result, handle string
 	if remote != nil {
-		result, handle = remote.result, remote.handle
+		handle = remote.handle
+		if decision == completed {
+			result = remote.result
+		}
 	}
-	_, err := r.db.ExecContext(ctx, `UPDATE job_wait SET decision = ?, result = ?,
-		handle = CASE WHEN handle = '' THEN ? ELSE handle END WHERE id = ? AND decision = ''`,
-		decision, result, handle, id)
-	return err
+	update, err := r.db.ExecContext(ctx, `UPDATE job_wait SET decision = ?, result = ?,
+		handle = CASE WHEN handle = '' THEN ? ELSE handle END WHERE id = ? AND decision = '' AND (handle = '' OR ? = '' OR handle = ?)`,
+		decision, result, handle, id, handle, handle)
+	return r.checkReceiptWrite(ctx, id, handle, update, err)
+}
+
+// checkReceiptWrite 区分幂等写入、已定的终态和读取回执后另一执行者绑定了不同句柄。
+func (r *runner) checkReceiptWrite(ctx context.Context, id, handle string, update dbsql.Result, err error) error {
+	if err != nil || handle == "" {
+		return err
+	}
+	n, err := update.RowsAffected()
+	if err != nil || n != 0 {
+		return err
+	}
+	j, err := r.load(ctx, id)
+	if err != nil {
+		return err
+	}
+	if j.handle != "" && j.handle != handle {
+		return fmt.Errorf("external job %q: receipt handle has changed", id)
+	}
+	return nil
 }
 
 // drive 同时用于初始运行、回调和恢复扫描。取得真实任务租约后才检查待答点并执行。
@@ -251,15 +284,19 @@ func (r *runner) reconcile(ctx context.Context, now time.Time) error {
 }
 
 func (r *runner) reconcileDecision(ctx context.Context, j job, now time.Time) error {
-	remote, err := r.service.lookup(ctx, j.id)
+	remote, err := r.lookup(ctx, j)
 	if err != nil {
 		return err
 	}
-	if remote != nil && remote.completed {
+	if j.decision == "" && remote != nil && remote.completed {
 		return r.choose(ctx, j.id, completed, remote)
 	}
-	if j.deadline <= now.UnixMilli() {
-		return r.choose(ctx, j.id, timedOut, nil)
+	if j.decision == "" && j.deadline <= now.UnixMilli() {
+		return r.choose(ctx, j.id, timedOut, remote)
+	}
+	if remote != nil && j.handle == "" {
+		// 扫描已经找到受理回执，先记句柄，让接管者只等待原作业。
+		return r.saveHandle(ctx, j.id, remote.handle)
 	}
 	return nil
 }
@@ -288,7 +325,7 @@ func (r *runner) callback(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	if j.decision == "" {
-		remote, err := r.service.lookup(ctx, body.ID)
+		remote, err := r.lookup(ctx, j)
 		if err != nil || remote == nil || !remote.completed {
 			http.Error(w, "job result unavailable", http.StatusServiceUnavailable)
 			return

@@ -279,7 +279,11 @@ func TestDurableJob_RecordedCompletionSurvivesProviderRetention(t *testing.T) {
 	if err := provider.complete(ctx, "retired", "artifact"); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.reconcileDecision(ctx, job{id: "retired"}, time.Now()); err != nil {
+	intent, err := a.load(ctx, "retired")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.reconcileDecision(ctx, intent, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := provider.db.ExecContext(ctx, "DELETE FROM builds WHERE id='retired'"); err != nil {
@@ -333,4 +337,167 @@ func TestDurableJob_LegacyReceiptWithoutHandle(t *testing.T) {
 			t.Fatalf("旧回执未交付：%+v, %v", j, err)
 		}
 	}
+}
+
+type pausedLookup struct {
+	buildService
+	started chan struct{}
+	resume  chan struct{}
+	once    sync.Once
+}
+
+func (s *pausedLookup) lookup(ctx context.Context, id string) (*externalJob, error) {
+	remote, err := s.buildService.lookup(ctx, id)
+	s.once.Do(func() {
+		close(s.started)
+		select {
+		case <-s.resume:
+		case <-ctx.Done():
+		}
+	})
+	return remote, err
+}
+
+// 在下游查到“尚无作业”与首次派发之间，让另一执行者提交取消。
+func TestDurableJob_CancellationDuringLookup(t *testing.T) {
+	a, b, provider := fixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	if err := a.create(ctx, "stop", "release", time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	gate := &pausedLookup{buildService: provider, started: make(chan struct{}), resume: make(chan struct{})}
+	a.service = gate
+	done := make(chan error, 1)
+	go func() { done <- a.drive(ctx, "stop") }()
+	select {
+	case <-gate.started:
+	case err := <-done:
+		t.Fatalf("执行者提前退出: %v", err)
+	case <-ctx.Done():
+		<-done
+		t.Fatal(ctx.Err())
+	}
+	cancelErr := b.choose(ctx, "stop", cancelled, nil)
+	close(gate.resume)
+	driveErr := <-done
+	if cancelErr != nil || driveErr != nil {
+		t.Fatalf("cancel=%v drive=%v", cancelErr, driveErr)
+	}
+	j, err := b.load(ctx, "stop")
+	if err != nil || j.decision != cancelled || !j.delivered || j.handle != "" {
+		t.Fatalf("取消工单状态错误: %+v %v", j, err)
+	}
+	assertBuildCount(t, provider.db, 0)
+}
+
+func TestDurableJob_DriveCommitsCompletedReceipt(t *testing.T) {
+	a, b, provider := fixture(t)
+	ctx := t.Context()
+	if err := a.create(ctx, "finished", "release", time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	handle, err := provider.submit(ctx, "finished", "release")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.complete(ctx, "finished", "artifact"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.drive(ctx, "finished"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.db.ExecContext(ctx, "DELETE FROM builds WHERE id = 'finished'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.reconcile(ctx, time.Now().Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	assertJob(t, b, "finished", handle, completed, "artifact")
+}
+
+func TestDurableJob_RejectForeignReceipt(t *testing.T) {
+	a, b, provider := fixture(t)
+	ctx := t.Context()
+	if err := a.create(ctx, "shared", "current", time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.submit(ctx, "shared", "foreign"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.drive(ctx, "shared"); err == nil {
+		t.Fatal("不应认领其他请求的在途工单")
+	}
+	if err := provider.complete(ctx, "shared", "wrong-artifact"); err != nil {
+		t.Fatal(err)
+	}
+	if status := sendCallback(ctx, b, "shared"); status != http.StatusServiceUnavailable {
+		t.Fatalf("冲突回执应保留待对账状态，实际 HTTP %d", status)
+	}
+	if err := b.reconcile(ctx, time.Now()); err == nil {
+		t.Fatal("不应交付其他请求的产物")
+	}
+	j, err := b.load(ctx, "shared")
+	if err != nil || j.delivered || j.handle != "" || j.decision != "" {
+		t.Fatalf("误用了其他请求的回执: %+v %v", j, err)
+	}
+	if err := b.choose(ctx, "shared", cancelled, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.drive(ctx, "shared"); err == nil {
+		t.Fatal("不应采用不属于本请求的句柄去取消作业")
+	}
+	assertBuildCount(t, provider.db, 1)
+}
+
+func TestDurableJob_ReceiptBoundDuringCallbackLookup(t *testing.T) {
+	a, b, provider := fixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	if err := a.create(ctx, "reused", "release", time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.submit(ctx, "reused", "release"); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.complete(ctx, "reused", "stale"); err != nil {
+		t.Fatal(err)
+	}
+	gate := &pausedLookup{buildService: provider, started: make(chan struct{}), resume: make(chan struct{})}
+	a.service = gate
+	done := make(chan int, 1)
+	go func() { done <- sendCallback(ctx, a, "reused") }()
+	select {
+	case <-gate.started:
+	case status := <-done:
+		t.Fatalf("回调提前结束: %d", status)
+	case <-ctx.Done():
+		<-done
+		t.Fatal(ctx.Err())
+	}
+	// 旧回执在途时，模拟下游回收旧作业并复用同一键；第二个宿主从实际查询绑定新句柄。
+	var replacement string
+	_, bindErr := provider.db.ExecContext(ctx, "DELETE FROM builds WHERE id = 'reused'")
+	if bindErr == nil {
+		replacement, bindErr = provider.submit(ctx, "reused", "release")
+	}
+	if bindErr == nil {
+		bindErr = b.reconcile(ctx, time.Now())
+	}
+	close(gate.resume)
+	status := <-done
+	if bindErr != nil || status != http.StatusServiceUnavailable {
+		t.Fatalf("认领新作业 %v，迟到回调 HTTP %d", bindErr, status)
+	}
+	j, err := b.load(ctx, "reused")
+	if err != nil || j.handle != replacement || j.result != "" || j.decision != "" || j.delivered {
+		t.Fatalf("过期回执改变工单: %+v %v", j, err)
+	}
+	if err := provider.complete(ctx, "reused", "new-artifact"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.reconcile(ctx, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	assertJob(t, b, "reused", replacement, completed, "new-artifact")
 }
