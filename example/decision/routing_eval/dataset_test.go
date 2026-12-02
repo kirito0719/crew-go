@@ -207,7 +207,7 @@ func TestExternalReplaySeparatesRouteNameAndDescription(t *testing.T) {
 	}
 	jb, c := jobs[0], cases[0]
 	rec := record{ID: c.ID, Pred: "order=domestic", InputHash: inputHash(jb.sys, c.scenario, c, jb.cond)}
-	if err := saveCache(cachePath(dir, jb), cases, map[string]record{c.ID: rec}); err != nil {
+	if err := savePrediction(dir, jb, rec); err != nil {
 		t.Fatal(err)
 	}
 	if err := run(opt); err != nil {

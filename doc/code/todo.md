@@ -19,6 +19,8 @@
 
 A03 本地使用真实 RoutingAgent、模型桩和 HTTP 服务核对费用与报告。分类器先失败再成功时累计 18 个输入、5 个输出 token；三次全失败也保留已报告用量。决策服务先返回 503 再返回 201 时累计两次响应用量。没有有效样本的行显示错误数，置信区间和无配对样本的 p 值留空。外部场景把 `order=domestic` 改成 `order` 并把 `domestic=` 移至描述后，离线回放会拒绝旧预测。A03 的业务接管门槛仍待人工标注样本和候选服务实测。[用量与重试回归](../../example/decision/routing_eval/replay_test.go) · [HTTP、统计与缓存回归](../../example/decision/routing_eval/dataset_test.go)
 
+A03 缓存回归补验了两个进程先后完成不同样本、模型名 `org/model` 与 `org_model`、级联首档模型切换和慢进程取消。各配置均可回放自己的结果，已完成的样本可与旧 JSONL 中指纹匹配的记录一起回放。[缓存回归](../../example/decision/routing_eval/cache_test.go)
+
 ## 15 项的追加模拟（基线 `b839fdb`）
 
 | 登记项 | 本地结果 | 外部条件 |

@@ -30,16 +30,14 @@
 //
 // 联机模式缺 key 的系统跳过。-replay 只使用匹配输入指纹的缓存。
 //
-// 结果按「系统 × 条件」缓存在 -out 目录，命中输入指纹的样本不重跑；报告打印到
+// 每条预测按系统、条件、轮次、样本 ID 和输入指纹缓存在 -out 目录；报告打印到
 // 标准输出，同时写入 -out 目录下的 report.md。
 package main
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
-	"maps"
 	"math"
 	"os"
 	"os/signal"
@@ -62,6 +60,14 @@ type job struct {
 	sys  system
 	cond condition
 	pass int
+}
+
+// systemName 在报告中标出级联的首档模型；既有输入指纹继续沿用原系统标识。
+func (jb job) systemName() string {
+	if cascade, ok := jb.sys.(*cascadeSystem); ok {
+		return fmt.Sprintf("%s (首档 %s)", cascade.key(), cascade.decider.model)
+	}
+	return jb.sys.key()
 }
 
 func main() {
@@ -181,7 +187,7 @@ func run(opt options) error {
 	report := renderReport(cases, runs, rl, opt.review, reportPreface(jobs, opt), thresholds)
 	fmt.Println(report)
 	path := filepath.Join(opt.outDir, "report.md")
-	if err := os.WriteFile(path, []byte(report), 0o644); err != nil {
+	if err := writeAtomic(path, []byte(report)); err != nil {
 		return fmt.Errorf("write report: %w", err)
 	}
 	fmt.Fprintln(os.Stderr, "report written to", path)
@@ -313,30 +319,41 @@ func isDecider(s system) bool {
 // runJob 跑一个执行单元。联机模式更新缺失、失效及上次出错的记录，
 // 离线回放要求每条输入的预测已按原指纹缓存。
 func runJob(ctx context.Context, jb job, cases []evalCase, opt options) (runResult, error) {
-	path := cachePath(opt.outDir, jb)
-	cached, err := loadCache(path)
-	if err != nil {
-		return runResult{}, err
-	}
+	legacy := sync.OnceValues(func() (map[string]record, error) { return loadLegacyCache(opt.outDir, jb) })
 	current := make(map[string]record, len(cases))
 	todo := make([]evalCase, 0, len(cases))
 	for _, c := range cases {
 		if !caseApplies(c, jb.cond) {
 			continue
 		}
-		rec, ok := cached[c.ID]
-		matches := ok && rec.InputHash == inputHash(jb.sys, c.scenario, c, jb.cond)
+		if opt.rerun {
+			todo = append(todo, c)
+			continue
+		}
+		hash := inputHash(jb.sys, c.scenario, c, jb.cond)
+		rec, matches, err := readPrediction(predictionPath(opt.outDir, jb, c.ID, hash), c.ID, hash)
+		if err != nil {
+			return runResult{}, err
+		}
+		if !matches {
+			cache, err := legacy()
+			if err != nil {
+				return runResult{}, err
+			}
+			rec, matches = cache[c.ID]
+			matches = matches && rec.InputHash == hash
+		}
 		if opt.replay {
 			if !matches {
-				return runResult{}, fmt.Errorf("replay %s/%s: missing or stale cache for %q", jb.sys.key(), jb.cond.Name, c.ID)
+				return runResult{}, fmt.Errorf("replay %s/%s: missing or stale cache for %q", jb.systemName(), jb.cond.Name, c.ID)
 			}
-		} else if opt.rerun || !matches || rec.Err != "" {
+		} else if !matches || rec.Err != "" {
 			todo = append(todo, c)
 			continue
 		}
 		current[c.ID] = rec
 	}
-	res := runResult{System: jb.sys.key(), Cond: jb.cond.Name, Pass: jb.pass, Records: current}
+	res := runResult{System: jb.systemName(), Cond: jb.cond.Name, Pass: jb.pass, Records: current}
 	label := res.label()
 	if len(todo) == 0 {
 		fmt.Fprintf(os.Stderr, "[%s] all %d cached\n", label, len(current))
@@ -358,6 +375,10 @@ func runJob(ctx context.Context, jb job, cases []evalCase, opt options) (runResu
 			defer wg.Done()
 			for c := range queue {
 				rec := decideWithRetry(ctx, jb, c)
+				// 取消期间未得出预测的样本留待下次执行，保留其他进程已发布的结果。
+				if rec.Err != "" && ctx.Err() != nil {
+					continue
+				}
 				mu.Lock()
 				res.Records[c.ID] = rec
 				done++
@@ -383,9 +404,13 @@ func runJob(ctx context.Context, jb job, cases []evalCase, opt options) (runResu
 	close(queue)
 	wg.Wait()
 
-	maps.Copy(cached, current)
-	if err := saveCache(path, cases, cached); err != nil {
-		return runResult{}, err
+	// 仅发布本次执行的预测。并发回放命中的旧记录无需再次写回。
+	for _, c := range todo {
+		if rec, ok := current[c.ID]; ok {
+			if err := savePrediction(opt.outDir, jb, rec); err != nil {
+				return runResult{}, err
+			}
+		}
 	}
 	if ctx.Err() != nil {
 		return runResult{}, fmt.Errorf("interrupted: %w", ctx.Err())
@@ -441,84 +466,13 @@ func decideWithRetry(ctx context.Context, jb job, c evalCase) record {
 	return rec
 }
 
-func cachePath(dir string, jb job) string {
-	name := strings.NewReplacer(":", "_", "/", "_", " ", "_").Replace(jb.sys.key()) + "__" + jb.cond.Name
-	if jb.pass > 1 {
-		name += fmt.Sprintf("__pass%d", jb.pass)
-	}
-	return filepath.Join(dir, name+".jsonl")
-}
-
-// loadCache 读一个执行单元的缓存；文件不存在时返回空表。
-func loadCache(path string) (map[string]record, error) {
-	out := make(map[string]record, 200)
-	raw, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		return out, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("read cache %s: %w", path, err)
-	}
-	for i, line := range strings.Split(string(raw), "\n") {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		var rec record
-		if err := json.Unmarshal([]byte(line), &rec); err != nil {
-			return nil, fmt.Errorf("cache %s line %d: %w", path, i+1, err)
-		}
-		out[rec.ID] = rec
-	}
-	return out, nil
-}
-
-// saveCache 按样本顺序写回缓存，先写临时文件再改名，中途失败不会留下半截文件。
-// 不在本次样本集里的旧记录原样保留。
-func saveCache(path string, cases []evalCase, recs map[string]record) error {
-	var b strings.Builder
-	written := make(map[string]bool, len(recs))
-	writeRec := func(rec record) error {
-		line, err := json.Marshal(rec)
-		if err != nil {
-			return fmt.Errorf("marshal record %s: %w", rec.ID, err)
-		}
-		b.Write(line)
-		b.WriteByte('\n')
-		written[rec.ID] = true
-		return nil
-	}
-	for _, c := range cases {
-		if rec, ok := recs[c.ID]; ok {
-			if err := writeRec(rec); err != nil {
-				return err
-			}
-		}
-	}
-	for id, rec := range recs {
-		if written[id] {
-			continue
-		}
-		if err := writeRec(rec); err != nil {
-			return err
-		}
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(b.String()), 0o644); err != nil {
-		return fmt.Errorf("write cache: %w", err)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return fmt.Errorf("rename cache: %w", err)
-	}
-	return nil
-}
-
 // reportPreface 是报告开头的来历说明：生成时间、被测系统与并发数，让存档的报告
 // 离开这次运行也能读懂。
 func reportPreface(jobs []job, opt options) string {
 	seen := make(map[string]bool, len(jobs))
 	keys := make([]string, 0, len(jobs))
 	for _, jb := range jobs {
-		if k := jb.sys.key(); !seen[k] {
+		if k := jb.systemName(); !seen[k] {
 			seen[k] = true
 			keys = append(keys, k)
 		}

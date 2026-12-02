@@ -58,8 +58,10 @@ func TestReplayScansThresholdsWithoutCredentials(t *testing.T) {
 			rec.ID, rec.InputHash = c.ID, inputHash(jb.sys, c.scenario, c, jb.cond)
 			entries[c.ID] = rec
 		}
-		if err := saveCache(cachePath(dir, jb), cases, entries); err != nil {
-			t.Fatal(err)
+		for _, rec := range entries {
+			if err := savePrediction(dir, jb, rec); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	if err := run(opt); err != nil {
