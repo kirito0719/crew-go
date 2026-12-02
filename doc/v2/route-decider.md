@@ -729,7 +729,7 @@ go run ./example/decision/routing_eval -cases requests.jsonl -scenarios routes.j
   -replay -thresholds 0.75,0.85,0.9,0.95 -out /tmp/crew-routing-eval
 ```
 
-改变标注可复用已有预测。输入或分支说明改变后，联机模式更新不再匹配的缓存。
+改变标注可复用已有预测。外部样本的指纹分别编码输入、配置、分支名及描述。使用旧版生成的外部 JSONL 缓存时，先联机采集一次，再用 `-replay` 回放。内嵌数据集可继续回放已有缓存。
 业务标注与模型实测数据就绪后才适合选部署门槛。线上复核可以按请求抽样挂 `agent_v2.WithShadow` 并设短超时。
 
 ## 6. 决策记录

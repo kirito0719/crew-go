@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -9,6 +10,9 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"crew-go/model"
+	"crew-go/schema"
 )
 
 func TestReplayScansThresholdsWithoutCredentials(t *testing.T) {
@@ -125,4 +129,56 @@ func TestRetryCancellationDoesNotDispatch(t *testing.T) {
 			t.Fatalf("已取消时调用 %d 次，记录 %+v", s.calls, rec)
 		}
 	})
+}
+
+type meteredClassifier struct {
+	t        *testing.T
+	failures int
+	calls    int
+}
+
+func (m *meteredClassifier) WithTools([]*schema.ToolInfo) (model.ChatModel, error) { return m, nil }
+
+func (m *meteredClassifier) Stream(context.Context, []*schema.Message, ...model.Option) (*schema.StreamReader[*schema.Message], error) {
+	return nil, model.ErrStreamUnsupported
+}
+
+func (m *meteredClassifier) Generate(_ context.Context, msgs []*schema.Message, _ ...model.Option) (*schema.Message, error) {
+	if len(msgs) == 0 || !strings.Contains(msgs[len(msgs)-1].Content, "查订单") {
+		m.t.Errorf("分类器没有收到样本: %v", msgs)
+		return nil, errors.New("unexpected input")
+	}
+	m.calls++
+	if m.calls <= m.failures {
+		return nil, model.WithFailureUsage(errors.New("provider interrupted"), &schema.MessageUsage{InputTokens: 7, OutputTokens: 2}, "fixture", "classifier")
+	}
+	out := schema.AssistantMessage("order")
+	out.Metadata = &schema.MessageMetadata{Usage: &schema.MessageUsage{InputTokens: 11, OutputTokens: 3}}
+	return out, nil
+}
+
+func TestClassifierRetryUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name                        string
+		failures, attempts, in, out int
+	}{
+		{"success", 0, 1, 11, 3},
+		{"recovered", 1, 2, 18, 5},
+		{"exhausted", 3, 3, 21, 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				llm := &meteredClassifier{t: t, failures: tc.failures}
+				c := evalCase{ID: "order-query", ZH: "查订单", scenario: scenario{Routes: []route{{Name: "order", DescZH: "订单"}, {Name: "refund", DescZH: "退款"}}}}
+				jb := job{sys: &qwenSystem{modelName: "fixture", chat: llm}, cond: allConditions[0]}
+				got := decideWithRetry(t.Context(), jb, c)
+				if got.Attempts != tc.attempts || llm.calls != tc.attempts || got.InTokens != tc.in || got.OutTokens != tc.out {
+					t.Fatalf("模型调用 %d 次，样本记录 %+v", llm.calls, got)
+				}
+				if tc.failures < tc.attempts && (got.Pred != "order" || got.Err != "") || tc.failures == tc.attempts && got.Err == "" {
+					t.Fatalf("样本终态错误: %+v", got)
+				}
+			})
+		})
+	}
 }

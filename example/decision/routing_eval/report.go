@@ -176,14 +176,13 @@ func (r *reporter) overview() {
 				models[rec.Model]++
 			}
 		}
-		lo, hi := wilson(k, n)
-		r.p("| %s | %d | %d | %s | %.1f%% – %.1f%% | %s / %s ms | %s / %s / %s ms | %s | %s |\n",
-			run.label(), n, errs, pct(k, n), lo*100, hi*100,
+		r.p("| %s | %d | %d | %s | %s | %s / %s ms | %s / %s / %s ms | %s | %s |\n",
+			run.label(), n, errs, pct(k, n), wilsonInterval(k, n),
 			fmtMS(percentile(decide, 50)), fmtMS(percentile(decide, 90)),
 			fmtMS(percentile(total, 50)), fmtMS(percentile(total, 90)), fmtMS(percentile(total, 95)),
 			fmtMean(inTok, n), joinCounts(models))
 	}
-	r.p("\n决策延迟：决策模型（Jev、百炼）是那次 HTTP 调用（含重试），qwen 是 classifier 的模型调用。端到端是整个 RoutingAgent.Run。\n\n")
+	r.p("\n决策延迟：决策模型（Jev、百炼）是那次 HTTP 调用（含重试），qwen 是 classifier 的模型调用。端到端是最后一次 RoutingAgent.Run 的耗时。平均输入 token 按有效样本统计，累计各次尝试已报告的用量。旧版缓存只保存最后一次尝试的用量，精确复算需用 -rerun 重新采集。\n\n")
 }
 
 func (r *reporter) pairs() {
@@ -235,8 +234,12 @@ func (r *reporter) pairs() {
 				onlyB++
 			}
 		}
-		rows = append(rows, fmt.Sprintf("| %s | %s | %d | %s | %s | %d | %d | %.3g | %s |\n",
-			ra.label(), rb.label(), n, pct(ka, n), pct(kb, n), onlyA, onlyB, mcnemarExact(onlyA, onlyB), pc.reason))
+		pValue := "-"
+		if n > 0 {
+			pValue = fmt.Sprintf("%.3g", mcnemarExact(onlyA, onlyB))
+		}
+		rows = append(rows, fmt.Sprintf("| %s | %s | %d | %s | %s | %d | %d | %s | %s |\n",
+			ra.label(), rb.label(), n, pct(ka, n), pct(kb, n), onlyA, onlyB, pValue, pc.reason))
 	}
 	if len(rows) == 0 {
 		return
@@ -626,10 +629,10 @@ func (r *reporter) labelReview() {
 // ---------------------------------------------------------------------------
 // 统计工具
 
-// wilson 返回二项比例的 Wilson 95% 置信区间。
-func wilson(k, n int) (lo, hi float64) {
+// wilsonInterval 给出二项比例的 Wilson 95% 置信区间；无样本时留空。
+func wilsonInterval(k, n int) string {
 	if n == 0 {
-		return 0, 0
+		return "-"
 	}
 	const z = 1.959963984540054
 	p := float64(k) / float64(n)
@@ -637,7 +640,7 @@ func wilson(k, n int) (lo, hi float64) {
 	den := 1 + z*z/nn
 	center := (p + z*z/(2*nn)) / den
 	half := z * math.Sqrt(p*(1-p)/nn+z*z/(4*nn*nn)) / den
-	return math.Max(0, center-half), math.Min(1, center+half)
+	return fmt.Sprintf("%.1f%% – %.1f%%", math.Max(0, center-half)*100, math.Min(1, center+half)*100)
 }
 
 // mcnemarExact 返回双侧精确 McNemar p 值。b、c 是两个系统判定不一致的两类样本数。

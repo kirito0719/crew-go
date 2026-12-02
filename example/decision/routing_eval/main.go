@@ -421,8 +421,11 @@ func decideWithRetry(ctx context.Context, jb job, c evalCase) record {
 			break
 		}
 		ictx, cancel := context.WithTimeout(ctx, 90*time.Second)
-		rec = jb.sys.decide(ictx, c.scenario, c, jb.cond)
+		next := jb.sys.decide(ictx, c.scenario, c, jb.cond)
 		cancel()
+		next.InTokens += rec.InTokens
+		next.OutTokens += rec.OutTokens
+		rec = next
 		rec.Attempts = attempt
 		if rec.Err == "" || ctx.Err() != nil || attempt == maxAttempts {
 			break

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -127,5 +128,93 @@ func TestExternalRoutesMustBeUsablePredictions(t *testing.T) {
 				t.Fatalf("场景应定位不可用分支 %q，实际 %v", name, err)
 			}
 		})
+	}
+}
+
+func TestReportWithNoValidSamples(t *testing.T) {
+	cases := []evalCase{{ID: "a", Gold: "order"}}
+	runs := []runResult{
+		{System: "jev", Cond: "zh", Pass: 1, Records: map[string]record{"a": {Err: "timeout"}}},
+		{System: "qwen", Cond: "zh", Pass: 1, Records: map[string]record{"a": {Pred: "order"}}},
+	}
+	render := func() string {
+		r := newReporter(cases, runs, roles{jev: "jev", qwen: "qwen"})
+		r.overview()
+		r.pairs()
+		return r.b.String()
+	}
+	got := render()
+	if !strings.Contains(got, "| jev / zh | 0 | 1 | - | - |") || !strings.Contains(got, "| jev / zh | qwen / zh | 0 | - | - | 0 | 0 | - |") {
+		t.Fatalf("无有效样本时生成了统计推断: %s", got)
+	}
+	runs[0].Records["a"] = record{Pred: "order"}
+	got = render()
+	if !strings.Contains(got, "| jev / zh | qwen / zh | 1 | 100.0% | 100.0% | 0 | 0 | 1 |") {
+		t.Fatalf("两边有效且预测相同时应保留配对结果: %s", got)
+	}
+}
+
+func TestDeciderHTTPUsageAcrossStatusCodes(t *testing.T) {
+	for _, tc := range []struct {
+		name                           string
+		input, output, wantIn, wantOut int
+	}{
+		{"reported", 5, 1, 18, 3},
+		{"invalid_input", -5, 1, 13, 3},
+		{"invalid_output", 5, -1, 18, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				raw, err := io.ReadAll(req.Body)
+				if err != nil || !strings.Contains(string(raw), "查订单") {
+					t.Errorf("请求应含业务输入: %s, %v", raw, err)
+				}
+				if calls.Add(1) == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = fmt.Fprintf(w, `{"usage":{"input_tokens":%d,"output_tokens":%d}}`, tc.input, tc.output) // 本地 HTTP 桩响应。
+					return
+				}
+				w.WriteHeader(http.StatusCreated)
+				_, _ = fmt.Fprint(w, `{"model":"mock","answers":{"route":{"type":"choice","choice":"order","confidence":1,"probabilities":{"order":1,"refund":0}}},"usage":{"input_tokens":13,"output_tokens":2}}`) // 本地 HTTP 桩响应。
+			}))
+			defer srv.Close()
+			sys := newJevSystem("fixture", srv.URL, "mock", 1)
+			c := evalCase{ID: "retry", ZH: "查订单", scenario: scenario{Routes: []route{{Name: "order", DescZH: "订单"}, {Name: "refund", DescZH: "退款"}}}}
+			got := decideWithRetry(t.Context(), job{sys: sys, cond: allConditions[0]}, c)
+			if got.Pred != "order" || got.Err != "" || got.InTokens != tc.wantIn || got.OutTokens != tc.wantOut || calls.Load() != 2 {
+				t.Fatalf("HTTP 请求 %d 次，样本记录 %+v", calls.Load(), got)
+			}
+		})
+	}
+}
+
+func TestExternalReplaySeparatesRouteNameAndDescription(t *testing.T) {
+	dir := t.TempDir()
+	original := strings.Replace(testRoutes, `"order","desc_zh":"查订单"`, `"order=domestic","desc_zh":"查订单"`, 1)
+	opt := options{
+		systems: []string{"jev"}, conds: []string{"zh"}, replay: true, jevModel: "fixture", jevBaseURL: "https://fixture.invalid",
+		casePath:     writeFixture(t, dir, "requests.jsonl", `{"id":"a","sc":"business","gold":"refund","zh":"查退款"}`),
+		scenarioPath: writeFixture(t, dir, "routes.json", original), outDir: dir,
+	}
+	cases, err := loadCases(opt.casePath, opt.scenarioPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobs, _, err := planJobs(opt, allConditions[:1])
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("构建离线评测: %v, %v", jobs, err)
+	}
+	jb, c := jobs[0], cases[0]
+	rec := record{ID: c.ID, Pred: "order=domestic", InputHash: inputHash(jb.sys, c.scenario, c, jb.cond)}
+	if err := saveCache(cachePath(dir, jb), cases, map[string]record{c.ID: rec}); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(opt); err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, dir, "routes.json", strings.Replace(testRoutes, "查订单", "domestic=查订单", 1))
+	if err := run(opt); err == nil || !strings.Contains(err.Error(), "missing or stale cache") {
+		t.Fatalf("分支改名后仍回放了旧预测: %v", err)
 	}
 }

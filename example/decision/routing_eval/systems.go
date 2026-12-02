@@ -136,13 +136,24 @@ type system interface {
 
 // inputHash 是一条样本在一个系统与条件下的输入指纹，用来判断缓存是否还有效。
 func inputHash(s system, sc scenario, c evalCase, cond condition) string {
+	descs := descriptionsFor(sc, cond.CriteriaLang)
+	if c.Tier == externalTierID {
+		// JSON 给自由文本和每条分支保留字段边界，map 键由编码器排序。
+		input := struct {
+			System, Config, Text string
+			Routes               map[string]string
+		}{s.key(), s.signature(cond, c), c.text(cond.StateLang), descs}
+		raw, _ := json.Marshal(input) // 字段仅含字符串和字符串映射，均可编码。
+		sum := sha256.Sum256(raw)
+		return "v2:" + hex.EncodeToString(sum[:])
+	}
+	// 内嵌场景的分支由仓库固定，沿用历史实测缓存的指纹。
 	var b strings.Builder
 	b.WriteString(s.key())
 	b.WriteString("\x00")
 	b.WriteString(s.signature(cond, c))
 	b.WriteString("\x00")
 	b.WriteString(c.text(cond.StateLang))
-	descs := descriptionsFor(sc, cond.CriteriaLang)
 	names := make([]string, 0, len(descs))
 	for n := range descs {
 		names = append(names, n)
@@ -327,7 +338,7 @@ func (d *decisionRecorder) last() *agent_v2.RouteDecisionAction {
 	return d.actions[len(d.actions)-1]
 }
 
-// usageRecorder 累计一条样本的 token 用量。重试时每次成功响应都算。
+// usageRecorder 累计决策方与分类器在一次路由中实际报告的 token 用量。
 type usageRecorder struct {
 	mu            sync.Mutex
 	input, output int
@@ -336,8 +347,9 @@ type usageRecorder struct {
 func (u *usageRecorder) add(in, out int) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.input += in
-	u.output += out
+	// 两个维度独立报告；异常负数不能抵消其他请求已确认的用量。
+	u.input += max(0, in)
+	u.output += max(0, out)
 }
 
 func (u *usageRecorder) totals() (int, int) {
@@ -346,8 +358,7 @@ func (u *usageRecorder) totals() (int, int) {
 	return u.input, u.output
 }
 
-// usageTransport 从 System One 的成功响应里读出 token 用量，响应体原样交回客户端。
-// 路由决策里没有用量这一项，评测要算成本只能在传输层取。
+// usageTransport 观察决策客户端实际读取的响应，沿用客户端的读取上限和错误处理。
 type usageTransport struct {
 	base http.RoundTripper
 	rec  *usageRecorder
@@ -355,26 +366,33 @@ type usageTransport struct {
 
 func (t *usageTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := t.base.RoundTrip(req)
-	if err != nil || resp.StatusCode != http.StatusOK {
-		return resp, err
+	if err == nil {
+		resp.Body = &usageBody{ReadCloser: resp.Body, rec: t.rec}
 	}
-	body, err := io.ReadAll(resp.Body)
-	// 响应体已读完，Close 的错误不影响内容。
-	resp.Body.Close() //nolint:errcheck
-	if err != nil {
-		return nil, err
-	}
+	return resp, err
+}
+
+type usageBody struct {
+	io.ReadCloser
+	read bytes.Buffer
+	rec  *usageRecorder
+}
+
+func (b *usageBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.read.Write(p[:n]) // bytes.Buffer.Write 总是成功。
+	return n, err
+}
+
+func (b *usageBody) Close() error {
 	var parsed struct {
-		Usage struct {
-			Input  int `json:"input_tokens"`
-			Output int `json:"output_tokens"`
-		} `json:"usage"`
+		Usage decision.Usage `json:"usage"`
 	}
-	if json.Unmarshal(body, &parsed) == nil {
-		t.rec.add(parsed.Usage.Input, parsed.Usage.Output)
+	if json.Unmarshal(b.read.Bytes(), &parsed) == nil {
+		b.rec.add(parsed.Usage.InputTokens, parsed.Usage.OutputTokens)
 	}
-	resp.Body = io.NopCloser(bytes.NewReader(body))
-	return resp, nil
+	b.read.Reset()
+	return b.ReadCloser.Close()
 }
 
 // ---------------------------------------------------------------------------
@@ -433,9 +451,8 @@ func (s *cascadeSystem) signature(cond condition, c evalCase) string {
 
 func (s *cascadeSystem) decide(ctx context.Context, sc scenario, c evalCase, cond condition) record {
 	var rec record
-	usage := &usageRecorder{}
-	decider := decision.NewRouteDecider(s.decider.client(usage), decision.WithInstructions(deciderInstructions(cond.CriteriaLang, c.Tier)))
 	obs := &classifierObserver{}
+	decider := decision.NewRouteDecider(s.decider.client(&obs.usage), decision.WithInstructions(deciderInstructions(cond.CriteriaLang, c.Tier)))
 	classifier := agent_v2.NewBasicAgent(
 		agent_v2.WithName("route_classifier"),
 		agent_v2.WithModel(s.qwen.chat),
@@ -457,8 +474,7 @@ func (s *cascadeSystem) decide(ctx context.Context, sc scenario, c evalCase, con
 	events, err := ra.Run(rctx, agent_v2.NewRunSession(), schema.UserMessage(c.text(cond.StateLang)))
 	rec.TotalMS = millis(time.Since(start))
 	rec.DecideMS = rec.TotalMS
-	jin, jout := usage.totals()
-	rec.InTokens, rec.OutTokens = jin+obs.inTokens, jout+obs.outTokens
+	rec.InTokens, rec.OutTokens = obs.usage.totals()
 	action := decisions.last()
 	if action != nil {
 		escalated := len(action.Escalations) > 0
@@ -561,17 +577,21 @@ type classifierObserver struct {
 	started   time.Time
 	modelTime time.Duration
 	modelName string
-	inTokens  int
-	outTokens int
+	usage     usageRecorder
 	raw       string
 	errMsg    string
 }
 
-func (o *classifierObserver) OnModelStart(ctx context.Context, _ *hook.AgentInfo, _ *schema.ModelInput) (context.Context, error) {
+func (o *classifierObserver) OnModelStart(ctx context.Context, _ *hook.AgentInfo, in *schema.ModelInput) (context.Context, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	if in != nil && hook.IsModelResponseReused(in.Extra) {
+		return ctx, nil
+	}
 	o.started = time.Now()
-	return ctx, nil
+	return model.WithFailedUsageObserver(ctx, func(_ context.Context, failed model.FailedUsage) {
+		o.usage.add(int(failed.Usage.InputTokens), int(failed.Usage.OutputTokens))
+	}), nil
 }
 
 func (o *classifierObserver) OnModelEnd(ctx context.Context, _ *hook.AgentInfo, out *schema.ModelOutput) (context.Context, error) {
@@ -588,9 +608,8 @@ func (o *classifierObserver) OnModelEnd(ctx context.Context, _ *hook.AgentInfo, 
 	if usage == nil && out.Message.Metadata != nil {
 		usage = out.Message.Metadata.Usage
 	}
-	if usage != nil {
-		o.inTokens += int(usage.InputTokens)
-		o.outTokens += int(usage.OutputTokens)
+	if usage != nil && !hook.IsModelResponseReused(out.Extra) {
+		o.usage.add(int(usage.InputTokens), int(usage.OutputTokens))
 	}
 	if out.Message.Metadata != nil && out.Message.Metadata.Model != "" {
 		o.modelName = out.Message.Metadata.Model
@@ -619,8 +638,7 @@ func (o *classifierObserver) fill(rec *record) {
 	defer o.mu.Unlock()
 	rec.DecideMS = millis(o.modelTime)
 	rec.Model = o.modelName
-	rec.InTokens = o.inTokens
-	rec.OutTokens = o.outTokens
+	rec.InTokens, rec.OutTokens = o.usage.totals()
 	rec.Raw = o.raw
 }
 
