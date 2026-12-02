@@ -101,7 +101,8 @@ go run ./example/harness/node_state_demo       # 节点私有中断态（SaveNod
 **教学测试**（真 LLM，需 `-tags=integration`）：
 
 ```bash
-go test -tags=integration ./example/tutorial/ -v -run TestAdv   # 9 编排逐个跑
+CREW_TEST_PROVIDER=openai go test -count=1 -tags=integration -v -timeout=15m -run TestAdv ./example/tutorial
+CREW_TEST_PROVIDER=onepaas go test -count=1 -tags=integration -v -timeout=15m -run TestAdv ./example/tutorial
 ```
 
-完整冒烟清单见 [smoke-test-recipes](../doc/description/smoke-test-recipes.md)，SDK 代码示例索引见 [sdk-guide](../doc/sdk-guide.md)。
+两家服务的配置和运行三组编排对照的命令见[测试规约](../doc/description/testing-conventions.md#使用-openai-和-onepaas-跑真模型用例)。完整冒烟清单见 [smoke-test-recipes](../doc/description/smoke-test-recipes.md)，SDK 代码示例索引见 [sdk-guide](../doc/sdk-guide.md)。

@@ -749,7 +749,7 @@ func TestMyRedisHistory(t *testing.T) {
 
 Go 原生 LLM Agent 编排框架。参考 LangGraph Pregel + eino adk 设计（早期另参考公司 spec，现已不再依赖），不做跨语言 codegen，面向 Go 生态保持简洁。所有编排（BasicAgent ReAct + Sequential / Parallel / Loop / Plan / Reflect / Routing / Handoff / GraphAgent）编译为同一个 channel-based BSP 图执行引擎。
 
-测试用 LLM：**默认 qwen `NewTestClient`**（`model/qwen`）。**模型名用 `qwen.TestModelCandidates`**（带日期的固定快照在前、滚动别名兜底；`qwen3.6-flash` 免费额度已实测耗尽，新用例别照抄）——额度耗尽想自动切下一个就用 `fallback.New` 把候选串起来（`fallback` 认得 dashscope 403 `AllocationQuota.FreeTierOnly`，范式见 `example/compose/identity_guard_smoke`）。baseURL = `https://dashscope.aliyuncs.com/compatible-mode/v1`（阿里云 dashscope，兼容 OpenAI API）。API key 走项目根 `.env` 的 `QWEN_API_KEY`（`.gitignore` 已排除，`example/envloader` 自动加载）。**DeepSeek（`model/deepseek`，`deepseek-v4-flash`，`DEEPSEEK_API_KEY`）仍可用作备选**（`observability_demo` 等 `-provider deepseek|qwen` 两路保留）。qwen `NewClient`（显式传 key）+ `model/openai`（无 default URL）不用作测试。
+测试用 LLM：**默认 qwen `NewTestClient`**（`model/qwen`）。**模型名用 `qwen.TestModelCandidates`**（带日期的固定快照在前、滚动别名兜底；`qwen3.6-flash` 免费额度已实测耗尽，新用例别照抄）——额度耗尽想自动切下一个就用 `fallback.New` 把候选串起来（`fallback` 认得 dashscope 403 `AllocationQuota.FreeTierOnly`，范式见 `example/compose/identity_guard_smoke`）。baseURL = `https://dashscope.aliyuncs.com/compatible-mode/v1`（阿里云 dashscope，兼容 OpenAI API）。API key 走项目根 `.env` 的 `QWEN_API_KEY`（`.gitignore` 已排除，`example/envloader` 自动加载）。**DeepSeek（`model/deepseek`，`deepseek-v4-flash`，`DEEPSEEK_API_KEY`）仍可用作备选**（`observability_demo` 等 `-provider deepseek|qwen` 两路保留）。教学与编排对照可显式选 OpenAI 官方 API 或 OnePaaS，用同一服务内的模型验证各组。[真模型测试配置](doc/description/testing-conventions.md#使用-openai-和-onepaas-跑真模型用例)
 
 ## 包依赖方向
 

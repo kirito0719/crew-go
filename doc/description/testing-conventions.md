@@ -31,9 +31,22 @@ CREW_SQL_MYSQL_DSN='crew_test:crew_test@tcp(127.0.0.1:3306)/crew_test?parseTime=
   go -C sql test -race -tags=integration -count=1 -timeout=5m -run '^TestMySQLIntegration$' .
 ```
 
-### 模型名：**别写死，用 `qwen.TestModelCandidates`**
+### 使用 OpenAI 和 OnePaaS 跑真模型用例
 
-真 LLM 测试/example **不要硬编码模型名**，用候选列表（带日期的固定快照在前、滚动别名兜底）：
+教学用例和三种编排的对照实验支持显式选择服务。OpenAI 使用官方 Chat Completions API，读取 `OPENAI_API_KEY`，模型由 `OPENAI_SMOKE_MODEL` 指定，默认 `gpt-5.4-mini`。OnePaaS 读取独立的 `PAAS_API_KEY` 和 HTTPS 地址 `PAAS_BASE_URL`（到 API 版本前缀），模型由 `PAAS_MODEL` 指定，默认 `qwen3.8-max`。显式选定服务后，缺少配置会使测试失败。[客户端配置](../../example/internal/testllm/client.go)
+
+从仓库根目录运行下面两条命令，可分别看到两个服务的结果。`-count=1` 禁用 Go 测试结果缓存。每个服务内，编排对照的三组使用相同模型和相同的单次试验预算。教学包也包含名称带 `Mock` 的独立回归。
+
+```bash
+CREW_TEST_PROVIDER=openai go test -count=1 -tags=integration -v -timeout=15m -run '^TestAdv_' ./example/tutorial ./example/decision/trajectory_eval
+CREW_TEST_PROVIDER=onepaas go test -count=1 -tags=integration -v -timeout=15m -run '^TestAdv_' ./example/tutorial ./example/decision/trajectory_eval
+```
+
+只跑编排对照时保留 `./example/decision/trajectory_eval`，指定 `-run '^TestAdv_OrchestrationComparison$'`。将 `-count` 改为 `3` 可从相同初始状态重复三次。每次试验的 `trial_result` 含服务和模型、判分、实际调用量、未报告用量的调用数及耗时。判分失败会使测试返回非零，并继续采集同轮其他样本。收到 HTTP 401 或 403 时结束当轮对照。达到上下文期限记为 `timeout`，其余可识别为 `model.APIError` 的请求错误记为 `provider_error`，其他失败记为 `failed`。普通教学用例未指定服务时仍优先使用千问，其次是 DeepSeek。[编排对照入口](../../example/decision/trajectory_eval/orchestration_live_test.go)
+
+### 千问默认用例的模型候选
+
+使用千问默认服务的测试和示例通过候选列表选模型，带日期的固定快照在前、滚动别名兜底。
 
 ```go
 // 单个：留空即取候选首位

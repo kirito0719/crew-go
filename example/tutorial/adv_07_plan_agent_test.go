@@ -105,7 +105,7 @@ func TestAdv_07_PlanAgent(t *testing.T) {
 			}
 			sb.WriteString("\n")
 		}
-		sb.WriteString(fmt.Sprintf("当前任务（%s）：%s", current.SubAgentName, current.Description))
+		sb.WriteString(fmt.Sprintf("当前任务（%s）：%s\n这是教学演示。只交付当前步骤的核心片段和说明，控制在 300 字以内。", current.SubAgentName, current.Description))
 		return schema.UserMessage(sb.String()), nil
 	})
 

@@ -24,11 +24,9 @@ import (
 
 	"crew-go/agent_v2"
 	"crew-go/example/envloader"
-	"crew-go/fallback"
+	"crew-go/example/internal/testllm"
 	"crew-go/hook"
 	"crew-go/model"
-	"crew-go/model/deepseek"
-	"crew-go/model/qwen"
 	"crew-go/schema"
 )
 
@@ -38,24 +36,10 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// requireAPIKey 检查测试 LLM API key 是否可用 — **默认走 qwen** (CLAUDE.md "测试用 LLM"
-// 对齐, dashscope 兼容 OpenAI), **备选 DeepSeek** (observability_demo 等 -provider
-// deepseek|qwen 两路保留). 返 provider 字符串供 `newLLM(provider)` 路由.
-//
-// 优先级: QWEN_API_KEY > DEEPSEEK_API_KEY; 都缺失时 t.Skip 整测试.
-//
-// R33 audit H-2 fix: 上版只读 DEEPSEEK_API_KEY 跟 CLAUDE.md / Makefile / testing-conventions
-// "默认 qwen" 协议 drift, R33 改齐.
-func requireAPIKey(t *testing.T) (provider string) {
+// requireAPIKey 使用明确指定的测试服务，默认优先千问，其次 DeepSeek。
+func requireAPIKey(t *testing.T) string {
 	t.Helper()
-	if os.Getenv("QWEN_API_KEY") != "" {
-		return "qwen"
-	}
-	if os.Getenv("DEEPSEEK_API_KEY") != "" {
-		return "deepseek"
-	}
-	t.Skip("QWEN_API_KEY / DEEPSEEK_API_KEY 都未设置，跳过真实调用测试")
-	return ""
+	return testllm.Provider(t)
 }
 
 // ctx60s 返回 60 秒超时的 context。
@@ -74,26 +58,8 @@ func ctx300s(t *testing.T) context.Context {
 	return ctx
 }
 
-// newLLM 按 provider 创建 ChatModel — qwen (默认) 或 deepseek (备选,
-// deepseek-v4-flash). qwen.NewTestClient 内部读 QWEN_API_KEY 环境变量,
-// deepseek.NewClient 需显式传 apiKey.
-//
-// **qwen 走 fallback 链而非单个模型**：`NewTestClient("")` 的默认模型
-// (qwen3.6-flash) 免费额度已耗尽 —— 整套 integration 测试曾因此全部 403 不可用。
-// 用 `qwen.TestModelCandidates` 串成 fallback（它认得 dashscope 403
-// AllocationQuota 并自动切下一个），单个模型额度用完不再拖垮全套。
-func newLLM(provider string) model.ChatModel {
-	switch provider {
-	case "deepseek":
-		return deepseek.NewClient(os.Getenv("DEEPSEEK_API_KEY"), "")
-	default: // "qwen" 或空 — 默认走 qwen (跟 CLAUDE.md 对齐)
-		models := make([]model.ChatModel, 0, len(qwen.TestModelCandidates))
-		for _, name := range qwen.TestModelCandidates {
-			models = append(models, qwen.NewTestClient(name))
-		}
-		return fallback.New(models)
-	}
-}
+// newLLM 为当前教学用例创建真实客户端。
+func newLLM(provider string) model.ChatModel { return testllm.New(provider, 0) }
 
 // newBasicAgentV2 快速创建只带 system prompt 的 v2 BasicAgent。
 func newBasicAgentV2(provider, name, system string) agent_v2.Agent {
