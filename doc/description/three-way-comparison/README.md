@@ -1,6 +1,6 @@
 # 三方对照文档（crew-go / LangGraph / eino）
 
-近期发布、MCP 扩展、Agent 记忆与编排评测，见 [2026-12-02 行业调查](industry-survey-20261202.md)。
+近期发布、生产调查、两仓模拟证据及实验顺序，见 [2026-12-02 crew-go 与 AgentDock 综合调查](industry-survey-20261202.md)。
 
 上轮参考仓同步、框架更新、近期论文及与 crew-go 的对照，见
 [2026-11-23 行业与论文增量调查](industry-survey-20261123.md)。前一轮记录见
