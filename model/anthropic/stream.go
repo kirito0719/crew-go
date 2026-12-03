@@ -25,10 +25,9 @@ import (
 // cancel 取消的是读响应体用的 ctx：消费方 Close 时调它，阻塞在读响应体上的 Next 立刻返回。
 func (c *Client) consumeStream(ctx context.Context, cancel context.CancelFunc, stream *ssestream.Stream[anthropic.BetaRawMessageStreamEventUnion], sr *schema.StreamReader[*schema.Message], send func(*schema.Message), compactedStart *schema.Message, syntheticUser bool) {
 	var acc anthropic.BetaMessage
+	var receipt anthropic.BetaUsage
 	sendError := func(err error) {
-		if acc.ID != "" {
-			err = model.WithFailureUsage(err, usageOf(acc.Usage), ProviderName, string(acc.Model))
-		}
+		err = model.WithFailureUsage(err, usageOf(receipt), ProviderName, string(acc.Model))
 		var apiErr *model.APIError
 		if errors.As(err, &apiErr) {
 			err = model.WithCompactedHistoryStart(err, compactedStart)
@@ -74,6 +73,10 @@ readEvents:
 			return
 		}
 		switch ev.Type {
+		case "message_start":
+			receipt = ev.Message.Usage
+		case "message_delta":
+			mergeUsageDelta(&receipt, ev.Usage)
 		case "content_block_start":
 			switch ev.ContentBlock.Type {
 			case "text":
@@ -134,7 +137,7 @@ readEvents:
 	for i, b := range rawInputs {
 		raw[i] = b.String()
 	}
-	turn, err := c.interpret(ctx, &acc, raw, syntheticUser)
+	turn, err := c.interpret(ctx, &acc, raw, syntheticUser, usageOf(receipt))
 	if err != nil {
 		sendError(err)
 		return
@@ -145,6 +148,26 @@ readEvents:
 		Annotations:   turn.annotations,
 		Metadata:      turn.metadata,
 	})
+}
+
+// mergeUsageDelta 按供应商报告的字段覆盖累计值。SDK 的消息累积器在 delta 缺少
+// output_tokens 时仍会把它置零，且不会把 delta 的字段存在性复制到初始 usage。
+func mergeUsageDelta(u *anthropic.BetaUsage, d anthropic.BetaMessageDeltaUsage) {
+	if d.JSON.InputTokens.Valid() {
+		u.InputTokens, u.JSON.InputTokens = d.InputTokens, d.JSON.InputTokens
+	}
+	if d.JSON.OutputTokens.Valid() {
+		u.OutputTokens, u.JSON.OutputTokens = d.OutputTokens, d.JSON.OutputTokens
+	}
+	if d.JSON.CacheReadInputTokens.Valid() {
+		u.CacheReadInputTokens, u.JSON.CacheReadInputTokens = d.CacheReadInputTokens, d.JSON.CacheReadInputTokens
+	}
+	if d.JSON.CacheCreationInputTokens.Valid() {
+		u.CacheCreationInputTokens, u.JSON.CacheCreationInputTokens = d.CacheCreationInputTokens, d.JSON.CacheCreationInputTokens
+	}
+	if d.OutputTokensDetails.JSON.ThinkingTokens.Valid() {
+		u.OutputTokensDetails = d.OutputTokensDetails
+	}
 }
 
 // streamFailure 把流中途的错误包成 *model.APIError（StatusCode 为 0）。错误帧（overloaded_error

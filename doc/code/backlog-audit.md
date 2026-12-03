@@ -6,6 +6,17 @@
 
 **证据口径**。以可达提交、当前生产路径和现存回归确认现行契约。只有历史结论或旧符号的记录保留为档案。导入文档中的部分短 SHA 在本地现有历史中无法解析，不能单独证明关闭。源码推导与本次实跑分别注明。本轮在基线复跑 `make test`，根模块、Redis、SQL 和 ZooKeeper 四组全部通过，另实测 ISSUE-24 的双槽存档问题。已有发布和凭据依赖用例的通过记录另列，剩余目标 CI、真实 provider 和业务数据验收见 A02、A03、A05–A07。
 
+## 2026-12-03 供应商用量与流结束标记
+
+基于 `b68416b`，在本地 HTTP 服务回放合成 JSON 和 SSE，使用真实客户端解码。
+
+| 范围 | 旧版复现 | 修复后的结果 |
+| --- | --- | --- |
+| A06、A15 的用量回执 | Claude 生成和流式响应即使省略 `usage` 也会交出一份零用量，拒答亦如此。后续流帧只补缓存写入时，原本的 9 个输出 token 被清零。 | 未报告时回执为 nil，明确报告零时保留回执。分帧报告的 10 个输入、4 个缓存读取、3 个缓存写入和 9 个输出最终合计 26 token，其中 2 个 thinking 已计入输出。拒答保留同一回执及原始错误。缓存冒烟在缺少回执时能指出缺测。[Claude 回执回归](../../model/anthropic/usage_receipt_test.go) |
+| A07 的兼容流结束标记 | 允许省略结束原因的客户端收到 `[DONE]tail` 会提前交付部分正文。 | 仅整帧匹配的结束标记生效。结束原因之后的损坏帧不会截掉后续的 5 token 回执和服务错误。[Chat Completions 回归](../../model/openai/stream_completion_test.go) |
+
+旧版和修复版使用同一组报文对照。修复版的 `make test-all` 在默认配置下通过，15 个可选真模型用例跳过。Anthropic、OpenAI 兼容层、Qwen、DeepSeek 和可观测性包通过 race。另行使用本仓凭据调用 OpenAI 官方 Chat Completions 流式冒烟，服务端返回 HTTP 403 `unsupported_country_region_territory`。Claude 的缓存和 thinking 计数实机入口都因缺少 `ANTHROPIC_API_KEY` 跳过。供应商实际 SSE 间隔、计费行为和隐藏 token 仍见[当前待办](todo.md)。
+
 ## 2026-12-03 A05 OnePaaS 补验
 
 在 OnePaaS 的 `qwen3.8-max` 上运行五个独立入口。各入口使用合成请求、本机 A2A 服务及确定性工具。表中用量取自本轮服务返回的回执。

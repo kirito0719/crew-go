@@ -349,9 +349,10 @@ func (c *Client) Generate(ctx context.Context, messages []*schema.Message, opts 
 	if resp == nil {
 		return nil, &model.APIError{Provider: ProviderName, Err: errors.New("empty response")}
 	}
-	turn, err := c.interpret(ctx, resp, nil, req.syntheticUser)
+	usage := usageOf(resp.Usage)
+	turn, err := c.interpret(ctx, resp, nil, req.syntheticUser, usage)
 	if err != nil {
-		err = model.WithFailureUsage(err, usageOf(resp.Usage), ProviderName, string(resp.Model))
+		err = model.WithFailureUsage(err, usage, ProviderName, string(resp.Model))
 		return nil, model.WithCompactedHistoryStart(err, req.compactedStart)
 	}
 	return &schema.Message{

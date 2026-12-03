@@ -638,7 +638,7 @@ func (c *Client) handleStreamEvent(ctx context.Context, ev sseEvent, st *streamS
 	if strings.TrimSpace(ev.data) == "" {
 		return false, nil
 	}
-	if strings.HasPrefix(ev.data, "[DONE]") {
+	if strings.TrimSpace(ev.data) == "[DONE]" {
 		return true, nil
 	}
 	var chunk openaiStreamChunk

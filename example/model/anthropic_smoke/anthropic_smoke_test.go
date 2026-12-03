@@ -318,6 +318,9 @@ func TestSmoke_G2_PromptCache(t *testing.T) {
 	if err != nil {
 		t.Fatalf("第二轮: %v", err)
 	}
+	if second == nil || second.Metadata == nil || second.Metadata.Usage == nil {
+		t.Fatal("第二轮未返回 token 用量，无法核验缓存命中")
+	}
 	u := second.Metadata.Usage
 	t.Logf("第二轮用量：%+v", *u)
 	if u.CachedInputTokens <= 0 {

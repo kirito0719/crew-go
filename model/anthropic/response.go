@@ -32,7 +32,7 @@ type assistantTurn struct {
 //
 // rawInputs 是流式时按块下标收下的 tool_use 参数原文（input_json_delta 依次拼接，没经过 SDK 的修补）；
 // Generate 传 nil。
-func (c *Client) interpret(ctx context.Context, resp *anthropic.BetaMessage, rawInputs map[int]string, syntheticUser bool) (*assistantTurn, error) {
+func (c *Client) interpret(ctx context.Context, resp *anthropic.BetaMessage, rawInputs map[int]string, syntheticUser bool, usage *schema.MessageUsage) (*assistantTurn, error) {
 	if err := c.checkStopReason(ctx, resp); err != nil {
 		return nil, err
 	}
@@ -122,7 +122,7 @@ func (c *Client) interpret(ctx context.Context, resp *anthropic.BetaMessage, raw
 		FinishReason: finishReason(resp.StopReason),
 		Model:        string(resp.Model),
 		System:       ProviderName,
-		Usage:        usageOf(resp.Usage),
+		Usage:        usage,
 	}
 	return t, nil
 }
@@ -211,7 +211,12 @@ func finishReason(r anthropic.BetaStopReason) string {
 // 读的是顶层 usage。服务端回退时它只算接着答的那次尝试，被拒的那次在 usage.iterations 里（中途被拒的
 // 按正常价计费），这里不汇总——两次尝试是不同模型、不同价格，加在一起挂在一个模型名下反而失真。
 func usageOf(u anthropic.BetaUsage) *schema.MessageUsage {
-	input := u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens
+	if !u.JSON.InputTokens.Valid() && !u.JSON.OutputTokens.Valid() && !u.JSON.CacheReadInputTokens.Valid() &&
+		!u.JSON.CacheCreationInputTokens.Valid() && !u.OutputTokensDetails.JSON.ThinkingTokens.Valid() {
+		return nil
+	}
+	// 分项先收敛到目标字段范围，求和不溢出 int64。
+	input := int64(clampInt32(u.InputTokens)) + int64(clampInt32(u.CacheReadInputTokens)) + int64(clampInt32(u.CacheCreationInputTokens))
 	think := u.OutputTokensDetails.ThinkingTokens
 	return &schema.MessageUsage{
 		InputTokens:              clampInt32(input),
@@ -219,7 +224,7 @@ func usageOf(u anthropic.BetaUsage) *schema.MessageUsage {
 		CacheCreationInputTokens: clampInt32(u.CacheCreationInputTokens),
 		OutputTokens:             clampInt32(u.OutputTokens),
 		ThinkTokens:              clampInt32(think),
-		TotalTokens:              clampInt32(input + u.OutputTokens),
+		TotalTokens:              clampInt32(input + int64(clampInt32(u.OutputTokens))),
 	}
 }
 

@@ -474,3 +474,27 @@ func TestStream_LargeChunk(t *testing.T) {
 		t.Fatalf("大帧读取失败：len=%d err=%v", len(got), err)
 	}
 }
+
+// 错写的结束标记后若还有错误或用量帧，客户端不能提前结束消费。
+func TestStreamDoneMarkerMustMatchWholeEvent(t *testing.T) {
+	body := sseFrame(contentChunk(t, "部分答复")) + sseFrame("[DONE]tail")
+	c := newStreamClient(sseServer(t, body), openai.WithOptionalFinishReason())
+	got, err := drainStream(t, t.Context(), c)
+	if got != "部分答复" || err == nil || !strings.Contains(err.Error(), "invalid stream chunk") {
+		t.Errorf("malformed marker: content=%q err=%v", got, err)
+	}
+	body = sseFrame(finishChunk("stop")) + sseFrame("[DONE]tail") + sseFrame(usageChunk) + sseFrame(`{"error":{"message":"late failure"}}`)
+	_, err = drainStream(t, t.Context(), newStreamClient(sseServer(t, body)))
+	u := model.UsageFromError(err)
+	if err == nil || !strings.Contains(err.Error(), "late failure") || u == nil || u.Usage.TotalTokens != 5 {
+		t.Fatalf("late error=%v usage=%+v", err, u)
+	}
+}
+
+func TestStreamDoneMarkerAllowsWhitespace(t *testing.T) {
+	body := sseFrame(contentChunk(t, "完整")) + sseFrame("  [DONE]  ") + sseFrame(`{"error":"after terminal"}`)
+	c := newStreamClient(sseServer(t, body), openai.WithOptionalFinishReason())
+	if got, err := drainStream(t, t.Context(), c); err != nil || got != "完整" {
+		t.Fatalf("content=%q err=%v", got, err)
+	}
+}
