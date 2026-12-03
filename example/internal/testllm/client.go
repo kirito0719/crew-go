@@ -4,6 +4,7 @@
 package testllm
 
 import (
+	"net/http"
 	"net/url"
 	"os"
 	"strings"
@@ -43,6 +44,16 @@ func Provider(t *testing.T) string {
 	return provider
 }
 
+// liveHTTPOption 沿用默认客户端的连接池、超时、cookie 与重定向策略，仅补充握手错误上下文。
+func liveHTTPOption() openai.ClientOption {
+	c := http.DefaultClient
+	base := c.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return openai.WithHTTPClient(&http.Client{Transport: handshakeTransport{base}, Timeout: c.Timeout, Jar: c.Jar, CheckRedirect: c.CheckRedirect})
+}
+
 // New 创建指定服务的客户端。maxOutput 为正时限制对照实验的单次输出。
 func New(provider string, maxOutput int) model.ChatModel {
 	switch provider {
@@ -51,7 +62,7 @@ func New(provider string, maxOutput int) model.ChatModel {
 		if name == "" {
 			name = "gpt-5.4-mini"
 		}
-		var opts []openai.ClientOption
+		opts := []openai.ClientOption{liveHTTPOption()}
 		if maxOutput > 0 {
 			opts = append(opts, openai.WithExtraBody(map[string]any{"max_completion_tokens": maxOutput}))
 		}
@@ -61,7 +72,7 @@ func New(provider string, maxOutput int) model.ChatModel {
 		if maxOutput > 0 {
 			extra["max_tokens"] = maxOutput
 		}
-		return openai.NewCompatible(openai.Preset{System: "onepaas", BaseURL: strings.TrimRight(os.Getenv("PAAS_BASE_URL"), "/"), DefaultModel: "qwen3.8-max", ExtraBody: extra}, os.Getenv("PAAS_API_KEY"), os.Getenv("PAAS_MODEL"))
+		return openai.NewCompatible(openai.Preset{System: "onepaas", BaseURL: strings.TrimRight(os.Getenv("PAAS_BASE_URL"), "/"), DefaultModel: "qwen3.8-max", ExtraBody: extra}, os.Getenv("PAAS_API_KEY"), os.Getenv("PAAS_MODEL"), liveHTTPOption())
 	case "deepseek":
 		return deepseek.NewClient(os.Getenv("DEEPSEEK_API_KEY"), "")
 	case "qwen":

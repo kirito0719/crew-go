@@ -63,10 +63,14 @@ func newLLM(provider string) model.ChatModel { return testllm.New(provider, 0) }
 
 // newBasicAgentV2 快速创建只带 system prompt 的 v2 BasicAgent。
 func newBasicAgentV2(provider, name, system string) agent_v2.Agent {
+	return basicAgentWithModel(newLLM(provider), name, system)
+}
+
+func basicAgentWithModel(llm model.ChatModel, name, system string) agent_v2.Agent {
 	return agent_v2.NewBasicAgent(
 		agent_v2.WithName(name),
 		agent_v2.WithSystemPrompt(system),
-		agent_v2.WithModel(newLLM(provider)),
+		agent_v2.WithModel(llm),
 	)
 }
 

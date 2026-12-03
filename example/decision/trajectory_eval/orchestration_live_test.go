@@ -53,10 +53,11 @@ func TestAdv_OrchestrationComparison(t *testing.T) {
 			var apiErr *model.APIError
 			t.Run(c.name+"/"+strategy, func(t *testing.T) {
 				got, err := runOrchestrationTrial(t, c, strategy, llm)
-				defer logComparison(t, "orchestration/"+provider+"/"+name+"/"+strategy, c.name, got.tokenMetrics, got.ElapsedMS, got.Approvals, got.Pending, got.WaitMS, err)
+				defer logComparison(t, orchestrationSuite+"/"+provider+"/"+name+"/"+strategy, c.name, got.tokenMetrics, got.ElapsedMS, got.Approvals, got.Pending, got.WaitMS, err)
 				outcome, cause := comparisonOutcome(err)
 				apiErr = cause
 				out := struct {
+					Suite    string `json:"suite"`
 					Provider string `json:"provider"`
 					Model    string `json:"model"`
 					Case     string `json:"case"`
@@ -64,7 +65,7 @@ func TestAdv_OrchestrationComparison(t *testing.T) {
 					Outcome  string `json:"outcome"`
 					Passed   bool   `json:"passed"`
 					trialMetrics
-				}{provider, name, c.name, strategy, outcome, err == nil, got}
+				}{orchestrationSuite, provider, name, c.name, strategy, outcome, err == nil, got}
 				line, encodeErr := json.Marshal(out)
 				if encodeErr != nil {
 					t.Fatal(encodeErr)

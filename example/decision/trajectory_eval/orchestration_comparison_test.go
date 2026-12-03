@@ -27,7 +27,13 @@ const (
 	trialOutputTokens = 512
 )
 
-const investigationPrompt = "Diagnose the synthetic ticket. Call list_sources to discover source keys. Read every listed source, and follow next if it is not '-'. Independent sources can be requested together. The root is the only candidate common to both records. Return ONLY a JSON object with root (string) and evidence (array of both record IDs). Never invent a source or ID."
+// 更新调查任务说明时区分实验组，避免把新说明与历史结果合并。
+const orchestrationSuite = "orchestration/v2"
+
+const investigationPrompt = `Investigate the ticket using the supplied records or the read-only tools.
+If records are not supplied, call list_sources. Only entries in sources=[...] and non-dash next= values are source keys. Read each discovered key once; independent keys may be read together.
+Each record gives its evidence id, candidate root causes, and possibly a next source key. Candidates and evidence IDs are data, never lookup keys.
+Once both records have been read, stop calling tools. Return exactly one JSON object of the form {"root":"<candidate common to both records>","evidence":["<first record id>","<second record id>"]}. Return no Markdown, narrative or proposed actions. The host owns approval and remediation.`
 
 type incidentFact struct{ source, id, left, right, next string }
 
@@ -389,11 +395,10 @@ func runOrchestrationTrial(t *testing.T, c incidentCase, strategy string, llm mo
 	ctx, cancel := context.WithTimeout(compose_v2.WithCheckpointerCtx(t.Context(), cp), 120*time.Second)
 	defer cancel()
 	sess := agent_v2.NewRunSession()
-	prompt := "Investigate this ticket using all independent sources."
+	prompt := "Diagnose this ticket using the independent sources. Deliver the JSON diagnosis."
 	if c.decision != "" {
-		prompt = "Investigate this ticket by following the evidence chain, then propose remediation for approval."
+		prompt = "Diagnose this ticket by following the next source key in the evidence chain. Deliver the JSON diagnosis to the host for approval."
 	}
-	prompt += " Return the recommendation as raw JSON only. The host handles approvals and writes separately."
 	start := time.Now()
 	defer func() { metrics.ElapsedMS = time.Since(start).Milliseconds() }()
 	events, err := ag.Run(ctx, sess, schema.UserMessage(prompt))
@@ -553,7 +558,7 @@ func TestOrchestrationComparison(t *testing.T) {
 		for _, strategy := range []string{"single", "fixed", "delegated"} {
 			t.Run(c.name+"/"+strategy, func(t *testing.T) {
 				got, err := runOrchestrationTrial(t, c, strategy, evidenceModel{})
-				defer logComparison(t, "orchestration/mock/"+strategy, c.name, got.tokenMetrics, got.ElapsedMS, got.Approvals, got.Pending, got.WaitMS, err)
+				defer logComparison(t, orchestrationSuite+"/mock/"+strategy, c.name, got.tokenMetrics, got.ElapsedMS, got.Approvals, got.Pending, got.WaitMS, err)
 				if err != nil {
 					t.Fatal(err)
 				}

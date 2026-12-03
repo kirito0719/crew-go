@@ -34,3 +34,20 @@
 OpenAI 官方 Chat Completions API 配置为 `gpt-5.4-mini`。教学和编排对照均已实际发起请求，出现连接提前关闭及 HTTP 403 `unsupported_country_region_territory`。此次没有取得可评分的模型答复，未返回的用量按未知处理。
 
 OnePaaS 的 12 个真模型教学用例首轮通过 11 个，PlanAgent 超过 300 秒期限。将演示中每步的交付要求收窄为核心片段和说明后，同一模型在原期限内用 45.64 秒通过该项。[两家服务的复跑命令](../../../doc/description/testing-conventions.md#使用-openai-和-onepaas-跑真模型用例)
+
+## 2026-12-03 复核
+
+本地模拟覆盖对应的工作流。两家真模型使用相同的测试入口和合成输入。下表按顶层用例计数。教学场景含普通路由、描述注入和工具路由三个单独的用例。编排、Code Mode、记忆三项每轮分别包含 15、8、6 个子场景。
+
+| 用例 | 本地 | OnePaaS | OpenAI 官方 API |
+| --- | --- | --- | --- |
+| Basic、Sequential、Parallel、Loop（4 项） | 4/4 | 4/4 | TLS 握手 EOF |
+| Routing、描述注入、RouteTool（3 项） | 3/3 | 3/3 | TLS 握手 EOF |
+| Handoff、Plan、Reflect、Graph、Hooks（5 项） | 5/5 | 5/5 | TLS 握手 EOF |
+| 取证编排 | 15/15 个子场景 | 修订说明前 10/15，修订后定向及整套复跑各 15/15 | 部分请求握手 EOF，另有请求返回地区限制 403 |
+| 只读 Code Mode | 8/8 个子场景 | 8/8 个子场景 | HTTP 403，首个子场景后停止 |
+| 记忆纠错 | 6/6 个子场景 | 6/6 个子场景 | HTTP 403，首个子场景后停止 |
+
+**编排失败复现。** 同一 OnePaaS 模型首轮中，单 Agent 两次把根因候选作为来源键，受控委派三次以自然语言交付。此次调整了三组共用的调查说明，明确来源键、记录 ID 和根因各自的用途，并移除要求调查者提出处置方案的指令。宿主继续负责审批与写入。15 个子场景、调用上限、授权和判分沿用原设置。新数据的 `trial_result.suite` 和统一记录组名使用 `orchestration/v2`，与上面的 12 月 2 日结果分开统计。[任务说明与业务断言](orchestration_comparison_test.go)
+
+**OpenAI 出口。** 系统解析出的虚拟地址经本机隧道连接。无凭据的 Go 探针成功建立 TCP，随后 TLS 握手返回 EOF，未写出 API 请求。curl 的 HTTP/1.1 与 HTTP/2 模式均在 TLS 阶段失败。显式走系统 HTTPS 代理时，CONNECT 返回 200，随后握手仍失败。同一时段 OnePaaS 经此隧道完成 TLS，并返回了模型结果。另有 OpenAI 请求收到了 HTTP 403 和 `unsupported_country_region_territory`。观测可以区分这两类失败；关闭 TLS 连接的具体一跳缺少可核实的日志。此次官方端点没有可评分答复或用量。[客户端的故障定位](../../../example/internal/testllm/transport.go)

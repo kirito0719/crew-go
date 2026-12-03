@@ -42,7 +42,17 @@ CREW_TEST_PROVIDER=openai go test -count=1 -tags=integration -v -timeout=15m -ru
 CREW_TEST_PROVIDER=onepaas go test -count=1 -tags=integration -v -timeout=15m -run '^TestAdv_' ./example/tutorial ./example/decision/trajectory_eval
 ```
 
-只跑编排对照时保留 `./example/decision/trajectory_eval`，指定 `-run '^TestAdv_OrchestrationComparison$'`。将 `-count` 改为 `3` 可从相同初始状态重复三次。每次试验的 `trial_result` 含服务和模型、判分、实际调用量、未报告用量的调用数及耗时。判分失败会使测试返回非零，并继续采集同轮其他样本。收到 HTTP 401 或 403 时结束当轮对照。达到上下文期限记为 `timeout`，其余可识别为 `model.APIError` 的请求错误记为 `provider_error`，其他失败记为 `failed`。普通教学用例未指定服务时仍优先使用千问，其次是 DeepSeek。[编排对照入口](../../example/decision/trajectory_eval/orchestration_live_test.go)
+这次复核的 15 项真模型用例包括 12 个教学场景和 3 项业务对照。以下命令在本机运行对应的场景和断言，并模拟 TLS 握手期间断连、HTTP 403 和响应截断，无需模型凭据。
+
+```bash
+go test -count=1 -race -tags=integration -run '(_Mock$|^TestAdv_Transport|^Test(OrchestrationComparison|CodeModeComparison|MemoryCorrectionComparison)$)' ./example/tutorial ./example/decision/trajectory_eval ./example/internal/testllm
+```
+
+若真实请求报 `tls handshake ended before sending the API request`，可用 `curl -sS --max-time 15 -o /dev/null -w 'http=%{http_code} tcp=%{time_connect} tls=%{time_appconnect}\n' https://api.openai.com/v1/models` 对同一出口做无凭据对照。HTTP 403 和供应商错误码说明请求已收到 HTTP 响应，单列为服务端拒绝。网络错误的 Go 错误链仍可用 `errors.Is` 检查。[握手定位与回环回归](../../example/internal/testllm/transport_internal_test.go) · [12 月 3 日复核记录](../../example/decision/trajectory_eval/orchestration-results.md#2026-12-03-复核)
+
+只跑编排对照时保留 `./example/decision/trajectory_eval`，指定 `-run '^TestAdv_OrchestrationComparison$'`。需要汇总三轮时，分别设置 `CREW_EVAL_RUN=1`、`2`、`3`，每轮使用 `-count=1`。[统一评分与回放](../../example/decision/eval_summary/README.md)
+
+每次试验的 `trial_result` 含服务和模型、判分、实际调用量、未报告用量的调用数及耗时。判分失败会使测试返回非零，并继续采集同轮其他样本。收到 HTTP 401 或 403 时结束当轮对照。达到上下文期限记为 `timeout`，其余可识别为 `model.APIError` 的请求错误记为 `provider_error`，其他失败记为 `failed`。普通教学用例未指定服务时仍优先使用千问，其次是 DeepSeek。[编排对照入口](../../example/decision/trajectory_eval/orchestration_live_test.go)
 
 同一组服务配置也可运行固定图的只读 Code Mode 对照。指定 `-run '^TestAdv_CodeModeComparison$'` 后，每条 `retrieval_result` 会记录两种读取方式的业务结果、模型用量、生成耗时和本地模板执行耗时。[实测结果和复跑命令](../../example/decision/trajectory_eval/code-mode-results.md)
 

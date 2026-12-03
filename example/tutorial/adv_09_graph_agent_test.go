@@ -6,7 +6,7 @@ package tutorial_test
 // 9. GraphAgent（进阶）— 自定义图编排 + 节点内调真 LLM sub-agent
 //
 // 补 adv 系列缺口：此前 9 编排只有 GraphAgent 没有真 LLM integration 测试
-//（机制/mock 路径见 agent_v2/graph_agent_test.go 单测，故无 _mock 孪生）。
+//（本地用例复用同一张图，在模型入口检查 prepare 节点写入的内容）。
 //
 // 拓扑：prepare（确定性节点，拼指令）→ answer（节点内经 RunSubAgent 调真 LLM BasicAgent，
 // CLAUDE.md "GraphAgent 提示"的用户自定义 NodeFunc 调子 agent 范式）→
@@ -22,12 +22,29 @@ import (
 
 	"crew-go/agent_v2"
 	"crew-go/compose_v2"
+	"crew-go/model"
 	"crew-go/schema"
 )
 
 func TestAdv_09_GraphAgent(t *testing.T) {
-	provider := requireAPIKey(t)
-	llm := newLLM(provider)
+	runGraphQuestion(t, newLLM(requireAPIKey(t)))
+}
+
+func TestAdv_09_GraphAgent_Mock(t *testing.T) {
+	llm := &stubModel{reply: func(_ string, user string, _ []*schema.Message) *schema.Message {
+		if !strings.Contains(user, "请只用一句话回答") || !strings.Contains(user, "2 加 3") {
+			t.Errorf("子 agent 没有收到 prepare 节点包装的问题：%q", user)
+		}
+		return schema.AssistantMessage("ANSWER: 5")
+	}}
+	runGraphQuestion(t, llm)
+	if llm.calls != 1 {
+		t.Fatalf("子 agent 调用了模型 %d 次", llm.calls)
+	}
+}
+
+func runGraphQuestion(t *testing.T, llm model.ChatModel) {
+	t.Helper()
 
 	// 节点内被调的真 LLM sub-agent：强制锚定输出格式
 	answerer := agent_v2.NewBasicAgent(
