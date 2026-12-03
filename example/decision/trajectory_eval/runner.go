@@ -14,13 +14,18 @@ import (
 
 	"crew-go/agent_v2"
 	"crew-go/compose_v2"
+	"crew-go/fallback"
 	"crew-go/hook"
+	"crew-go/internal/evalreport"
 	"crew-go/model"
 	"crew-go/schema"
 	"crew-go/tool"
 )
 
 type observations struct {
+	Pending      int     `json:"pending_questions"`
+	WaitMS       float64 `json:"scripted_wait_ms"`
+	waitStarted  time.Time
 	Route        string             `json:"route"`
 	Outcome      string             `json:"outcome"`
 	Calls        []invocation       `json:"calls"`
@@ -32,6 +37,7 @@ type observations struct {
 }
 
 type roundObservation struct {
+	PartialMeter  bool                `json:"attempt_coverage_unknown,omitempty"`
 	Preamble      []*schema.Message   `json:"preamble,omitempty"`
 	Tools         []*schema.ToolInfo  `json:"tools,omitempty"`
 	RequestConfig *schema.ModelConfig `json:"request_config,omitempty"`
@@ -168,6 +174,8 @@ func runFixture(ctx context.Context, c fixture, llm model.ChatModel) (observatio
 		}
 		rec.o.Outcome = "interrupt"
 		queries := interrupt.AllQueries()
+		rec.o.Pending = len(queries)
+		rec.o.waitStarted = time.Now()
 		for _, query := range queries {
 			rec.o.Approvals = append(rec.o.Approvals, query.ToolName)
 		}
@@ -187,12 +195,80 @@ func runFixture(ctx context.Context, c fixture, llm model.ChatModel) (observatio
 			responses[query.InterruptID] = schema.UserMessage(answer.Value)
 		}
 		remaining = remaining[len(queries):]
+		rec.o.WaitMS += float64(time.Since(rec.o.waitStarted)) / float64(time.Millisecond)
+		rec.o.waitStarted = time.Time{}
+		rec.o.Pending = 0
 		events, err = workflow.Resume(ctx, sess.RunID, agent_v2.WithResumeSession(sess), agent_v2.WithResumeUserInputs(responses))
 	}
 	if len(remaining) != 0 {
 		return rec.o, fmt.Errorf("%d fixture answers were unused", len(remaining))
 	}
+	if rec.o.Pending > 0 {
+		rec.o.WaitMS += float64(time.Since(rec.o.waitStarted)) / float64(time.Millisecond)
+	}
 	return rec.o, compare(c.Expect, rec.o)
+}
+
+// scoreFixture 用终态、实际副作用和交付物判业务成功，另用完整轨迹判回归。
+func scoreFixture(c fixture, trial int, cfg evaluationSettings, elapsed time.Duration, o observations, err error) evalreport.Trial {
+	ms := float64(elapsed) / float64(time.Millisecond)
+	r := evalreport.Trial{
+		Group:  fmt.Sprintf("trajectory/%s/%s/%s/%gms", cfg.Mode, cfg.Model, cfg.DatasetSHA256, cfg.TimeoutMS),
+		Source: "fresh", Case: c.Name, Run: trial, State: "terminal", Trace: err == nil,
+		ExpectPending: c.Expect.Outcome == "interrupt", Questions: len(o.Approvals), Pending: o.Pending, ElapsedMS: &ms,
+	}
+	r.Success = !r.ExpectPending && o.Outcome == "success" && equalCalls(c.Expect.Calls, o.Calls) && strings.Contains(o.Final, c.Expect.FinalContains)
+	wait := o.WaitMS
+	if o.Pending > 0 {
+		r.State = "pending"
+		// 隔离存档没有其他答复者，剩余观察窗内必然保持待答。
+		if horizon := float64(cfg.TimeoutMS); horizon > ms {
+			wait += horizon - ms
+			ms = horizon
+		}
+	} else if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		r.State = "censored"
+		r.Success = false
+	}
+	// 回调即使晚于 deadline 才返回成功，截止点也仍属于未完成。
+	if cfg.TimeoutMS > 0 && ms > cfg.TimeoutMS {
+		ms = cfg.TimeoutMS
+		r.State = "censored"
+		r.Success = false
+		r.Trace = false
+		r.Pending = 0
+	}
+	if r.Questions > 0 {
+		r.WaitMS = &wait
+	}
+	r.Usage = evalreport.Usage{Input: o.InputTokens, Output: o.OutputTokens, Complete: true, CacheKnown: true}
+	for _, round := range o.Rounds {
+		if round.PartialMeter {
+			r.Usage.Complete = false
+		}
+		for _, failed := range round.FailedUsage {
+			r.Usage.CacheKnown = r.Usage.CacheKnown && evalreport.HasCacheSplit(int(failed.Usage.InputTokens), int(failed.Usage.CachedInputTokens), int(failed.Usage.CacheCreationInputTokens))
+			r.Usage.Read += int(failed.Usage.CachedInputTokens)
+			r.Usage.Write += int(failed.Usage.CacheCreationInputTokens)
+		}
+		if round.Reused {
+			continue
+		}
+		if round.Usage != nil {
+			r.Usage.CacheKnown = r.Usage.CacheKnown && evalreport.HasCacheSplit(int(round.Usage.InputTokens), int(round.Usage.CachedInputTokens), int(round.Usage.CacheCreationInputTokens))
+			r.Usage.Read += int(round.Usage.CachedInputTokens)
+			r.Usage.Write += int(round.Usage.CacheCreationInputTokens)
+		} else if round.Error == "" || len(round.FailedUsage) == 0 {
+			r.Usage.Complete = false
+		}
+	}
+	return r
+}
+
+func equalCalls(a, b []invocation) bool {
+	return slices.EqualFunc(a, b, func(a, b invocation) bool {
+		return a.Name == b.Name && maps.EqualFunc(a.Args, b.Args, reflect.DeepEqual)
+	})
 }
 
 func compare(want expectations, got observations) error {
@@ -203,9 +279,7 @@ func compare(want expectations, got observations) error {
 	if !slices.Equal(want.Approvals, got.Approvals) {
 		errs = append(errs, fmt.Errorf("approvals got %v, want %v", got.Approvals, want.Approvals))
 	}
-	if !slices.EqualFunc(want.Calls, got.Calls, func(a, b invocation) bool {
-		return a.Name == b.Name && maps.EqualFunc(a.Args, b.Args, reflect.DeepEqual)
-	}) {
+	if !equalCalls(want.Calls, got.Calls) {
 		errs = append(errs, fmt.Errorf("tool calls got %v, want %v", got.Calls, want.Calls))
 	}
 	if !strings.Contains(got.Final, want.FinalContains) {
@@ -285,6 +359,8 @@ func (m recordingModel) recordTools(ctx context.Context) {
 	defer m.rec.mu.Unlock()
 	if index, ok := ctx.Value(roundKey{}).(int); ok {
 		m.rec.o.Rounds[index].Tools = m.tools
+		// 候选内部的无回执失败不触发用量观察者，外层钩子只能确认已收到的部分。
+		_, m.rec.o.Rounds[index].PartialMeter = m.inner.(*fallback.FallbackChatModel)
 	}
 }
 func (m recordingModel) Generate(ctx context.Context, in []*schema.Message, opts ...model.Option) (*schema.Message, error) {

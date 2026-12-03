@@ -730,6 +730,8 @@ go run ./example/decision/routing_eval -cases requests.jsonl -scenarios routes.j
   -replay -thresholds 0.75,0.85,0.9,0.95 -out /tmp/crew-routing-eval
 ```
 
+固定次数对照用 `-runs k` 对所有适用配置重新派发，离线复算用 `-replay -runs k`。报告按新调用、暖缓存、回放分别计算业务成功、时延和费用，并链接同批逐次记录。[统一评测说明](../../example/decision/eval_summary/README.md)
+
 每条预测在 `-out/predictions/` 下占一个 JSONL 文件。文件按系统、语言条件、轮次、样本 ID 和输入指纹寻址。级联的指纹包含首档决策模型和后备分类模型。不同配置或样本可由多个进程写入同一输出目录。相同身份重复执行时，回放取最后发布的完整记录；调用方取消时，已完成的预测仍会保存，取消期间失败的尝试跳过发布。`report.md` 保存该目录最后一次发布的整份报告，每次运行也会把自己的报告打印到标准输出。
 
 改变标注可复用已有预测。读取时优先匹配逐条缓存，再核对旧版汇总 JSONL 中的输入指纹。旧文件保留原样。外部样本需要分别编码输入、配置、分支名及描述的 v2 指纹，更早的外部缓存需联机重采。

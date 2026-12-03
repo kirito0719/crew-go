@@ -52,6 +52,7 @@ import (
 	"crew-go/decision/bailian"
 	"crew-go/decision/jev"
 	"crew-go/example/envloader"
+	"crew-go/internal/evalreport"
 	"crew-go/model/qwen"
 )
 
@@ -91,6 +92,8 @@ func main() {
 		blModel      = flag.String("bailian-model", bailian.Model, "百炼决策模型名")
 		concurrency  = flag.Int("concurrency", 4, "每个「系统 × 条件」的并发请求数")
 		limit        = flag.Int("limit", 0, "只跑均匀抽取的 N 条样本，0 表示全部")
+		runs         = flag.Int("runs", 0, "每个适用条件的独立轮数，正数时联机强制重新预测")
+		prices       = evalreport.PriceFlags(flag.CommandLine)
 		repeat       = flag.Bool("repeat", false, "zh 条件额外再跑一轮，测同一输入的判定一致性")
 		rerun        = flag.Bool("rerun", false, "忽略缓存全部重跑")
 		outDir       = flag.String("out", defaultOutDir(), "结果缓存与报告目录")
@@ -103,7 +106,7 @@ func main() {
 		casePath: *casePath, scenarioPath: *scenarioPath,
 		qwenModel: *qwenModel, qwenRef: *qwenRef, jevModel: *jevModel, jevBaseURL: *jevBaseURL,
 		bailianWorkspace: *blWorkspace, bailianRegion: *blRegion, bailianModel: *blModel,
-		concurrency: *concurrency, limit: *limit, repeat: *repeat, rerun: *rerun, cascadeMin: *cascadeMin,
+		runs: *runs, prices: *prices, concurrency: *concurrency, limit: *limit, repeat: *repeat, rerun: *rerun, cascadeMin: *cascadeMin,
 		cascadeQwenModel: *cascadeQwen,
 		outDir:           *outDir, review: *review, replay: *replay, thresholds: *thresholds,
 	}); err != nil {
@@ -118,7 +121,8 @@ type options struct {
 	qwenModel, qwenRef, jevModel, jevBaseURL string
 	bailianWorkspace, bailianRegion          string
 	bailianModel                             string
-	concurrency, limit                       int
+	runs, concurrency, limit                 int
+	prices                                   evalreport.Prices
 	cascadeMin                               float64
 	cascadeQwenModel                         string
 	repeat, rerun, review, replay            bool
@@ -130,6 +134,12 @@ func run(opt options) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
+	if opt.runs < 0 || opt.runs > 0 && opt.repeat {
+		return fmt.Errorf("-runs must be nonnegative and cannot be combined with -repeat")
+	}
+	if err := opt.prices.Validate(); err != nil {
+		return err
+	}
 	if opt.replay && opt.rerun {
 		return fmt.Errorf("-replay and -rerun are mutually exclusive")
 	}
@@ -184,7 +194,14 @@ func run(opt options) error {
 		runs = append(runs, res)
 	}
 
-	report := renderReport(cases, runs, rl, opt.review, reportPreface(jobs, opt), thresholds)
+	common, rows, err := routingSummary(cases, runs, opt.prices)
+	if err != nil {
+		return err
+	}
+	if err := writeAtomic(filepath.Join(opt.outDir, trialFilename(rows)), rows); err != nil {
+		return err
+	}
+	report := common + renderReport(cases, runs, rl, opt.review, reportPreface(jobs, opt), thresholds)
 	fmt.Println(report)
 	path := filepath.Join(opt.outDir, "report.md")
 	if err := writeAtomic(path, []byte(report)); err != nil {
@@ -198,7 +215,7 @@ func run(opt options) error {
 func planJobs(opt options, conds []condition) ([]job, roles, error) {
 	var jobs []job
 	var rl roles
-	// reference 为 true 的系统只跑 zh 且不重复：它只用作上限参照与标注复核。
+	// 参考模型只跑 zh；固定轮数也覆盖参考模型。
 	add := func(s system, cond condition, reference bool) {
 		if (cond.Name == "zh-en" || cond.DefaultInstructions) && !isDecider(s) {
 			return
@@ -206,9 +223,12 @@ func planJobs(opt options, conds []condition) ([]job, roles, error) {
 		if reference && cond.Name != "zh" {
 			return
 		}
-		jobs = append(jobs, job{sys: s, cond: cond, pass: 1})
+		count := max(1, opt.runs)
 		if opt.repeat && !reference && cond.Name == "zh" {
-			jobs = append(jobs, job{sys: s, cond: cond, pass: 2})
+			count = 2
+		}
+		for i := 1; i <= count; i++ {
+			jobs = append(jobs, job{sys: s, cond: cond, pass: i})
 		}
 	}
 	for _, name := range opt.systems {
@@ -272,7 +292,9 @@ func planJobs(opt options, conds []condition) ([]job, roles, error) {
 			for _, c := range conds {
 				// 升级链只在中文原文、中文指令下测，这是它面向的部署形态。
 				if c.Name == "zh" {
-					jobs = append(jobs, job{sys: s, cond: c, pass: 1})
+					for pass := 1; pass <= max(1, opt.runs); pass++ {
+						jobs = append(jobs, job{sys: s, cond: c, pass: pass})
+					}
 				}
 			}
 		default:
@@ -326,7 +348,7 @@ func runJob(ctx context.Context, jb job, cases []evalCase, opt options) (runResu
 		if !caseApplies(c, jb.cond) {
 			continue
 		}
-		if opt.rerun {
+		if opt.rerun || opt.runs > 0 && !opt.replay {
 			todo = append(todo, c)
 			continue
 		}
@@ -350,6 +372,10 @@ func runJob(ctx context.Context, jb job, cases []evalCase, opt options) (runResu
 		} else if !matches || rec.Err != "" {
 			todo = append(todo, c)
 			continue
+		}
+		rec.Source = "warm_cache"
+		if opt.replay {
+			rec.Source = "replay"
 		}
 		current[c.ID] = rec
 	}
@@ -375,6 +401,7 @@ func runJob(ctx context.Context, jb job, cases []evalCase, opt options) (runResu
 			defer wg.Done()
 			for c := range queue {
 				rec := decideWithRetry(ctx, jb, c)
+				rec.Source = "fresh"
 				// 取消期间未得出预测的样本留待下次执行，保留其他进程已发布的结果。
 				if rec.Err != "" && ctx.Err() != nil {
 					continue
@@ -437,6 +464,8 @@ func caseApplies(c evalCase, cond condition) bool {
 // 路由判错不重试。
 func decideWithRetry(ctx context.Context, jb job, c evalCase) record {
 	started := time.Now()
+	ctx, stop := context.WithTimeout(ctx, 276*time.Second) // 三次调用各 90 秒，退避共 6 秒。
+	defer stop()
 	var rec record
 	const maxAttempts = 3
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
@@ -448,9 +477,20 @@ func decideWithRetry(ctx context.Context, jb job, c evalCase) record {
 		}
 		ictx, cancel := context.WithTimeout(ctx, 90*time.Second)
 		next := jb.sys.decide(ictx, c.scenario, c, jb.cond)
+		cutoff := ictx.Err() != nil
 		cancel()
 		next.InTokens += rec.InTokens
 		next.OutTokens += rec.OutTokens
+		next.CacheRead += rec.CacheRead
+		next.CacheWrite += rec.CacheWrite
+		if attempt > 1 {
+			next.UsageComplete = next.UsageComplete && rec.UsageComplete
+			next.CacheKnown = next.CacheKnown && rec.CacheKnown
+		}
+		next.EndState = "terminal"
+		if cutoff {
+			next.EndState = "censored"
+		}
 		rec = next
 		rec.Attempts = attempt
 		if rec.Err == "" || ctx.Err() != nil || attempt == maxAttempts {
@@ -460,6 +500,9 @@ func decideWithRetry(ctx context.Context, jb job, c evalCase) record {
 		case <-time.After(time.Duration(attempt) * 2 * time.Second):
 		case <-ctx.Done():
 		}
+	}
+	if ctx.Err() != nil {
+		rec.EndState = "censored"
 	}
 	if rec.Attempts > 0 {
 		elapsed := float64(time.Since(started)) / float64(time.Millisecond)

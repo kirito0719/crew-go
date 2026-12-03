@@ -53,6 +53,7 @@ func TestAdv_OrchestrationComparison(t *testing.T) {
 			var apiErr *model.APIError
 			t.Run(c.name+"/"+strategy, func(t *testing.T) {
 				got, err := runOrchestrationTrial(t, c, strategy, llm)
+				defer logComparison(t, "orchestration/"+provider+"/"+name+"/"+strategy, c.name, got.tokenMetrics, got.ElapsedMS, got.Approvals, got.Pending, got.WaitMS, err)
 				outcome, cause := comparisonOutcome(err)
 				apiErr = cause
 				out := struct {
@@ -92,6 +93,7 @@ func TestAdv_CodeModeComparison(t *testing.T) {
 			var apiErr *model.APIError
 			t.Run(c.name+"/"+mode, func(t *testing.T) {
 				stats, err := runRetrievalTrial(t, c, mode, llm)
+				defer logComparison(t, "retrieval/"+provider+"/"+name+"/"+mode, c.name, stats.tokenMetrics, stats.ElapsedMS, 0, 0, 0, err)
 				outcome, cause := comparisonOutcome(err)
 				apiErr = cause
 				row := struct {
@@ -130,6 +132,7 @@ func TestAdv_MemoryCorrectionComparison(t *testing.T) {
 			var apiErr *model.APIError
 			t.Run(c.name+"/"+mode, func(t *testing.T) {
 				stats, err := runCorrectionTrial(t, c, mode, llm)
+				defer logComparison(t, "memory/"+provider+"/"+name+"/"+mode, c.name, stats.tokenMetrics, stats.ElapsedMS, 0, 0, 0, err)
 				outcome, cause := comparisonOutcome(err)
 				apiErr = cause
 				row := struct {

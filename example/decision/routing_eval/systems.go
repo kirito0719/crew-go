@@ -21,6 +21,7 @@ import (
 	"crew-go/decision/bailian"
 	"crew-go/decision/jev"
 	"crew-go/hook"
+	"crew-go/internal/evalreport"
 	"crew-go/model"
 	"crew-go/model/qwen"
 	"crew-go/schema"
@@ -108,22 +109,28 @@ func descriptionsFor(sc scenario, lang string) map[string]string {
 
 // record 是一条样本在一个「系统 × 条件」下的判定结果，也是结果缓存的行格式。
 type record struct {
-	ID         string             `json:"id"`
-	InputHash  string             `json:"input_hash"`
-	Pred       string             `json:"pred"`
-	Confidence *float64           `json:"confidence,omitempty"`
-	Probs      map[string]float64 `json:"probs,omitempty"`
-	Model      string             `json:"model,omitempty"`
-	InTokens   int                `json:"in_tokens"`
-	OutTokens  int                `json:"out_tokens"`
-	DecideMS   float64            `json:"decide_ms"`
-	TotalMS    float64            `json:"total_ms"`
-	WallMS     *float64           `json:"wall_ms,omitempty"` // 首次派发到本次试验结束，旧缓存无此测量。
-	Attempts   int                `json:"attempts"`
-	Err        string             `json:"err,omitempty"`
-	Escalated  *bool              `json:"escalated,omitempty"`
-	Raw        string             `json:"raw,omitempty"`
-	At         string             `json:"at"`
+	Source        string             `json:"-"`
+	EndState      string             `json:"end_state,omitempty"`
+	UsageComplete bool               `json:"usage_complete,omitempty"`
+	CacheKnown    bool               `json:"cache_known,omitempty"`
+	CacheRead     int                `json:"cache_read_tokens,omitempty"`
+	CacheWrite    int                `json:"cache_write_tokens,omitempty"`
+	ID            string             `json:"id"`
+	InputHash     string             `json:"input_hash"`
+	Pred          string             `json:"pred"`
+	Confidence    *float64           `json:"confidence,omitempty"`
+	Probs         map[string]float64 `json:"probs,omitempty"`
+	Model         string             `json:"model,omitempty"`
+	InTokens      int                `json:"in_tokens"`
+	OutTokens     int                `json:"out_tokens"`
+	DecideMS      float64            `json:"decide_ms"`
+	TotalMS       float64            `json:"total_ms"`
+	WallMS        *float64           `json:"wall_ms,omitempty"` // 首次派发到本次试验结束，旧缓存无此测量。
+	Attempts      int                `json:"attempts"`
+	Err           string             `json:"err,omitempty"`
+	Escalated     *bool              `json:"escalated,omitempty"`
+	Raw           string             `json:"raw,omitempty"`
+	At            string             `json:"at"`
 }
 
 // system 是一个被测的路由决策方。
@@ -288,7 +295,7 @@ func (s *deciderSystem) decide(ctx context.Context, sc scenario, c evalCase, con
 	events, err := ra.Run(rctx, agent_v2.NewRunSession(), schema.UserMessage(c.text(cond.StateLang)))
 	rec.TotalMS = millis(time.Since(start))
 	rec.DecideMS = millis(decideDur)
-	rec.InTokens, rec.OutTokens = usage.totals()
+	usage.fill(&rec)
 	if undecided, ok := undecidedPrediction(err, false); ok {
 		recordUndecided(&rec, undecided)
 		return rec
@@ -341,22 +348,38 @@ func (d *decisionRecorder) last() *agent_v2.RouteDecisionAction {
 
 // usageRecorder 累计决策方与分类器在一次路由中实际报告的 token 用量。
 type usageRecorder struct {
-	mu            sync.Mutex
-	input, output int
+	mu                            sync.Mutex
+	input, output                 int
+	calls, reports, reads, writes int
+	missingSplit                  bool
 }
 
-func (u *usageRecorder) add(in, out int) {
+func (u *usageRecorder) begin() {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	// 两个维度独立报告；异常负数不能抵消其他请求已确认的用量。
+	u.calls++
+}
+
+func (u *usageRecorder) add(in, out, read, write int, splitKnown bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if in >= 0 && out >= 0 {
+		u.reports++
+	}
 	u.input += max(0, in)
 	u.output += max(0, out)
+	u.reads += max(0, read)
+	u.writes += max(0, write)
+	u.missingSplit = u.missingSplit || !splitKnown || !evalreport.HasCacheSplit(in, read, write)
 }
 
-func (u *usageRecorder) totals() (int, int) {
+func (u *usageRecorder) fill(r *record) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	return u.input, u.output
+	r.InTokens, r.OutTokens = u.input, u.output
+	r.CacheRead, r.CacheWrite = u.reads, u.writes
+	r.UsageComplete = u.calls > 0 && u.calls == u.reports
+	r.CacheKnown = !u.missingSplit && r.UsageComplete
 }
 
 // usageTransport 观察决策客户端实际读取的响应，沿用客户端的读取上限和错误处理。
@@ -366,6 +389,7 @@ type usageTransport struct {
 }
 
 func (t *usageTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	t.rec.begin()
 	resp, err := t.base.RoundTrip(req)
 	if err == nil {
 		resp.Body = &usageBody{ReadCloser: resp.Body, rec: t.rec}
@@ -387,10 +411,20 @@ func (b *usageBody) Read(p []byte) (int, error) {
 
 func (b *usageBody) Close() error {
 	var parsed struct {
-		Usage decision.Usage `json:"usage"`
+		Usage struct {
+			Input  *int `json:"input_tokens"`
+			Output *int `json:"output_tokens"`
+		} `json:"usage"`
 	}
 	if json.Unmarshal(b.read.Bytes(), &parsed) == nil {
-		b.rec.add(parsed.Usage.InputTokens, parsed.Usage.OutputTokens)
+		in, out := -1, -1
+		if parsed.Usage.Input != nil {
+			in = *parsed.Usage.Input
+		}
+		if parsed.Usage.Output != nil {
+			out = *parsed.Usage.Output
+		}
+		b.rec.add(in, out, 0, 0, false)
 	}
 	b.read.Reset()
 	return b.ReadCloser.Close()
@@ -475,7 +509,7 @@ func (s *cascadeSystem) decide(ctx context.Context, sc scenario, c evalCase, con
 	events, err := ra.Run(rctx, agent_v2.NewRunSession(), schema.UserMessage(c.text(cond.StateLang)))
 	rec.TotalMS = millis(time.Since(start))
 	rec.DecideMS = rec.TotalMS
-	rec.InTokens, rec.OutTokens = obs.usage.totals()
+	obs.usage.fill(&rec)
 	action := decisions.last()
 	if action != nil {
 		escalated := len(action.Escalations) > 0
@@ -589,9 +623,10 @@ func (o *classifierObserver) OnModelStart(ctx context.Context, _ *hook.AgentInfo
 	if in != nil && hook.IsModelResponseReused(in.Extra) {
 		return ctx, nil
 	}
+	o.usage.begin()
 	o.started = time.Now()
 	return model.WithFailedUsageObserver(ctx, func(_ context.Context, failed model.FailedUsage) {
-		o.usage.add(int(failed.Usage.InputTokens), int(failed.Usage.OutputTokens))
+		o.usage.add(int(failed.Usage.InputTokens), int(failed.Usage.OutputTokens), int(failed.Usage.CachedInputTokens), int(failed.Usage.CacheCreationInputTokens), true)
 	}), nil
 }
 
@@ -610,7 +645,7 @@ func (o *classifierObserver) OnModelEnd(ctx context.Context, _ *hook.AgentInfo, 
 		usage = out.Message.Metadata.Usage
 	}
 	if usage != nil && !hook.IsModelResponseReused(out.Extra) {
-		o.usage.add(int(usage.InputTokens), int(usage.OutputTokens))
+		o.usage.add(int(usage.InputTokens), int(usage.OutputTokens), int(usage.CachedInputTokens), int(usage.CacheCreationInputTokens), true)
 	}
 	if out.Message.Metadata != nil && out.Message.Metadata.Model != "" {
 		o.modelName = out.Message.Metadata.Model
@@ -639,7 +674,7 @@ func (o *classifierObserver) fill(rec *record) {
 	defer o.mu.Unlock()
 	rec.DecideMS = millis(o.modelTime)
 	rec.Model = o.modelName
-	rec.InTokens, rec.OutTokens = o.usage.totals()
+	o.usage.fill(rec)
 	rec.Raw = o.raw
 }
 

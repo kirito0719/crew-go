@@ -48,10 +48,9 @@ type rcaAnswer struct {
 }
 
 type retrievalStats struct {
-	ModelCalls      int   `json:"model_calls"`
-	Input           int   `json:"input_tokens"`
-	Output          int   `json:"output_tokens"`
-	Unknown         int   `json:"calls_without_usage"`
+	tokenMetrics
+	ModelCalls int `json:"model_calls"`
+
 	GenerationCalls int   `json:"generation_calls"`
 	GenerationUS    int64 `json:"generation_us"`
 	CellRuns        int   `json:"cell_runs"`
@@ -284,8 +283,8 @@ func runRetrievalTrial(t *testing.T, c retrievalCase, mode string, llm model.Cha
 		err = a.verify(c, agent_v2.FinalMessage(events))
 	}
 	stats := a.stats
-	stats.ModelCalls, stats.Unknown = w.metrics.ModelCalls, w.metrics.Unknown
-	stats.Input, stats.Output = w.metrics.Input, w.metrics.Output
+	stats.ModelCalls = w.metrics.ModelCalls
+	stats.tokenMetrics = w.metrics.tokenMetrics
 	stats.ElapsedMS = time.Since(start).Milliseconds()
 	return stats, err
 }
@@ -347,6 +346,7 @@ func TestCodeModeComparison(t *testing.T) {
 		for _, mode := range []string{"direct", "cell"} {
 			t.Run(c.name+"/"+mode, func(t *testing.T) {
 				stats, err := runRetrievalTrial(t, c, mode, &retrievalModel{})
+				defer logComparison(t, "retrieval/mock/"+mode, c.name, stats.tokenMetrics, stats.ElapsedMS, 0, 0, 0, err)
 				if err != nil {
 					t.Fatal(err)
 				}

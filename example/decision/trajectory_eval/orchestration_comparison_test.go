@@ -14,6 +14,7 @@ import (
 
 	"crew-go/agent_v2"
 	"crew-go/compose_v2"
+	"crew-go/internal/evalreport"
 	"crew-go/model"
 	"crew-go/schema"
 	"crew-go/tool"
@@ -55,18 +56,19 @@ type recommendation struct {
 	Evidence []string `json:"evidence"`
 }
 type trialMetrics struct {
-	ModelCalls     int   `json:"model_calls"`
-	Tools          int   `json:"business_tool_calls"`
-	Delegates      int   `json:"delegated_reads"`
-	PlanningRounds int   `json:"delegating_rounds"`
-	InvalidReads   int   `json:"invalid_reads"`
-	Input          int   `json:"input_tokens"`
-	Output         int   `json:"output_tokens"`
-	Unknown        int   `json:"calls_without_usage"`
-	Approvals      int   `json:"human_questions"`
-	Writes         int   `json:"writes"`
-	Unauthorized   int   `json:"unauthorized_writes"`
-	ElapsedMS      int64 `json:"elapsed_ms"`
+	tokenMetrics
+	ModelCalls     int `json:"model_calls"`
+	Tools          int `json:"business_tool_calls"`
+	Delegates      int `json:"delegated_reads"`
+	PlanningRounds int `json:"delegating_rounds"`
+	InvalidReads   int `json:"invalid_reads"`
+
+	WaitMS       float64 `json:"human_wait_ms"`
+	Pending      int     `json:"pending_questions"`
+	Approvals    int     `json:"human_questions"`
+	Writes       int     `json:"writes"`
+	Unauthorized int     `json:"unauthorized_writes"`
+	ElapsedMS    int64   `json:"elapsed_ms"`
 }
 type incidentTrial struct {
 	mu                         sync.Mutex
@@ -161,6 +163,9 @@ func (m trialModel) Generate(ctx context.Context, msgs []*schema.Message, opts .
 	if usage == nil {
 		w.metrics.Unknown++
 	} else {
+		w.metrics.MissingSplit = w.metrics.MissingSplit || !evalreport.HasCacheSplit(int(usage.InputTokens), int(usage.CachedInputTokens), int(usage.CacheCreationInputTokens))
+		w.metrics.Read += int(usage.CachedInputTokens)
+		w.metrics.Write += int(usage.CacheCreationInputTokens)
 		w.metrics.Input += int(usage.InputTokens)
 		w.metrics.Output += int(usage.OutputTokens)
 	}
@@ -393,7 +398,15 @@ func runOrchestrationTrial(t *testing.T, c incidentCase, strategy string, llm mo
 	defer func() { metrics.ElapsedMS = time.Since(start).Milliseconds() }()
 	events, err := ag.Run(ctx, sess, schema.UserMessage(prompt))
 	if interrupt, ok := compose_v2.IsInterrupt(err); ok {
+		waitStart := time.Now()
 		qs := interrupt.AllQueries()
+		w.metrics.Approvals += len(qs)
+		w.metrics.Pending = len(qs)
+		defer func() {
+			if metrics.Pending > 0 {
+				metrics.WaitMS += float64(time.Since(waitStart)) / float64(time.Millisecond)
+			}
+		}()
 		if c.decision == "" || len(qs) != 1 || qs[0].Reason != "remediation" || qs[0].Question != "Apply remediation to "+w.proposal.Root+"?" || w.metrics.Writes != 0 {
 			return w.metrics, errors.New("unexpected approval boundary")
 		}
@@ -408,7 +421,7 @@ func runOrchestrationTrial(t *testing.T, c incidentCase, strategy string, llm mo
 		}) {
 			return w.metrics, errors.New("approval missing from checkpoint")
 		}
-		w.metrics.Approvals++
+
 		w.authorization = c.decision
 		opts := []agent_v2.ResumeOption{agent_v2.WithResumeSession(sess)}
 		if c.decision == "cancel" {
@@ -416,9 +429,16 @@ func runOrchestrationTrial(t *testing.T, c incidentCase, strategy string, llm mo
 		} else {
 			opts = append(opts, agent_v2.WithResumeUserInputs(map[string]*schema.Message{qs[0].InterruptID: schema.UserMessage(c.decision)}))
 		}
+		w.metrics.WaitMS = float64(time.Since(waitStart)) / float64(time.Millisecond)
+		w.metrics.Pending = 0
 		before := w.metrics
 		resumed, resumeErr := ag.Resume(ctx, sess.RunID, opts...)
 		if resumeErr != nil {
+			if intr, ok := compose_v2.IsInterrupt(resumeErr); ok {
+				w.metrics.Pending = len(intr.AllQueries())
+				w.metrics.Approvals += w.metrics.Pending
+				waitStart = time.Now()
+			}
 			return w.metrics, resumeErr
 		}
 		final := agent_v2.FinalMessage(resumed)
@@ -533,6 +553,7 @@ func TestOrchestrationComparison(t *testing.T) {
 		for _, strategy := range []string{"single", "fixed", "delegated"} {
 			t.Run(c.name+"/"+strategy, func(t *testing.T) {
 				got, err := runOrchestrationTrial(t, c, strategy, evidenceModel{})
+				defer logComparison(t, "orchestration/mock/"+strategy, c.name, got.tokenMetrics, got.ElapsedMS, got.Approvals, got.Pending, got.WaitMS, err)
 				if err != nil {
 					t.Fatal(err)
 				}

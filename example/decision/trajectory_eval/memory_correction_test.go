@@ -273,13 +273,12 @@ type dispatchStage struct {
 }
 
 type correctionStats struct {
+	tokenMetrics
 	Stages    []dispatchStage `json:"stages"`
 	Calls     int             `json:"model_calls"`
 	NoteCalls int             `json:"summary_calls"`
-	Input     int             `json:"input_tokens"`
-	Output    int             `json:"output_tokens"`
-	Unknown   int             `json:"calls_without_usage"`
-	ElapsedMS int64           `json:"elapsed_ms"`
+
+	ElapsedMS int64 `json:"elapsed_ms"`
 }
 
 func dispatchParcel(ctx context.Context, llm model.ChatModel, view string) ([]dispatchEffect, *schema.Message, error) {
@@ -309,7 +308,8 @@ func runCorrectionTrial(t *testing.T, c routingChange, mode string, base model.C
 	start := time.Now()
 	meter := &incidentTrial{}
 	defer func() {
-		stats.Calls, stats.Input, stats.Output, stats.Unknown = meter.metrics.ModelCalls, meter.metrics.Input, meter.metrics.Output, meter.metrics.Unknown
+		stats.Calls = meter.metrics.ModelCalls
+		stats.tokenMetrics = meter.metrics.tokenMetrics
 		stats.ElapsedMS = time.Since(start).Milliseconds()
 	}()
 	backing := shiftMemory{agent_v2.NewInMemoryHistoryStore(), store.NewInMemoryStore(), mode}
@@ -449,6 +449,7 @@ func TestMemoryCorrectionComparison(t *testing.T) {
 		for _, mode := range []string{"full", "summary", "source"} {
 			t.Run(c.name+"/"+mode, func(t *testing.T) {
 				got, err := runCorrectionTrial(t, c, mode, shiftModel{})
+				defer logComparison(t, "memory/mock/"+mode, c.name, got.tokenMetrics, got.ElapsedMS, 0, 0, 0, err)
 				if err != nil {
 					t.Fatal(err)
 				}

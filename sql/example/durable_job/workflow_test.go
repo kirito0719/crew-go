@@ -361,6 +361,7 @@ func (s *pausedLookup) lookup(ctx context.Context, id string) (*externalJob, err
 // 在下游查到“尚无作业”与首次派发之间，让另一执行者提交取消。
 func TestDurableJob_CancellationDuringLookup(t *testing.T) {
 	a, b, provider := fixture(t)
+	obs := observeOrder(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
 	if err := a.create(ctx, "stop", "release", time.Now().Add(time.Hour)); err != nil {
@@ -389,6 +390,7 @@ func TestDurableJob_CancellationDuringLookup(t *testing.T) {
 		t.Fatalf("取消工单状态错误: %+v %v", j, err)
 	}
 	assertBuildCount(t, provider.db, 0)
+	obs.trial.State = "terminal"
 }
 
 func TestDurableJob_DriveCommitsCompletedReceipt(t *testing.T) {

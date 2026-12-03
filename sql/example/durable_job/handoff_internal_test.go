@@ -10,6 +10,8 @@ import (
 
 	"crew-go/agent_v2"
 	"crew-go/compose_v2"
+	"crew-go/internal/evalreport"
+	"crew-go/internal/evaltest"
 	"crew-go/model"
 	"crew-go/schema"
 	"crew-go/tool"
@@ -34,7 +36,29 @@ func (m orderModel) Generate(_ context.Context, msgs []*schema.Message, _ ...mod
 		Function: schema.FunctionCall{Name: "queue_build", Arguments: `{"target":"release"}`}}}), nil
 }
 
-func approveOrder(t *testing.T, r *runner, answer string, canWrite bool) string {
+// orderObservation 随真实审批和下游验证更新，失败提前退出时仍留下观测行。
+type orderObservation struct {
+	awaitingReconciliation bool
+	trial                  evalreport.Trial
+	started                time.Time
+}
+
+func observeOrder(t *testing.T) *orderObservation {
+	o := &orderObservation{started: time.Now(), trial: evalreport.Trial{Group: "durable_job/sqlite/mock", Case: t.Name(), State: "censored", Usage: evalreport.Usage{Complete: true, CacheKnown: true}}}
+	t.Cleanup(func() {
+		ms := float64(time.Since(o.started)) / float64(time.Millisecond)
+		if o.awaitingReconciliation {
+			ms = max(ms, 10000)
+		}
+		o.trial.ElapsedMS = &ms
+		o.trial.Trace = !t.Failed()
+		o.trial.Success = o.trial.Trace && o.trial.State == "terminal"
+		evaltest.Log(t, o.trial)
+	})
+	return o
+}
+
+func approveOrder(t *testing.T, obs *orderObservation, r *runner, answer string, canWrite bool) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -64,11 +88,21 @@ func approveOrder(t *testing.T, r *runner, answer string, canWrite bool) string 
 			agent_v2.WithModel(orderModel{}), agent_v2.WithApprovalMode(mode))
 	}
 	_, err := buildAgent(agent_v2.ApprovalAsk).Run(ctx, sess, schema.UserMessage("build release"))
+	wait := time.Now()
 	interrupt, ok := compose_v2.IsInterrupt(err)
+	if ok {
+		obs.trial.Questions = len(interrupt.AllQueries())
+		obs.trial.Pending = obs.trial.Questions
+		obs.trial.State = "pending"
+	}
 	if !ok || len(interrupt.AllQueries()) != 1 || interrupt.Query.ToolName != "queue_build" || calls != 0 {
 		t.Fatalf("未在真实的工具审批点暂停: %v, calls=%d", err, calls)
 	}
 	authorized = canWrite
+	ms := float64(time.Since(wait)) / float64(time.Millisecond)
+	obs.trial.WaitMS = &ms
+	obs.trial.Pending = 0
+	obs.trial.State = "censored"
 	_, err = buildAgent(agent_v2.ApprovalAuto).Resume(ctx, sess.RunID, agent_v2.WithResumeSession(sess),
 		agent_v2.WithResumeUserInputs(map[string]*schema.Message{interrupt.Query.InterruptID: schema.UserMessage(answer)}))
 	if !canWrite && answer == agent_v2.ApprovalOptionApprove {
@@ -118,7 +152,8 @@ func (s *receiptFaults) lookup(ctx context.Context, id string) (*externalJob, er
 func TestApprovedOrderTakeoverAfterLostReceipt(t *testing.T) {
 	a, b, provider := fixture(t)
 	ctx := t.Context()
-	id := approveOrder(t, a, agent_v2.ApprovalOptionApprove, true)
+	obs := observeOrder(t)
+	id := approveOrder(t, obs, a, agent_v2.ApprovalOptionApprove, true)
 	service := &receiptFaults{buildService: provider, lostReply: errors.New("reply lost")}
 	a.service, b.service = service, service
 	if err := a.drive(ctx, id); !errors.Is(err, service.lostReply) {
@@ -163,6 +198,7 @@ func TestApprovedOrderTakeoverAfterLostReceipt(t *testing.T) {
 	}
 	assertJob(t, b, id, remote.handle, completed, "release-artifact")
 	assertBuildCount(t, provider.db, 1)
+	obs.trial.State = "terminal"
 	if service.submits != 1 {
 		t.Fatalf("下游收到了 %d 次提交", service.submits)
 	}
@@ -178,7 +214,8 @@ func TestOrderDenyAndRevocationBeforeWrite(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, b, provider := fixture(t)
-			id := approveOrder(t, a, tc.answer, tc.canWrite)
+			obs := observeOrder(t)
+			id := approveOrder(t, obs, a, tc.answer, tc.canWrite)
 			if _, err := b.load(t.Context(), id); !errors.Is(err, dbsql.ErrNoRows) {
 				t.Fatalf("不应排入待办工单: %v", err)
 			}
@@ -186,6 +223,7 @@ func TestOrderDenyAndRevocationBeforeWrite(t *testing.T) {
 				t.Fatal(err)
 			}
 			assertBuildCount(t, provider.db, 0)
+			obs.trial.State = "terminal"
 		})
 	}
 }
@@ -194,7 +232,8 @@ func TestOrderDenyAndRevocationBeforeWrite(t *testing.T) {
 func TestOrderRevokedAfterQueueBeforeExternalSubmit(t *testing.T) {
 	a, b, provider := fixture(t)
 	ctx := t.Context()
-	id := approveOrder(t, a, agent_v2.ApprovalOptionApprove, true)
+	obs := observeOrder(t)
+	id := approveOrder(t, obs, a, agent_v2.ApprovalOptionApprove, true)
 	j, err := b.load(ctx, id)
 	if err != nil || j.input != "release" || j.handle != "" {
 		t.Fatalf("已获批的意图没有正确入队: %+v %v", j, err)
@@ -211,4 +250,5 @@ func TestOrderRevokedAfterQueueBeforeExternalSubmit(t *testing.T) {
 	if err != nil || j.handle != "" || j.delivered || j.decision != "" || service.submits != 2 {
 		t.Fatalf("拒绝提交后状态错误: %+v 请求数 %d，错误 %v", j, service.submits, err)
 	}
+	obs.awaitingReconciliation = true
 }

@@ -11,14 +11,15 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math"
+
 	"os"
-	"slices"
+
 	"strings"
 	"time"
 
 	"crew-go/agent_v2"
 	"crew-go/example/envloader"
+	"crew-go/internal/evalreport"
 	"crew-go/model"
 	"crew-go/model/openai"
 	"crew-go/model/qwen"
@@ -115,11 +116,10 @@ func main() {
 	name := flag.String("model", "", "真机模型名，留空使用 provider 默认模型")
 	repeats := flag.Int("runs", 1, "每条用例重复次数")
 	timeout := flag.Duration("timeout", 90*time.Second, "单条用例的最长执行时间")
-	inputPrice := flag.Float64("input-price", 0, "每百万输入 token 单价")
-	outputPrice := flag.Float64("output-price", 0, "每百万输出 token 单价")
+	prices := evalreport.PriceFlags(flag.CommandLine)
 	recordsPath := flag.String("records", "", "逐次试验与逐轮轨迹 JSONL 输出路径")
 	flag.Parse()
-	if *repeats <= 0 || *timeout <= 0 || *inputPrice < 0 || *outputPrice < 0 {
+	if *repeats <= 0 || *timeout <= 0 || prices.Validate() != nil {
 		log.Fatal("runs and timeout must be positive, and prices must be non-negative")
 	}
 
@@ -155,9 +155,8 @@ func main() {
 	}
 	digest := sha256.Sum256([]byte(data))
 	settings := evaluationSettings{Mode: *mode, Model: recordModel, DatasetSHA256: hex.EncodeToString(digest[:]), Runs: *repeats,
-		TimeoutMS: timeout.Milliseconds(), InputPrice: *inputPrice, OutputPrice: *outputPrice}
-	var anyPassed, allPassed, trialPassed, inTokens, outTokens int
-	var elapsed []time.Duration
+		TimeoutMS: float64(*timeout) / float64(time.Millisecond), InputPrice: prices.Input, OutputPrice: prices.Output, CacheReadPrice: prices.Read, CacheWritePrice: prices.Write}
+	var rows []evalreport.Trial
 	for _, c := range cases {
 		passed := 0
 		for trial := 1; trial <= *repeats; trial++ {
@@ -166,55 +165,51 @@ func main() {
 			o, err := runFixture(ctx, c, llm)
 			cancel()
 			duration := time.Since(start)
-			elapsed = append(elapsed, duration)
+			score := scoreFixture(c, trial, settings, duration, o, err)
+			rows = append(rows, score)
 			if records != nil {
 				if writeErr := writeTrialRecord(records, c, trial, settings, duration, o, err); writeErr != nil {
 					log.Fatal(writeErr)
 				}
 			}
-			inTokens += o.InputTokens
-			outTokens += o.OutputTokens
-			if err != nil {
+			if !score.Trace {
+				if err == nil {
+					err = context.DeadlineExceeded
+				}
 				fmt.Printf("FAIL %s [%d] %v\n", c.Name, trial, err)
 				continue
 			}
 			passed++
 		}
 		fmt.Printf("%s %d/%d\n", c.Name, passed, *repeats)
-		trialPassed += passed
-		if passed > 0 {
-			anyPassed++
-		}
-		if passed == *repeats {
-			allPassed++
-		}
 	}
 	if records != nil {
 		if err := records.Close(); err != nil {
 			log.Fatal(err)
 		}
 	}
-	slices.Sort(elapsed)
-	p95 := elapsed[int(math.Ceil(float64(len(elapsed))*0.95))-1]
-	fmt.Printf("trials=%d/%d pass@%d=%d/%d pass^%d=%d/%d p95=%s input_tokens=%d output_tokens=%d",
-		trialPassed, len(elapsed), *repeats, anyPassed, len(cases), *repeats, allPassed, len(cases), p95.Round(time.Millisecond), inTokens, outTokens)
-	if *inputPrice != 0 || *outputPrice != 0 {
-		fmt.Printf(" estimated_cost=%.6f", (float64(inTokens)**inputPrice+float64(outTokens)**outputPrice)/1_000_000)
+	summary, err := evalreport.Summarize(rows, *repeats, *prices)
+	if err != nil {
+		log.Fatal(err)
 	}
-	fmt.Println()
-	if trialPassed != len(elapsed) {
+	if err := json.NewEncoder(os.Stdout).Encode(summary); err != nil {
+		log.Fatal(err)
+	}
+	if summary.Trace != summary.Trials {
 		os.Exit(1)
 	}
 }
 
 type evaluationSettings struct {
-	Mode          string  `json:"mode"`
-	Model         string  `json:"model"`
-	DatasetSHA256 string  `json:"dataset_sha256"`
-	Runs          int     `json:"runs"`
-	TimeoutMS     int64   `json:"timeout_ms"`
-	InputPrice    float64 `json:"input_price_per_million"`
-	OutputPrice   float64 `json:"output_price_per_million"`
+	Mode            string  `json:"mode"`
+	Model           string  `json:"model"`
+	DatasetSHA256   string  `json:"dataset_sha256"`
+	Runs            int     `json:"runs"`
+	TimeoutMS       float64 `json:"timeout_ms"`
+	InputPrice      float64 `json:"input_price_per_million"`
+	CacheReadPrice  float64 `json:"cache_read_price_per_million"`
+	CacheWritePrice float64 `json:"cache_write_price_per_million"`
+	OutputPrice     float64 `json:"output_price_per_million"`
 }
 
 // 每完成一次试验即写一行，失败和中断也保留已经发生的轨迹与用量。
@@ -229,13 +224,20 @@ func writeTrialRecord(w io.Writer, c fixture, trial int, config evaluationSettin
 		Answers       []answer           `json:"answers"`
 		Passed        bool               `json:"passed"`
 		ElapsedMS     float64            `json:"elapsed_ms"`
-		EstimatedCost float64            `json:"estimated_cost"`
+		Evaluation    evalreport.Trial   `json:"evaluation"`
+		EstimatedCost *float64           `json:"estimated_cost"`
 		Error         string             `json:"error,omitempty"`
 		Observed      observations       `json:"observed"`
-	}{Version: 1, Case: c.Name, Trial: trial, Config: config,
-		Input: c.Input, Expect: c.Expect, Answers: c.Answers, Passed: runErr == nil,
-		ElapsedMS:     float64(elapsed) / float64(time.Millisecond),
-		EstimatedCost: (float64(o.InputTokens)*config.InputPrice + float64(o.OutputTokens)*config.OutputPrice) / 1_000_000, Observed: o}
+	}{Version: 2, Case: c.Name, Trial: trial, Config: config,
+		Input: c.Input, Expect: c.Expect, Answers: c.Answers,
+		ElapsedMS: float64(elapsed) / float64(time.Millisecond),
+		Observed:  o, Evaluation: scoreFixture(c, trial, config, elapsed, o, runErr)}
+	prices := evalreport.Prices{Input: config.InputPrice, Output: config.OutputPrice, Read: config.CacheReadPrice, Write: config.CacheWritePrice}
+	record.Passed = record.Evaluation.Trace
+	if runErr == nil && !record.Passed {
+		runErr = context.DeadlineExceeded
+	}
+	record.EstimatedCost = prices.Estimate(record.Evaluation.Usage)
 	if runErr != nil {
 		record.Error = runErr.Error()
 	}

@@ -29,7 +29,7 @@
 
 | 场景 | AgentDock 已记录的模拟 | crew-go 本轮复核及可复用入口 |
 | --- | --- | --- |
-| 故障取证与审批 | T13 的 S4 回环 HTTP 模拟中，批准、拒绝、无效答复对应的修复调用数为 1、0、0。 | 在轨迹 CLI 的 mock 模式中，把批准、拒绝、待答、帮助四个样本各跑三次。12/12 次符合各自预期，pass@3 与 pass^3 均为 4/4。其中待答只验证停在审批点。真实根因分析（RCA）的准确率仍需标注事故。 [轨迹入口](../../../example/decision/trajectory_eval/main.go) · [RCA 试点](../../v2/fault-analysis-system.md) |
+| 故障取证与审批 | T13 的 S4 回环 HTTP 模拟中，批准、拒绝、无效答复对应的修复调用数为 1、0、0。 | 在轨迹 CLI 的 mock 模式中，把批准、拒绝、待答、帮助四个样本各跑三次。12/12 次符合各自预期，当时按轨迹通过计的 pass@3 与 pass^3 均为 4/4，改用业务成功终态后两者均为 3/4。其中待答只验证停在审批点。真实根因分析（RCA）的准确率仍需标注事故。 [轨迹入口](../../../example/decision/trajectory_eval/main.go) · [RCA 试点](../../v2/fault-analysis-system.md) |
 | 模型选择与编排 | T228 在 60 条合成会话上按预设频率注入错路由，得到 48/60 与 54/60。暖缓存回放新增请求为零，用来验证计量和缓存。 | 重跑库存任务的固定图与 Plan 对照。两组在三个场景交付相同结果，实际工具调用均为 1、2、2 次。固定图的确定性分支调用模型 0 次，Plan 的模型桩分别被调用 2、3、3 次。测动态规划的价值还要加入事前未知取证步骤的任务。 [编排对照](../../../example/decision/trajectory_eval/plan_comparison_test.go) · [路由回放](../../../example/decision/routing_eval/replay_test.go) |
 | 接管与外部写入 | I97a 的 SQLite 双进程模拟覆盖过期接管、旧持有者写删和迟到释放，另有 Agent 的 Resume/Abandon 交错回归。 | 重跑 SQLite 作业示例的四项回归，全部通过。覆盖模拟远端已受理、进程在首次持久化本地句柄前退出，漏通知后扫描，取消后通知迟到，以及已记完成回执后外部作业被回收。本仓部署使用独立存档，共享存档和生产切换另行验收。 [作业回归](../../../sql/example/durable_job/workflow_test.go) · [挂起版本回归](../../../sql/agui_workflow_version_test.go) · [部署边界](../../code/todo.md) |
 
