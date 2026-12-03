@@ -60,6 +60,16 @@ go test -count=1 -race -tags=integration -run '(_Mock$|^TestAdv_Transport|^Test(
 
 跨会话记忆纠错用 `-run '^TestAdv_MemoryCorrectionComparison$'`。每条 `memory_result` 收录已经执行到的阶段及其实际派件、来源判分和整次用量，其中包含生成普通摘要的调用。完整试验覆盖四个阶段。[记忆纠错对照](../../example/decision/trajectory_eval/memory-correction-results.md)
 
+### A07 四轮 thinking 回放
+
+`TestSmoke_ThinkingReplay` 用同一会话的四次 BasicAgent Run 连续计算。前三轮开启 thinking，第四轮关闭。客户端在发送每次流式请求前，逐条核对历史里的用户输入、助手答复和原始 `reasoning_content`，并检查所选服务的开关字段。四次终答应依次为 9、18、13、39。运行日志只记录模型名称、开关和终答。[验收入口](../../example/model/thinking_smoke/replay_test.go)
+
+```bash
+CREW_TEST_PROVIDER=onepaas go test -count=1 -tags=integration -v -run '^TestSmoke_ThinkingReplay$' ./example/model/thinking_smoke
+```
+
+OnePaaS 选择支持 `enable_thinking` 的 Qwen 模型。百炼直连用 `CREW_TEST_PROVIDER=qwen`，DeepSeek 官方使用 `CREW_TEST_PROVIDER=deepseek`。同目录的 `TestAdv_ThinkingReplayFixture` 用本地 TLS 服务走同一个入口，另有缺失推理历史和错误开关的反例。两者随 `make test-all` 运行。
+
 ### 千问默认用例的模型候选
 
 使用千问默认服务的测试和示例通过候选列表选模型，带日期的固定快照在前、滚动别名兜底。

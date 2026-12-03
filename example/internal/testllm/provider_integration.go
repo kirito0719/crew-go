@@ -19,7 +19,7 @@ func Provider(t *testing.T) string {
 		if os.Getenv("DEEPSEEK_API_KEY") != "" {
 			return "deepseek"
 		}
-		t.Skip("未选择真实服务，可设置 CREW_TEST_PROVIDER=openai 或 onepaas，或提供 QWEN_API_KEY / DEEPSEEK_API_KEY")
+		t.Skip("未选择真实服务，请设置本用例支持的 CREW_TEST_PROVIDER，或提供 QWEN_API_KEY / DEEPSEEK_API_KEY")
 	}
 	if err := CheckProvider(provider); err != nil {
 		t.Fatal(err)

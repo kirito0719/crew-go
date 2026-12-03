@@ -43,9 +43,8 @@ func CheckProvider(provider string) error {
 	return nil
 }
 
-// liveHTTPOption 沿用默认客户端的连接池、超时、cookie 与重定向策略，仅补充握手错误上下文。
-func liveHTTPOption() openai.ClientOption {
-	c := http.DefaultClient
+// liveHTTPOption 沿用传入客户端的连接池、超时、cookie 与重定向策略，仅补充握手错误上下文。
+func liveHTTPOption(c *http.Client) openai.ClientOption {
 	base := c.Transport
 	if base == nil {
 		base = http.DefaultTransport
@@ -55,13 +54,21 @@ func liveHTTPOption() openai.ClientOption {
 
 // New 创建指定服务的客户端。maxOutput 为正时限制对照实验的单次输出。
 func New(provider string, maxOutput int) model.ChatModel {
+	return NewWithHTTPClient(provider, maxOutput, http.DefaultClient)
+}
+
+// NewWithHTTPClient 供冒烟测试在请求发送时核对协议字段，client 为 nil 时使用默认客户端。
+func NewWithHTTPClient(provider string, maxOutput int, client *http.Client) model.ChatModel {
+	if client == nil {
+		client = http.DefaultClient
+	}
 	switch provider {
 	case "openai":
 		name := os.Getenv("OPENAI_SMOKE_MODEL")
 		if name == "" {
 			name = "gpt-5.4-mini"
 		}
-		opts := []openai.ClientOption{liveHTTPOption()}
+		opts := []openai.ClientOption{liveHTTPOption(client)}
 		if maxOutput > 0 {
 			opts = append(opts, openai.WithExtraBody(map[string]any{"max_completion_tokens": maxOutput}))
 		}
@@ -71,13 +78,13 @@ func New(provider string, maxOutput int) model.ChatModel {
 		if maxOutput > 0 {
 			extra["max_tokens"] = maxOutput
 		}
-		return openai.NewCompatible(openai.Preset{System: "onepaas", BaseURL: strings.TrimRight(os.Getenv("PAAS_BASE_URL"), "/"), DefaultModel: "qwen3.8-max", ExtraBody: extra}, os.Getenv("PAAS_API_KEY"), os.Getenv("PAAS_MODEL"), liveHTTPOption())
+		return openai.NewCompatible(openai.Preset{System: "onepaas", BaseURL: strings.TrimRight(os.Getenv("PAAS_BASE_URL"), "/"), DefaultModel: "qwen3.8-max", ExtraBody: extra}, os.Getenv("PAAS_API_KEY"), os.Getenv("PAAS_MODEL"), liveHTTPOption(client))
 	case "deepseek":
-		return deepseek.NewClient(os.Getenv("DEEPSEEK_API_KEY"), "")
+		return deepseek.NewClient(os.Getenv("DEEPSEEK_API_KEY"), "", openai.WithHTTPClient(client))
 	case "qwen":
 		models := make([]model.ChatModel, 0, len(qwen.TestModelCandidates))
 		for _, name := range qwen.TestModelCandidates {
-			models = append(models, qwen.NewTestClient(name))
+			models = append(models, qwen.NewTestClient(name, openai.WithHTTPClient(client)))
 		}
 		return fallback.New(models)
 	default:
