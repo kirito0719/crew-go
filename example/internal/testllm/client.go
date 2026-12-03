@@ -1,14 +1,12 @@
-//go:build integration
-
-// Package testllm 为教学和编排对照实验选择真实模型服务。
+// Package testllm 为教学、冒烟和编排对照实验选择真实模型服务。
 package testllm
 
 import (
+	"fmt"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
-	"testing"
 
 	"crew-go/fallback"
 	"crew-go/model"
@@ -17,31 +15,23 @@ import (
 	"crew-go/model/qwen"
 )
 
-// Provider 检查显式指定的服务。自动选择保留教学用例原有的千问、DeepSeek 顺序。
-func Provider(t *testing.T) string {
-	t.Helper()
-	provider := strings.TrimSpace(os.Getenv("CREW_TEST_PROVIDER"))
-	if provider == "" {
-		if os.Getenv("QWEN_API_KEY") != "" {
-			return "qwen"
-		}
-		if os.Getenv("DEEPSEEK_API_KEY") != "" {
-			return "deepseek"
-		}
-		t.Skip("未选择真实服务，可设置 CREW_TEST_PROVIDER=openai 或 onepaas，或提供 QWEN_API_KEY / DEEPSEEK_API_KEY")
-	}
+// CheckProvider 在发起真模型测试前核对服务名称和所需配置。
+func CheckProvider(provider string) error {
 	keys := map[string]string{"openai": "OPENAI_API_KEY", "onepaas": "PAAS_API_KEY", "qwen": "QWEN_API_KEY", "deepseek": "DEEPSEEK_API_KEY"}
 	key, ok := keys[provider]
-	if !ok || os.Getenv(key) == "" {
-		t.Fatalf("真实服务 %q 未识别或缺少 %s", provider, key)
+	if !ok {
+		return fmt.Errorf("未知的真实服务 %q", provider)
+	}
+	if os.Getenv(key) == "" {
+		return fmt.Errorf("真实服务 %q 缺少 %s", provider, key)
 	}
 	if provider == "onepaas" {
 		u, err := url.Parse(os.Getenv("PAAS_BASE_URL"))
 		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
-			t.Fatal("OnePaaS 需要配置 HTTPS 的 PAAS_BASE_URL")
+			return fmt.Errorf("OnePaaS 需要配置 HTTPS 的 PAAS_BASE_URL")
 		}
 	}
-	return provider
+	return nil
 }
 
 // liveHTTPOption 沿用默认客户端的连接池、超时、cookie 与重定向策略，仅补充握手错误上下文。

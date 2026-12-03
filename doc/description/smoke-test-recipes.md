@@ -121,12 +121,15 @@ go run ./example/orchestration/nested_smoke
 go run ./example/a2a/hitl_smoke
 # 预期尾行: "=== A2A HITL 冒烟全 PASS（Task 状态机 / input-required 默认 / taskID 续跑 / 流式 / WithHumanGate HITL 闭环）==="
 
-# 3b. a2a_llm_smoke（~1-2 分钟，真 qwen——项目根 .env 需 QWEN_API_KEY）
+# 3b. A2A 真模型冒烟，默认使用 QWEN_API_KEY 和 Qwen 候选模型
 go run ./example/a2a/llm_smoke
-# 三部: Part1 全互通环（server 适配+注册+发现+qwen tool-calling）
-#       Part2 真 LLM 流式（裸 a2aclient 数 wire 上 TaskArtifactUpdateEvent ≥1）
-#       Part3 server 侧 HITL（qwen ask_user → input-required → 客户端 humanGate 中断 → Resume）
-# 预期尾行: "=== A2A 真 LLM 冒烟全 PASS（全互通环 + 流式 artifact + server 侧 HITL，全部真 qwen）==="
+# 也可通过独立配置选择模型服务
+CREW_TEST_PROVIDER=openai go run ./example/a2a/llm_smoke
+CREW_TEST_PROVIDER=onepaas go run ./example/a2a/llm_smoke
+# Part 1 检查注册发现、工具成功回执和最终答复实际交付的 HELLO A2A!!!
+# Part 2 检查流式事件、完成终态和按 artifact ID 撤回或替换后的正文
+# Part 3 检查 ask_user、客户端挂起、按原问题补答和最终答复
+# 默认服务的成功尾行包含「A2A 真 LLM 冒烟全 PASS（qwen，全互通环 + 流式 artifact + server 侧 HITL）」
 
 # 3c.（可选）a2a_smoke——基础 Message 路径，需手动起 a2a-go 官方 helloworld server
 #     cd <你的 a2a-go checkout> && go run ./examples/helloworld/server/jsonrpc -port 19090 &
@@ -261,7 +264,7 @@ go run ./example/harness/approval_smoke
 改 skill action（`skill/action.go` / `skillbox.go` RunSkillAction / `agent_v2/skill_action_tool.go` run_skill_action 注册）→ 跑 §6 skill_action_smoke（真 qwen，非 CI）验 LLM→run_skill_action→go-func→回灌整链。
 改 `agent_v2` 工具审批层（`approval.go` checkToolApproval / `basic_agent.go` makeToolsFn 审批 gate）→ 跑 §7 approval_smoke（真 qwen，非 CI）验审批中断 + approve 执行 / deny 拦截。
 改 `decision/`（请求校验、响应解析，或 `jev` / `bailian` 某一家的接入）→ 跑 §9 decision client_smoke，两家各一次（真服务端，非 CI）。
-注意：上句"CI 友好"指上表 nested_smoke + plan_chat_web；a2a 冒烟里 **3a 无外部依赖可进 CI，3b 需 QWEN_API_KEY 不适合免 key CI**。
+注意：上句"CI 友好"指上表 nested_smoke + plan_chat_web；a2a 冒烟里 **3a 无外部依赖可进 CI，3b 需所选模型服务的凭据，配置见[测试规约](testing-conventions.md#使用-openai-和-onepaas-跑真模型用例)**。
 
 CI 友好——两个 binary 都不依赖外部 LLM API，可纳入 PR 必跑。
 

@@ -33,7 +33,7 @@ CREW_SQL_MYSQL_DSN='crew_test:crew_test@tcp(127.0.0.1:3306)/crew_test?parseTime=
 
 ### 使用 OpenAI 和 OnePaaS 跑真模型用例
 
-教学用例和三种编排的对照实验支持显式选择服务。OpenAI 使用官方 Chat Completions API，读取 `OPENAI_API_KEY`，模型由 `OPENAI_SMOKE_MODEL` 指定，默认 `gpt-5.4-mini`。OnePaaS 读取独立的 `PAAS_API_KEY` 和 HTTPS 地址 `PAAS_BASE_URL`（到 API 版本前缀），模型由 `PAAS_MODEL` 指定，默认 `qwen3.8-max`。显式选定服务后，缺少配置会使测试失败。[客户端配置](../../example/internal/testllm/client.go)
+教学用例、编排对照实验和 A2A 真模型冒烟支持显式选择服务。OpenAI 使用官方 Chat Completions API，读取 `OPENAI_API_KEY`，模型由 `OPENAI_SMOKE_MODEL` 指定，默认 `gpt-5.4-mini`。OnePaaS 读取独立的 `PAAS_API_KEY` 和 HTTPS 地址 `PAAS_BASE_URL`（到 API 版本前缀），模型由 `PAAS_MODEL` 指定，默认 `qwen3.8-max`。显式选定服务后，缺少配置会使测试失败。[客户端配置](../../example/internal/testllm/client.go)
 
 从仓库根目录运行下面两条命令，可分别看到两个服务的结果。`-count=1` 禁用 Go 测试结果缓存。每个服务内，编排对照的三组使用相同模型和相同的单次试验预算。教学包也包含名称带 `Mock` 的独立回归。
 
