@@ -230,7 +230,7 @@ func (a *evidenceAccess) verify(c retrievalCase, msg *schema.Message) error {
 	return nil
 }
 
-func runRetrievalTrial(t *testing.T, c retrievalCase, mode string, llm model.ChatModel) (retrievalStats, error) {
+func runRetrievalTrial(t *testing.T, c retrievalCase, mode string, llm model.ChatModel) (stats retrievalStats, resultErr error) {
 	t.Helper()
 	w := &incidentTrial{fixture: c.incident}
 	list, _ := w.evidenceTools()
@@ -238,8 +238,9 @@ func runRetrievalTrial(t *testing.T, c retrievalCase, mode string, llm model.Cha
 	a := newEvidenceAccess(c)
 	start := time.Now()
 
-	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), comparisonTimeout)
 	defer cancel()
+	defer func() { stats.ElapsedMS, resultErr = finishComparison(ctx, start, resultErr) }()
 	in, out := compose_v2.LastValue[string]("request"), compose_v2.LastValue[string]("answer")
 	records := compose_v2.LastValue[string]("records")
 	b := compose_v2.NewBuilder().WithName("fixed_rca")
@@ -282,10 +283,9 @@ func runRetrievalTrial(t *testing.T, c retrievalCase, mode string, llm model.Cha
 	if err == nil {
 		err = a.verify(c, agent_v2.FinalMessage(events))
 	}
-	stats := a.stats
+	stats = a.stats
 	stats.ModelCalls = w.metrics.ModelCalls
 	stats.tokenMetrics = w.metrics.tokenMetrics
-	stats.ElapsedMS = time.Since(start).Milliseconds()
 	return stats, err
 }
 

@@ -18,19 +18,23 @@ import (
 	"crew-go/internal/evalreport"
 )
 
-// archivedRow 只用于导入先前的实验记录；旧数据缺少缓存拆分和人工等待测量。
+// archivedRow 从实验原始记录导入可核实的用量和账单，旧记录可能缺少缓存拆分。
 type archivedRow struct {
-	Stages   json.RawMessage `json:"stages"`
-	Reads    *int            `json:"read_requests"`
-	Provider string          `json:"provider"`
-	Model    string          `json:"model"`
-	Case     string          `json:"case"`
-	Mode     string          `json:"mode"`
-	Outcome  string          `json:"outcome"`
-	Input    *int            `json:"input_tokens"`
-	Output   *int            `json:"output_tokens"`
-	Unknown  *int            `json:"calls_without_usage"`
-	Elapsed  *float64        `json:"elapsed_ms"`
+	Stages       json.RawMessage `json:"stages"`
+	Reads        *int            `json:"read_requests"`
+	Provider     string          `json:"provider"`
+	Model        string          `json:"model"`
+	Case         string          `json:"case"`
+	Mode         string          `json:"mode"`
+	Outcome      string          `json:"outcome"`
+	Input        *int            `json:"input_tokens"`
+	Output       *int            `json:"output_tokens"`
+	Unknown      *int            `json:"calls_without_usage"`
+	Elapsed      *float64        `json:"elapsed_ms"`
+	Billed       *float64        `json:"billed_cost"`
+	CacheRead    *int            `json:"cache_read_tokens"`
+	CacheWrite   *int            `json:"cache_write_tokens"`
+	MissingSplit bool            `json:"missing_cache_split"`
 }
 
 func decode(row json.RawMessage, format string, counts map[[2]string]int) (evalreport.Trial, error) {
@@ -85,18 +89,27 @@ func decode(row json.RawMessage, format string, counts map[[2]string]int) (evalr
 	counts[key]++
 	r.Run = counts[key]
 	r.ElapsedMS = a.Elapsed
+	r.Billed = a.Billed
 	r.State = "terminal"
 	switch a.Outcome {
 	case "passed":
 		r.Success = true
 		r.Trace = true
 	case "failed", "provider_error":
-	case "timeout":
+	case "timeout", "cancelled":
 		r.State = "censored"
 	default:
 		return r, fmt.Errorf("unknown outcome %q", a.Outcome)
 	}
 	r.Usage = evalreport.Usage{Input: *a.Input, Output: *a.Output, Complete: *a.Unknown == 0}
+	if a.CacheRead != nil {
+		r.Usage.Read = *a.CacheRead
+	}
+	if a.CacheWrite != nil {
+		r.Usage.Write = *a.CacheWrite
+	}
+	r.Usage.CacheKnown = r.Usage.Complete && !a.MissingSplit && a.CacheRead != nil && a.CacheWrite != nil &&
+		evalreport.HasCacheSplit(r.Usage.Input, r.Usage.Read, r.Usage.Write)
 	return r, nil
 }
 

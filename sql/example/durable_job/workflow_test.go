@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	dbsql "database/sql"
+	"errors"
 	"net/http"
 	"path/filepath"
 	"sync"
@@ -502,4 +503,83 @@ func TestDurableJob_ReceiptBoundDuringCallbackLookup(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertJob(t, b, "reused", replacement, completed, "new-artifact")
+}
+
+// delayedSubmission 保存已离开宿主的请求，模拟调用方超时后下游才处理该请求。
+type delayedSubmission struct {
+	buildService
+	id, input string
+}
+
+func (s *delayedSubmission) submit(_ context.Context, id, input string) (string, error) {
+	s.id, s.input = id, input
+	return "", context.DeadlineExceeded
+}
+
+func TestDurableJob_StopsLateSubmissionAfterTakeover(t *testing.T) {
+	for _, outcome := range []string{cancelled, timedOut} {
+		t.Run(outcome, func(t *testing.T) {
+			a, b, provider := fixture(t)
+			ctx := t.Context()
+			deadline := time.Now().Add(time.Hour)
+			if err := a.create(ctx, "delayed", "release", deadline); err != nil {
+				t.Fatal(err)
+			}
+			transport := &delayedSubmission{buildService: provider}
+			a.service = transport
+			if err := a.drive(ctx, "delayed"); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("应在下游受理前丢失应答，实际 %v", err)
+			}
+			if transport.id != "delayed" || transport.input != "release" {
+				t.Fatalf("错误的在途请求 id=%q input=%q", transport.id, transport.input)
+			}
+			if err := a.db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if outcome == cancelled {
+				if err := b.choose(ctx, "delayed", cancelled, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := b.reconcile(ctx, deadline); err != nil {
+				t.Fatal(err)
+			}
+			j, err := b.load(ctx, "delayed")
+			if err != nil || !j.delivered || j.decision != outcome || j.handle != "" {
+				t.Fatalf("接管者未交付原意图的终态：%+v %v", j, err)
+			}
+			if h, err := provider.submit(ctx, transport.id, transport.input); err == nil {
+				t.Fatalf("已结束的任务在下游创建了迟到作业 %q", h)
+			}
+			assertBuildCount(t, provider.db, 0)
+			if h, err := provider.submit(ctx, "sibling", transport.input); err != nil || h == "" {
+				t.Fatalf("相同输入的另一任务应正常提交：%q %v", h, err)
+			}
+			assertBuildCount(t, provider.db, 1)
+		})
+	}
+}
+
+func TestDurableJob_CancellationChecksCurrentProviderReceipt(t *testing.T) {
+	_, _, provider := fixture(t)
+	ctx := t.Context()
+	handle, err := provider.submit(ctx, "active", "release")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ input, handle string }{{"foreign", ""}, {"release", "old-handle"}} {
+		if err := provider.cancel(ctx, "active", tc.input, tc.handle); err == nil {
+			t.Fatalf("不应采用输入 %q 或句柄 %q 去取消其他作业", tc.input, tc.handle)
+		}
+	}
+	var state string
+	if err := provider.db.QueryRowContext(ctx, "SELECT state FROM builds WHERE id = 'active'").Scan(&state); err != nil || state != "queued" {
+		t.Fatalf("现有作业遭到取消：state=%q err=%v", state, err)
+	}
+	if err := provider.cancel(ctx, "active", "release", handle); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.db.QueryRowContext(ctx, "SELECT state FROM builds WHERE id = 'active'").Scan(&state); err != nil || state != cancelled {
+		t.Fatalf("原始回执应取消作业：state=%q err=%v", state, err)
+	}
 }

@@ -16,6 +16,7 @@ package tutorial_test
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -27,7 +28,9 @@ import (
 )
 
 func TestAdv_09_GraphAgent(t *testing.T) {
-	runGraphQuestion(t, newLLM(requireAPIKey(t)))
+	if err := runGraphQuestion(t, newLLM(requireAPIKey(t))); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestAdv_09_GraphAgent_Mock(t *testing.T) {
@@ -37,19 +40,32 @@ func TestAdv_09_GraphAgent_Mock(t *testing.T) {
 		}
 		return schema.AssistantMessage("ANSWER: 5")
 	}}
-	runGraphQuestion(t, llm)
+	if err := runGraphQuestion(t, llm); err != nil {
+		t.Fatal(err)
+	}
 	if llm.calls != 1 {
 		t.Fatalf("子 agent 调用了模型 %d 次", llm.calls)
 	}
 }
 
-func runGraphQuestion(t *testing.T, llm model.ChatModel) {
+func TestAdv_09_GraphAgent_WrongResult_Mock(t *testing.T) {
+	for _, wrong := range []string{"ANSWER: 15", "ANSWER: 5.1"} {
+		llm := &stubModel{reply: func(_ string, _ string, _ []*schema.Message) *schema.Message {
+			return schema.AssistantMessage(wrong)
+		}}
+		if err := runGraphQuestion(t, llm); err == nil || llm.calls != 1 {
+			t.Fatalf("错误答案 %q，模型调用 %d 次，判分错误 %v", wrong, llm.calls, err)
+		}
+	}
+}
+
+func runGraphQuestion(t *testing.T, llm model.ChatModel) error {
 	t.Helper()
 
 	// 节点内被调的真 LLM sub-agent：强制锚定输出格式
 	answerer := agent_v2.NewBasicAgent(
 		agent_v2.WithName("graph_answerer"),
-		agent_v2.WithSystemPrompt(`回答用户问题。回答必须以 "ANSWER: " 开头（大写、半角冒号、一个空格），后接最终答案，不要其它前缀。`),
+		agent_v2.WithSystemPrompt(`回答用户问题。回答必须以 "ANSWER: " 开头（大写、半角冒号、一个空格），后接计算得出的整数，不要单位或解释。`),
 		agent_v2.WithModel(llm),
 	)
 
@@ -114,12 +130,9 @@ func runGraphQuestion(t *testing.T, llm model.ChatModel) {
 	}
 	t.Logf("=== [GraphAgent 终答] ===\n%s", final.Content)
 
-	// 确定性锚 1：LLM 遵循了 prepare 节点注入的格式约束（图数据流 + sub-agent 调用真发生）
-	if !strings.HasPrefix(final.Content, "ANSWER: ") {
-		t.Errorf("终答应以 'ANSWER: ' 开头（prepare→answer 链路 + 格式约束），got %q", final.Content)
+	// 对最终交付的完整算式结果判分，避免其他整数或小数也含数字 5。
+	if strings.TrimRight(final.Content, " \t\r\n") != "ANSWER: 5" {
+		return fmt.Errorf("需要 ANSWER: 前缀和正确的整数结果，收到 %q", final.Content)
 	}
-	// 确定性锚 2：含确定性事实
-	if !strings.Contains(final.Content, "5") {
-		t.Errorf("终答应含计算结果 5，got %q", final.Content)
-	}
+	return nil
 }

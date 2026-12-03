@@ -301,6 +301,19 @@ func planJobs(opt options, conds []condition) ([]job, roles, error) {
 			return nil, roles{}, fmt.Errorf("unknown system %q", name)
 		}
 	}
+	// 与试次报告使用同一组身份字段，避免调用完付费模型才发现轮次重复。
+	type trialKey struct {
+		system, condition string
+		pass              int
+	}
+	seen := make(map[trialKey]bool, len(jobs))
+	for _, jb := range jobs {
+		key := trialKey{jb.systemName(), jb.cond.Name, jb.pass}
+		if seen[key] {
+			return nil, roles{}, fmt.Errorf("duplicate evaluation job for %q condition %q run %d", key.system, key.condition, key.pass)
+		}
+		seen[key] = true
+	}
 	return jobs, rl, nil
 }
 

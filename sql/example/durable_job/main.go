@@ -28,17 +28,27 @@ func newBuildService(ctx context.Context, db *dbsql.DB) (buildService, error) {
 		id TEXT PRIMARY KEY, input TEXT NOT NULL, handle TEXT NOT NULL,
 		state TEXT NOT NULL DEFAULT 'queued', result TEXT NOT NULL DEFAULT ''
 	)`)
+	if err != nil {
+		return buildService{}, err
+	}
+	// 单独保留取消键，使取消发生在下游入队之前时也能挡住迟到请求。
+	_, err = db.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS cancelled_build_keys (id TEXT PRIMARY KEY)")
 	return buildService{db}, err
 }
 
 func (s buildService) submit(ctx context.Context, id, input string) (string, error) {
-	_, err := s.db.ExecContext(ctx, "INSERT INTO builds (id, input, handle) VALUES (?, ?, ?) ON CONFLICT (id) DO NOTHING",
-		id, input, "build-"+rand.Text())
+	_, err := s.db.ExecContext(ctx, `INSERT INTO builds (id, input, handle)
+		SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM cancelled_build_keys WHERE id = ?)
+		ON CONFLICT (id) DO NOTHING`, id, input, "build-"+rand.Text(), id)
 	if err != nil {
 		return "", err
 	}
 	var stored, handle string
-	if err := s.db.QueryRowContext(ctx, "SELECT input, handle FROM builds WHERE id = ?", id).Scan(&stored, &handle); err != nil {
+	err = s.db.QueryRowContext(ctx, "SELECT input, handle FROM builds WHERE id = ?", id).Scan(&stored, &handle)
+	if errors.Is(err, dbsql.ErrNoRows) {
+		return "", fmt.Errorf("external build %q was not admitted", id)
+	}
+	if err != nil {
 		return "", err
 	}
 	if stored != input {
@@ -62,9 +72,28 @@ func (s buildService) lookup(ctx context.Context, id string) (*externalJob, erro
 	return &remote, nil
 }
 
-func (s buildService) cancel(ctx context.Context, handle string) error {
-	_, err := s.db.ExecContext(ctx, "UPDATE builds SET state = ? WHERE handle = ? AND state = 'queued'", cancelled, handle)
-	return err
+func (s buildService) cancel(ctx context.Context, id, input, handle string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() // 提交成功后事务已结束，其余退出路径撤销登记。
+
+	var storedInput, storedHandle string
+	err = tx.QueryRowContext(ctx, "SELECT input, handle FROM builds WHERE id = ?", id).Scan(&storedInput, &storedHandle)
+	if err != nil && !errors.Is(err, dbsql.ErrNoRows) {
+		return err
+	}
+	if err == nil && (input != storedInput || (handle != "" && handle != storedHandle)) {
+		return fmt.Errorf("external build %q: cancellation does not match stored intent", id)
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO cancelled_build_keys (id) VALUES (?) ON CONFLICT (id) DO NOTHING", id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE builds SET state = ? WHERE id = ? AND state = 'queued'", cancelled, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s buildService) complete(ctx context.Context, id, result string) error {

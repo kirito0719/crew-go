@@ -2,13 +2,11 @@
 
 ## 2026-12-03 进度
 
-**上次取得全部 15 项真模型结果的提交是 `b343e27`。** 使用 OnePaaS、关闭 Go 测试结果缓存运行 `make test-all`，59 个包通过，0 跳过。此前默认跳过的 15 个真模型用例全部通过（12 个教学用例、3 项业务对照），其中三项对照的 29 个子场景全部通过。本地模拟也覆盖了这 15 项，相关 race 检查通过。[逐项结果](../../example/decision/trajectory_eval/orchestration-results.md#2026-12-03-复核) · [复跑命令](../description/testing-conventions.md#使用-openai-和-onepaas-跑真模型用例)
+**本轮 OnePaaS 全量通过。** 审计覆盖 12 月 2–3 日的 13 个提交。修复工单迟到派发、路由缓存与评分、Graph 和 Plan 验收、超时记录及归档计费后，验证了本地回归和真模型链路。OnePaaS 运行无缓存 `make test-all`，59 条包测试结果通过，12 项教学与 3 项业务对照全部执行，0 项跳过。[审计证据](backlog-audit.md#2026-12-03-两日优化复审) · [前次基线](../../example/decision/trajectory_eval/orchestration-results.md#2026-12-03-复核)
 
 **OpenAI 官方端点仍待复验。** 15 个顶层用例均已尝试，当前出口未取得可评分答复。有些连接在发出 API 请求前发生 TLS 握手 EOF，另一些收到了 HTTP 403 `unsupported_country_region_territory`。待官方端点在受支持的出口可用后，用同一批用例复测。[握手诊断与服务端响应](../../example/decision/trajectory_eval/orchestration-results.md#2026-12-03-复核)
 
-**A05 本轮补验。** A2A 工具冒烟现核对成功回执和最终答复中的原句。已复现并修复错误工具输入、正确回执未交付却通过的情况。流式冒烟按 artifact ID 处理替换，撤回后正文为空会验收失败。通过 OnePaaS 配置接本地 TLS 模型桩，5 次模型调用跑通了服务发现与工具交付、流式正文、挂起补答三段。实际 OpenAI 请求在 TLS 握手时 EOF，当前项目环境缺少 Qwen、OnePaaS 凭据。
-
-本轮关闭缓存运行默认配置的 `make test-all`，59 条包测试结果通过，15 个可选真模型用例跳过。A02 的 Redis 旧键迁移、A03 的路由评测、A05 的 A2A 模型回归和模型传输测试均通过 race 检查，独立的 A2A HITL 冒烟通过。[A2A 回归](../../example/a2a/llm_smoke/main_test.go) · [冒烟命令](../description/smoke-test-recipes.md)
+**A05 真模型补验。** 本轮用 AgentDock 已配置的 OnePaaS 凭据运行 crew-go 的 A2A 冒烟。`qwen3.8-max` 完成远端工具调用并交付正确回执，流式输出和挂起补答也通过。百炼直连已取得服务端响应，其免费额度耗尽（HTTP 403 `AllocationQuota.FreeTierOnly`）。[两日审计与回归](backlog-audit.md#2026-12-03-两日优化复审) · [复跑命令](../description/smoke-test-recipes.md)
 
 **仓内仍有 15 项编号待办**，其中 8 项待验收、7 项待业务或环境输入。P1 为 0 项，P2 为 3 项，P3 为 12 项。当前优先推进以下三项，完整条件见 [P2 清单](#p2--业务回归与发布验收) 和 [P3 清单](#p3--发布验收与待输入项)。
 
@@ -16,7 +14,7 @@
 | --- | --- |
 | A02 发版与存档升级 | 有发布候选 SHA 后，核对该提交的 PostgreSQL/MySQL CI，在实际后端验证旧挂起档迁移及回退。 |
 | A03 路由模型接管门槛 | 取得脱敏请求、逐条正确分支和可用的候选服务后，测错路由率、承接率及整次耗时 P95。 |
-| A05 Qwen 与 A2A | 使用可用的 `QWEN_API_KEY` 跑 A2A 真模型冒烟，再按发布范围核对审批、工具和存档。 |
+| A05 Qwen 与 A2A | OnePaaS 的 A2A 三段已通过。百炼直连待额度恢复，再按发布范围核对编排、审批、工具和存档。 |
 
 既有 10 项设计已完成取舍，Q05、Q11、Q13 已结案，Q08 已完成本地修复，转入 Claude 实机验收。当前部署使用独立存档，A02、A09 的共用存档升级和跨副本恢复暂缓。[设计决定](../description/three-way-comparison/design-decisions-20261201.md) · [逐条核验台账](backlog-audit.md) · [历史 TODO](todo-history.md) · [仓内 Issue 索引](../issue/issues.md)
 
@@ -26,7 +24,7 @@
 
 | 顺序 | 工作与状态 | 已验证结果 | 仍需的外部条件 |
 | --- | --- | --- | --- |
-| 1 | 工单审批、接管与断线对账（Q12），本地基线已通过 | 将审批等待、默认策略变化、撤权、远端受理后本地回执丢失、重复或缺失通知串到同一业务链上。已获批准且下游已受理的原操作只提交一次。拒绝、入队前撤权、入队后由下游撤权均为零业务写入。缺通知靠扫描，重复回调仍认原回执，查询失败时保留待对账状态。取消在派发准入前生效的用例已通过。 [审批与接管](../../sql/example/durable_job/handoff_internal_test.go) · [回执与取消](../../sql/example/durable_job/workflow_test.go) | 核实下游幂等键保留期、授权和真实回执。 |
+| 1 | 工单审批、接管与断线对账（Q12），本地基线已通过 | 将审批等待、默认策略变化、撤权、远端受理后本地回执丢失、重复或缺失通知串到同一业务链上。已获批准且下游已受理的原操作只提交一次。拒绝、入队前撤权、入队后由下游撤权均为零业务写入。缺通知靠扫描，重复回调仍认原回执，查询失败时保留待对账状态。取消早于准入，或在途提交晚于接管取消时，均不会新建构建。 [审批与接管](../../sql/example/durable_job/handoff_internal_test.go) · [回执与取消](../../sql/example/durable_job/workflow_test.go) | 核实下游按原键取消的能力、保留期、授权和真实回执。 |
 | 2 | 编排对照（Q06、Q18），本地和 OnePaaS 已实测 | 12 月 2 日三轮对照中，固定图通过 15/15、单 Agent 8/15、受控委派 7/15。12 月 3 日，旧说明复跑通过 10/15；明确来源键、证据 ID 和 JSON 交付物后，`orchestration/v2` 在相同预算与判分下，定向和整套复测各通过 15/15。只读取证实验采用固定图作为基线。[两版结果与判分](../../example/decision/trajectory_eval/orchestration-results.md) | 生产选型仍需标注事故、代表性业务任务和人审成本。 |
 | 3 | 只读 Code Mode（Q01、Q14），本地和 OnePaaS 已实测 | 在同一固定图、同一来源目录和逐条授权下，逐次与模板批量取证各通过 12/12。两组各实际请求读取 24 次，批量组多用 13 次模型调用，整次 P95 由 1.449 秒升至 4.077 秒。这批短工单继续用逐次读取。 [方法与逐次实测记录](../../example/decision/trajectory_eval/code-mode-results.md) | 远端沙箱隔离、代表性的多工具业务轨迹、网络耗时和实付账单仍待验证。 |
 | 4 | 跨会话记忆纠错，本地和 OnePaaS 已实测 | 完整上下文、普通摘要、带来源的精确检索各通过 6/6 次完整试验。三组均按新值办事、回退后恢复旧值，空工作区零派件。精确检索比完整上下文少用 13.3% 输入 token。显式设置事件优先保留原文指针和历史版本。 [方法、回归和逐次实测](../../example/decision/trajectory_eval/memory-correction-results.md) | 后台整理仍需自由文本业务任务、长期使用轨迹和实际计费验证。 |
@@ -75,7 +73,7 @@ A03 缓存回归补验了两个进程先后完成不同样本、模型名 `org/m
 | --- | --- | --- | --- |
 | A02 | 验收 | 发版候选 CI 与存档升级 | 收集发布 SHA 对应的 PostgreSQL/MySQL CI 结果。在实际启用的后端验证旧挂起档、迁移与回退。共用存档的互斥和跨副本恢复验收暂缓。 [CI](../../.gitlab-ci.yml) · [升级说明](../release/next.md) |
 | A03 | 验收 | 路由模型接管门槛 | 仓内已有真服务报告与按输入、配置指纹做的离线回放。用当前业务的脱敏样本、人工标签及候选模型结果确定错路由率、承接率和端到端 P95 门槛。 [历史实测](../../example/decision/routing_eval/REPORT.md) · [接入和评测](../v2/route-decider.md) · [回放测试](../../example/decision/routing_eval/replay_test.go) |
-| A05 | 验收 | Qwen 真模型链路和 A2A | 本地回归覆盖 Qwen 工具分片、远端工具结果交付、流式替换和挂起补答。发布时使用 `QWEN_API_KEY` 运行默认 Qwen 冒烟，并按发布范围覆盖编排矩阵、Skill Action、工具审批和存档持久性。 [本地回归](../../example/a2a/llm_smoke/main_test.go) · [冒烟命令](../description/smoke-test-recipes.md) |
+| A05 | 验收 | Qwen 真模型链路和 A2A | 本地回归覆盖工具分片与流式替换。OnePaaS 上的 Qwen 已通过 A2A 三段实测。百炼官方直连待免费额度恢复，发布时按范围覆盖编排矩阵、Skill Action、工具审批和存档持久性。 [本地回归](../../example/a2a/llm_smoke/main_test.go) · [冒烟命令](../description/smoke-test-recipes.md) |
 
 ## P3 · 发布验收与待输入项
 

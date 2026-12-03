@@ -41,7 +41,7 @@ func routingSummary(cases []evalCase, runs []runResult, prices evalreport.Prices
 			tr := evalreport.Trial{
 				Group: name, Source: r.Source, Case: c.ID, Run: run.Pass, State: state,
 				Success:   state == "terminal" && r.Err == "" && r.Pred == c.Gold,
-				Trace:     state == "terminal" && r.Err == "" && r.Pred != "" && r.Pred != noRoute,
+				Trace:     state == "terminal" && r.Err == "" && c.scenario.hasRoute(r.Pred),
 				ElapsedMS: r.WallMS,
 				Usage: evalreport.Usage{Input: r.InTokens, Output: r.OutTokens, Read: r.CacheRead,
 					Write: r.CacheWrite, Complete: r.UsageComplete, CacheKnown: r.CacheKnown},

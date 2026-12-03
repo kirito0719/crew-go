@@ -146,14 +146,23 @@ type system interface {
 func inputHash(s system, sc scenario, c evalCase, cond condition) string {
 	descs := descriptionsFor(sc, cond.CriteriaLang)
 	if c.Tier == externalTierID {
-		// JSON 给自由文本和每条分支保留字段边界，map 键由编码器排序。
+		// 决策服务按名称编码候选，分类器提示词则按 AddBranch 顺序列出候选。
 		input := struct {
 			System, Config, Text string
 			Routes               map[string]string
-		}{s.key(), s.signature(cond, c), c.text(cond.StateLang), descs}
-		raw, _ := json.Marshal(input) // 字段仅含字符串和字符串映射，均可编码。
+			Order                []string `json:",omitempty"`
+		}{System: s.key(), Config: s.signature(cond, c), Text: c.text(cond.StateLang), Routes: descs}
+		version := "v2:"
+		if !isDecider(s) {
+			version = "v3:"
+			input.Order = make([]string, 0, len(sc.Routes))
+			for _, r := range sc.Routes {
+				input.Order = append(input.Order, r.Name)
+			}
+		}
+		raw, _ := json.Marshal(input) // 字段仅含字符串、切片和映射，均可编码。
 		sum := sha256.Sum256(raw)
-		return "v2:" + hex.EncodeToString(sum[:])
+		return version + hex.EncodeToString(sum[:])
 	}
 	// 内嵌场景的分支由仓库固定，沿用历史实测缓存的指纹。
 	var b strings.Builder

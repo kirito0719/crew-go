@@ -35,6 +35,8 @@ CREW_SQL_MYSQL_DSN='crew_test:crew_test@tcp(127.0.0.1:3306)/crew_test?parseTime=
 
 教学用例、编排对照实验和 A2A 真模型冒烟支持显式选择服务。OpenAI 使用官方 Chat Completions API，读取 `OPENAI_API_KEY`，模型由 `OPENAI_SMOKE_MODEL` 指定，默认 `gpt-5.4-mini`。OnePaaS 读取独立的 `PAAS_API_KEY` 和 HTTPS 地址 `PAAS_BASE_URL`（到 API 版本前缀），模型由 `PAAS_MODEL` 指定，默认 `qwen3.8-max`。显式选定服务后，缺少配置会使测试失败。[客户端配置](../../example/internal/testllm/client.go)
 
+示例自动加载 crew-go 根目录的 `.env`，已导出的环境变量优先。已有其他项目的可用配置时，可在测试进程中注入所选服务对应的密钥及原网关地址。百炼直连使用 `QWEN_API_KEY`，OnePaaS 网关使用 `PAAS_API_KEY` 和 `PAAS_BASE_URL`。百炼返回 `AllocationQuota.FreeTierOnly` 表示免费额度已用尽。
+
 从仓库根目录运行下面两条命令，可分别看到两个服务的结果。`-count=1` 禁用 Go 测试结果缓存。每个服务内，编排对照的三组使用相同模型和相同的单次试验预算。教学包也包含名称带 `Mock` 的独立回归。
 
 ```bash
@@ -52,7 +54,7 @@ go test -count=1 -race -tags=integration -run '(_Mock$|^TestAdv_Transport|^Test(
 
 只跑编排对照时保留 `./example/decision/trajectory_eval`，指定 `-run '^TestAdv_OrchestrationComparison$'`。需要汇总三轮时，分别设置 `CREW_EVAL_RUN=1`、`2`、`3`，每轮使用 `-count=1`。[统一评分与回放](../../example/decision/eval_summary/README.md)
 
-每次试验的 `trial_result` 含服务和模型、判分、实际调用量、未报告用量的调用数及耗时。判分失败会使测试返回非零，并继续采集同轮其他样本。收到 HTTP 401 或 403 时结束当轮对照。达到上下文期限记为 `timeout`，其余可识别为 `model.APIError` 的请求错误记为 `provider_error`，其他失败记为 `failed`。普通教学用例未指定服务时仍优先使用千问，其次是 DeepSeek。[编排对照入口](../../example/decision/trajectory_eval/orchestration_live_test.go)
+每次试验的 `trial_result` 含服务和模型、判分、实际调用量、未报告用量的调用数及耗时。判分失败会使测试返回非零，并继续采集同轮其他样本。收到 HTTP 401 或 403 时结束当轮对照。超过观测窗或达到上下文期限记为 `timeout`，调用方取消记为 `cancelled`，其余可识别为 `model.APIError` 的请求错误记为 `provider_error`，其他失败记为 `failed`。普通教学用例未指定服务时仍优先使用千问，其次是 DeepSeek。[编排对照入口](../../example/decision/trajectory_eval/orchestration_live_test.go)
 
 同一组服务配置也可运行固定图的只读 Code Mode 对照。指定 `-run '^TestAdv_CodeModeComparison$'` 后，每条 `retrieval_result` 会记录两种读取方式的业务结果、模型用量、生成耗时和本地模板执行耗时。[实测结果和复跑命令](../../example/decision/trajectory_eval/code-mode-results.md)
 

@@ -392,7 +392,7 @@ func runOrchestrationTrial(t *testing.T, c incidentCase, strategy string, llm mo
 	w := &incidentTrial{fixture: c, reads: map[string]int{}}
 	ag := w.workflow(t, strategy, llm)
 	cp := compose_v2.NewInMemoryCheckpointer()
-	ctx, cancel := context.WithTimeout(compose_v2.WithCheckpointerCtx(t.Context(), cp), 120*time.Second)
+	ctx, cancel := context.WithTimeout(compose_v2.WithCheckpointerCtx(t.Context(), cp), comparisonTimeout)
 	defer cancel()
 	sess := agent_v2.NewRunSession()
 	prompt := "Diagnose this ticket using the independent sources. Deliver the JSON diagnosis."
@@ -400,7 +400,7 @@ func runOrchestrationTrial(t *testing.T, c incidentCase, strategy string, llm mo
 		prompt = "Diagnose this ticket by following the next source key in the evidence chain. Deliver the JSON diagnosis to the host for approval."
 	}
 	start := time.Now()
-	defer func() { metrics.ElapsedMS = time.Since(start).Milliseconds() }()
+	defer func() { metrics.ElapsedMS, resultErr = finishComparison(ctx, start, resultErr) }()
 	events, err := ag.Run(ctx, sess, schema.UserMessage(prompt))
 	if interrupt, ok := compose_v2.IsInterrupt(err); ok {
 		waitStart := time.Now()

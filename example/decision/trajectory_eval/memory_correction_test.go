@@ -303,14 +303,14 @@ func dispatchParcel(ctx context.Context, llm model.ChatModel, view string) ([]di
 // 每种方案、每次重复都新建两种存储。四次业务动作在不同 RunSession 中运行，仅由被测记忆传递信息。
 func runCorrectionTrial(t *testing.T, c routingChange, mode string, base model.ChatModel) (stats correctionStats, resultErr error) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), comparisonTimeout)
 	defer cancel()
 	start := time.Now()
 	meter := &incidentTrial{}
 	defer func() {
 		stats.Calls = meter.metrics.ModelCalls
 		stats.tokenMetrics = meter.metrics.tokenMetrics
-		stats.ElapsedMS = time.Since(start).Milliseconds()
+		stats.ElapsedMS, resultErr = finishComparison(ctx, start, resultErr)
 	}()
 	backing := shiftMemory{agent_v2.NewInMemoryHistoryStore(), store.NewInMemoryStore(), mode}
 	s := workspaceScope{"operator", c.name}

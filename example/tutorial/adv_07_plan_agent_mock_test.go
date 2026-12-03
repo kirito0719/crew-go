@@ -9,9 +9,6 @@ package tutorial_test
 //   - Planner 签名 (ctx, sess, input, executed) → ([]PlanStep, finalAnswer, err) 不变
 
 import (
-	"context"
-	"errors"
-	"fmt"
 	"strings"
 	"testing"
 
@@ -42,50 +39,8 @@ func TestAdv_07_PlanAgent_Mock(t *testing.T) {
 	tester := makeExpert("tester", "[test] 测试用例覆盖")
 	devops := makeExpert("devops", "[ops] Dockerfile + Deployment yaml")
 
-	var cachedSteps []agent_v2.PlanStep
-	customPlanner := agent_v2.Planner(func(ctx context.Context, sess *agent_v2.RunSession, input string, executed []agent_v2.ExecutedStep) ([]agent_v2.PlanStep, string, error) {
-		if len(executed) == 0 {
-			events, err := plannerAgent.Run(ctx, sess, schema.UserMessage(input))
-			if err != nil {
-				return nil, "", fmt.Errorf("planner: %w", err)
-			}
-			msg := agent_v2.FinalMessage(events)
-			if msg == nil {
-				return nil, "", errors.New("planner nil")
-			}
-			cachedSteps = cachedSteps[:0]
-			for _, line := range strings.Split(msg.Content, "\n") {
-				line = strings.TrimSpace(line)
-				if line == "" {
-					continue
-				}
-				if strings.HasPrefix(line, "[") {
-					end := strings.Index(line, "]")
-					if end > 0 {
-						role := strings.TrimSpace(line[1:end])
-						desc := strings.TrimSpace(line[end+1:])
-						if desc != "" {
-							cachedSteps = append(cachedSteps, agent_v2.PlanStep{Description: desc, SubAgentName: role})
-							continue
-						}
-					}
-				}
-				cachedSteps = append(cachedSteps, agent_v2.PlanStep{Description: line})
-			}
-		}
-		if len(executed) >= len(cachedSteps) {
-			return nil, "", nil
-		}
-		return cachedSteps[len(executed):], "", nil
-	})
-	pa := agent_v2.NewPlanAgent(
-		customPlanner,
-		agent_v2.PlanName("feature_dev_pipeline"),
-		agent_v2.WithSubAgents(map[string]agent_v2.Agent{
-			"architect": architect, "developer": developer,
-			"tester": tester, "devops": devops,
-		}),
-	).SetExecutor(developer)
+	experts := map[string]agent_v2.Agent{"architect": architect, "developer": developer, "tester": tester, "devops": devops}
+	pa := newDevelopmentAgent(plannerAgent, experts)
 
 	events, err := pa.Run(ctx60sMock(t), nil,
 		schema.UserMessage("开发 JWT 认证功能"))
@@ -100,6 +55,21 @@ func TestAdv_07_PlanAgent_Mock(t *testing.T) {
 	for _, want := range []string{"[arch]", "[dev]", "[test]", "[ops]"} {
 		if !strings.Contains(out.Content, want) {
 			t.Errorf("缺 %s 阶段产出，实际 %q", want, out.Content)
+		}
+	}
+}
+
+func TestAdv_07_PlanAgent_RejectsInvalidPlan_Mock(t *testing.T) {
+	for _, plan := range []string{"先写代码", "[developer] 只有一步", "[developer] 第一步\n[developer] 第二步\n没有角色的第三步\n[developer] 第四步"} {
+		planner := &stubModel{reply: func(_, _ string, _ []*schema.Message) *schema.Message { return schema.AssistantMessage(plan) }}
+		worker := &stubModel{reply: func(_, _ string, _ []*schema.Message) *schema.Message { return schema.AssistantMessage("已执行") }}
+		agent := agent_v2.NewBasicAgent(agent_v2.WithName("planner"), agent_v2.WithModel(planner))
+		exec := agent_v2.NewBasicAgent(agent_v2.WithName("developer"), agent_v2.WithModel(worker))
+		experts := map[string]agent_v2.Agent{"developer": exec}
+		pa := newDevelopmentAgent(agent, experts)
+		_, err := pa.Run(ctx60sMock(t), nil, schema.UserMessage("开发 JWT 认证功能"))
+		if err == nil || planner.calls != 1 || worker.calls != 0 {
+			t.Fatalf("无效计划 %q，plan=%d work=%d err=%v", plan, planner.calls, worker.calls, err)
 		}
 	}
 }

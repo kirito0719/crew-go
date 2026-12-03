@@ -237,3 +237,19 @@ func TestReportWallLatencyIncludesFailuresAndDistinguishesLegacy(t *testing.T) {
 		t.Fatalf("旧缓存只有末次耗时，整次 P95 应留空: %s", got)
 	}
 }
+
+func TestDuplicateRoutingJobRejectedBeforeDispatch(t *testing.T) {
+	var calls atomic.Int32
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = fmt.Fprint(w, `{"model":"fixture","answers":{"route":{"type":"choice","choice":"order","confidence":1,"probabilities":{"order":1,"refund":0}}},"usage":{"input_tokens":3,"output_tokens":1}}`) // 测试响应。
+	}))
+	t.Cleanup(model.Close)
+	t.Setenv("TYPESAFE_API_KEY", "fixture")
+	dir := t.TempDir()
+	opt := options{systems: []string{"jev", "jev"}, conds: []string{"zh"}, runs: 2, jevModel: "fixture", jevBaseURL: model.URL, casePath: writeFixture(t, dir, "case.jsonl", `{"id":"a","sc":"business","gold":"order","zh":"查订单"}`), scenarioPath: writeFixture(t, dir, "routes.json", testRoutes), outDir: filepath.Join(dir, "result")}
+	err := run(opt)
+	if err == nil || !strings.Contains(err.Error(), "duplicate") || calls.Load() != 0 {
+		t.Fatalf("重复配置实际发送 %d 次，错误 %v", calls.Load(), err)
+	}
+}

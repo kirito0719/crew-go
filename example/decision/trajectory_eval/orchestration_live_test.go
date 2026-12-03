@@ -33,15 +33,26 @@ func liveComparisonClient(t *testing.T) (string, string, model.ChatModel) {
 
 func comparisonOutcome(err error) (string, *model.APIError) {
 	var apiErr *model.APIError
+	hasAPIError := errors.As(err, &apiErr)
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
-		return "timeout", nil
-	case errors.As(err, &apiErr):
+		return "timeout", apiErr
+	case errors.Is(err, context.Canceled):
+		return "cancelled", apiErr
+	case hasAPIError:
 		return "provider_error", apiErr
 	case err != nil:
 		return "failed", nil
 	default:
 		return "passed", nil
+	}
+}
+
+func TestComparisonOutcomeRetainsLateProviderRefusal(t *testing.T) {
+	cause := &model.APIError{Provider: "fixture", StatusCode: 403}
+	outcome, apiErr := comparisonOutcome(errors.Join(context.DeadlineExceeded, cause))
+	if outcome != "timeout" || apiErr != cause {
+		t.Fatalf("迟到的拒绝回执丢失：outcome=%s cause=%v", outcome, apiErr)
 	}
 }
 

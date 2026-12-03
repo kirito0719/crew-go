@@ -29,10 +29,11 @@ type externalJob struct {
 }
 
 // jobService 是外部作业系统的边界。重试用同一个 key。lookup 在作业不存在时返回 (nil, nil)。
+// cancel 按原意图关闭该键，已有句柄时核对句柄。下游须保留取消记录直至在途请求及其重试过期。
 type jobService interface {
 	submit(ctx context.Context, key, input string) (string, error)
 	lookup(ctx context.Context, key string) (*externalJob, error)
-	cancel(ctx context.Context, handle string) error
+	cancel(ctx context.Context, key, input, handle string) error
 }
 
 type job struct {
@@ -96,7 +97,7 @@ func (r *runner) waitForJob(ctx context.Context, _ compose_v2.Channels) ([]compo
 			return nil, err
 		}
 		// 查询下游期间取消、超时或完成回调都可能先落库。此处重新读取是新提交的准入点。
-		// 准入后交错的取消按在途请求处理，保存返回的句柄后再按原作业取消。
+		// 准入后交错的取消针对原幂等键；即使提交未返回句柄，迟到请求也会在下游被拒绝。
 		j, err = r.load(ctx, id)
 		if err != nil {
 			return nil, err
@@ -118,8 +119,8 @@ func (r *runner) waitForJob(ctx context.Context, _ compose_v2.Channels) ([]compo
 	if j.decision == "" || answer.Content != j.decision {
 		return nil, fmt.Errorf("external job %q: answer does not match the stored outcome", id)
 	}
-	if j.handle != "" && (j.decision == timedOut || j.decision == cancelled) {
-		if err := r.service.cancel(ctx, j.handle); err != nil {
+	if j.decision == timedOut || j.decision == cancelled {
+		if err := r.service.cancel(ctx, id, j.input, j.handle); err != nil {
 			return nil, err
 		}
 	}
