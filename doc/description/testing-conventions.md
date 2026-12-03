@@ -46,6 +46,8 @@ CREW_TEST_PROVIDER=onepaas go test -count=1 -tags=integration -v -timeout=15m -r
 
 同一组服务配置也可运行固定图的只读 Code Mode 对照。指定 `-run '^TestAdv_CodeModeComparison$'` 后，每条 `retrieval_result` 会记录两种读取方式的业务结果、模型用量、生成耗时和本地模板执行耗时。[实测结果和复跑命令](../../example/decision/trajectory_eval/code-mode-results.md)
 
+跨会话记忆纠错用 `-run '^TestAdv_MemoryCorrectionComparison$'`。每条 `memory_result` 收录已经执行到的阶段及其实际派件、来源判分和整次用量，其中包含生成普通摘要的调用。完整试验覆盖四个阶段。[记忆纠错对照](../../example/decision/trajectory_eval/memory-correction-results.md)
+
 ### 千问默认用例的模型候选
 
 使用千问默认服务的测试和示例通过候选列表选模型，带日期的固定快照在前、滚动别名兜底。

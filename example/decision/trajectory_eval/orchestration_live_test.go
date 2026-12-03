@@ -117,3 +117,41 @@ func TestAdv_CodeModeComparison(t *testing.T) {
 		}
 	}
 }
+
+// TestAdv_MemoryCorrectionComparison 给三种记忆方案相同的更正、回退和隔离任务，同时计入生成摘要的调用。
+func TestAdv_MemoryCorrectionComparison(t *testing.T) {
+	provider, name, llm := liveComparisonClient(t)
+	for i, c := range routingChanges {
+		modes := []string{"full", "summary", "source"}
+		if i%2 == 1 {
+			modes[0], modes[2] = modes[2], modes[0]
+		}
+		for _, mode := range modes {
+			var apiErr *model.APIError
+			t.Run(c.name+"/"+mode, func(t *testing.T) {
+				stats, err := runCorrectionTrial(t, c, mode, llm)
+				outcome, cause := comparisonOutcome(err)
+				apiErr = cause
+				row := struct {
+					Provider string `json:"provider"`
+					Model    string `json:"model"`
+					Case     string `json:"case"`
+					Mode     string `json:"mode"`
+					Outcome  string `json:"outcome"`
+					correctionStats
+				}{provider, name, c.name, mode, outcome, stats}
+				raw, encodeErr := json.Marshal(row)
+				if encodeErr != nil {
+					t.Fatal(encodeErr)
+				}
+				t.Logf("memory_result %s", raw)
+				if err != nil {
+					t.Error(err)
+				}
+			})
+			if apiErr != nil && (apiErr.StatusCode == 401 || apiErr.StatusCode == 403) {
+				t.Fatalf("%s 拒绝访问（HTTP %d），结束本轮", provider, apiErr.StatusCode)
+			}
+		}
+	}
+}
