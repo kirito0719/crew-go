@@ -6,7 +6,7 @@
 
 **OpenAI 官方端点仍待复验。** 15 个顶层用例均已尝试，当前出口未取得可评分答复。有些连接在发出 API 请求前发生 TLS 握手 EOF，另一些收到了 HTTP 403 `unsupported_country_region_territory`。待官方端点在受支持的出口可用后，用同一批用例复测。[握手诊断与服务端响应](../../example/decision/trajectory_eval/orchestration-results.md#2026-12-03-复核)
 
-**A05 真模型补验。** 本轮用 AgentDock 已配置的 OnePaaS 凭据运行 crew-go 的 A2A 冒烟。`qwen3.8-max` 完成远端工具调用并交付正确回执，流式输出和挂起补答也通过。百炼直连已取得服务端响应，其免费额度耗尽（HTTP 403 `AllocationQuota.FreeTierOnly`）。[两日审计与回归](backlog-audit.md#2026-12-03-两日优化复审) · [复跑命令](../description/smoke-test-recipes.md)
+**A05 真模型补验。** OnePaaS 的 `qwen3.8-max` 已覆盖九种编排与 A2A 的组合、流式输出、挂起补答、Skill Action、工具审批和存档恢复。百炼直连已取得服务端响应，其免费额度耗尽（HTTP 403 `AllocationQuota.FreeTierOnly`）。[逐项实测及用量](backlog-audit.md#2026-12-03-a05-onepaas-补验) · [复跑命令](../description/smoke-test-recipes.md)
 
 **仓内仍有 15 项编号待办**，其中 8 项待验收、7 项待业务或环境输入。P1 为 0 项，P2 为 3 项，P3 为 12 项。当前优先推进以下三项，完整条件见 [P2 清单](#p2--业务回归与发布验收) 和 [P3 清单](#p3--发布验收与待输入项)。
 
@@ -14,7 +14,7 @@
 | --- | --- |
 | A02 发版与存档升级 | 有发布候选 SHA 后，核对该提交的 PostgreSQL/MySQL CI，在实际后端验证旧挂起档迁移及回退。 |
 | A03 路由模型接管门槛 | 取得脱敏请求、逐条正确分支和可用的候选服务后，测错路由率、承接率及整次耗时 P95。 |
-| A05 Qwen 与 A2A | OnePaaS 的 A2A 三段已通过。百炼直连待额度恢复，再按发布范围核对编排、审批、工具和存档。 |
+| A05 Qwen 与 A2A | OnePaaS 已完成编排矩阵和三项工具、存档验收。百炼直连待有可用额度后复测。 |
 
 既有 10 项设计已完成取舍，Q05、Q11、Q13 已结案，Q08 已完成本地修复，转入 Claude 实机验收。当前部署使用独立存档，A02、A09 的共用存档升级和跨副本恢复暂缓。[设计决定](../description/three-way-comparison/design-decisions-20261201.md) · [逐条核验台账](backlog-audit.md) · [历史 TODO](todo-history.md) · [仓内 Issue 索引](../issue/issues.md)
 
@@ -73,7 +73,7 @@ A03 缓存回归补验了两个进程先后完成不同样本、模型名 `org/m
 | --- | --- | --- | --- |
 | A02 | 验收 | 发版候选 CI 与存档升级 | 收集发布 SHA 对应的 PostgreSQL/MySQL CI 结果。在实际启用的后端验证旧挂起档、迁移与回退。共用存档的互斥和跨副本恢复验收暂缓。 [CI](../../.gitlab-ci.yml) · [升级说明](../release/next.md) |
 | A03 | 验收 | 路由模型接管门槛 | 仓内已有真服务报告与按输入、配置指纹做的离线回放。用当前业务的脱敏样本、人工标签及候选模型结果确定错路由率、承接率和端到端 P95 门槛。 [历史实测](../../example/decision/routing_eval/REPORT.md) · [接入和评测](../v2/route-decider.md) · [回放测试](../../example/decision/routing_eval/replay_test.go) |
-| A05 | 验收 | Qwen 真模型链路和 A2A | 本地回归覆盖工具分片与流式替换。OnePaaS 上的 Qwen 已通过 A2A 三段实测。百炼官方直连待免费额度恢复，发布时按范围覆盖编排矩阵、Skill Action、工具审批和存档持久性。 [本地回归](../../example/a2a/llm_smoke/main_test.go) · [冒烟命令](../description/smoke-test-recipes.md) |
+| A05 | 验收 | Qwen 真模型链路和 A2A | 本地回归覆盖工具分片与流式替换。OnePaaS 上的 Qwen 已通过 A2A 三段、四层 Plan、六种编排矩阵、Skill Action、工具审批和存档恢复。百炼官方直连待额度可用后复测。 [本地回归](../../example/a2a/llm_smoke/main_test.go) · [冒烟命令](../description/smoke-test-recipes.md) |
 
 ## P3 · 发布验收与待输入项
 

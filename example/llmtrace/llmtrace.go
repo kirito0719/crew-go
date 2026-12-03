@@ -6,10 +6,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 	"sync"
 
+	"crew-go/example/internal/testllm"
 	"crew-go/fallback"
 	"crew-go/hook"
 	"crew-go/model"
@@ -21,10 +23,11 @@ import (
 type Tracer struct {
 	mu       sync.Mutex
 	served   map[string]int // model name → 成功服务次数（轮数）
-	failed   map[string]int // model name → 报错次数（触发 failover）
+	failed   map[string]int // model name → 报错或流被提前关闭的次数
 	inTok    int
 	outTok   int
 	totalTok int
+	receipts int
 }
 
 func (t *Tracer) recordServe(name string) {
@@ -51,6 +54,7 @@ func (t *Tracer) addTokens(u *schema.MessageUsage) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.receipts++
 	t.inTok += int(u.InputTokens)
 	t.outTok += int(u.OutputTokens)
 	t.totalTok += int(u.TotalTokens)
@@ -64,10 +68,14 @@ func (t *Tracer) Report() string {
 	b.WriteString("服务模型: ")
 	b.WriteString(fmtCounts(t.served))
 	if len(t.failed) > 0 {
-		b.WriteString(" | failover(报错): ")
+		b.WriteString(" | 未完成: ")
 		b.WriteString(fmtCounts(t.failed))
 	}
-	fmt.Fprintf(&b, " | token: in %d + out %d = %d", t.inTok, t.outTok, t.totalTok)
+	if t.receipts == 0 {
+		b.WriteString(" | token: 未采集到用量回执")
+	} else {
+		fmt.Fprintf(&b, " | token（%d 份用量回执）: in %d + out %d = %d", t.receipts, t.inTok, t.outTok, t.totalTok)
+	}
 	return b.String()
 }
 
@@ -87,16 +95,25 @@ func fmtCounts(m map[string]int) string {
 	return strings.Join(parts, " ")
 }
 
-// Hooks 返回累计 token 的 hook（OnModelEnd 读 ModelOutput.Usage，对 Generate / Stream 都准）。
+// Hooks 通过结束钩子收集 BasicAgent 聚合后的用量。直接调用 Generate 的规划器由模型包装器收集。
 func (t *Tracer) Hooks() hook.Hooks { return &usageHook{t: t} }
+
+type usageHookKey struct{}
 
 type usageHook struct {
 	hook.NoOpHooks
 	t *Tracer
 }
 
+func (h *usageHook) OnModelStart(ctx context.Context, _ *hook.AgentInfo, _ *schema.ModelInput) (context.Context, error) {
+	ctx = context.WithValue(ctx, usageHookKey{}, h.t)
+	return model.WithFailedUsageObserver(ctx, func(_ context.Context, failed model.FailedUsage) {
+		h.t.addTokens(&failed.Usage)
+	}), nil
+}
+
 func (h *usageHook) OnModelEnd(ctx context.Context, _ *hook.AgentInfo, out *schema.ModelOutput) (context.Context, error) {
-	if out != nil {
+	if out != nil && !hook.IsModelResponseReused(out.Extra) {
 		h.t.addTokens(out.Usage)
 	}
 	return ctx, nil
@@ -111,21 +128,49 @@ type tracked struct {
 
 func (m *tracked) Generate(ctx context.Context, msgs []*schema.Message, opts ...model.Option) (*schema.Message, error) {
 	resp, err := m.inner.Generate(ctx, msgs, opts...)
+	if err == nil && resp == nil {
+		err = fmt.Errorf("model %s returned a nil message", m.name)
+	}
 	if err != nil {
 		m.t.recordFail(m.name)
+		m.recordDirectFailure(ctx, err)
 		return nil, err
 	}
 	m.t.recordServe(m.name)
+	if ctx.Value(usageHookKey{}) != m.t && resp.Metadata != nil {
+		m.t.addTokens(resp.Metadata.Usage)
+	}
 	return resp, nil
+}
+
+// BasicAgent 的失败观察者也能拿到 fallback 预读期间补齐的回执。
+func (m *tracked) recordDirectFailure(ctx context.Context, err error) {
+	if ctx.Value(usageHookKey{}) == m.t {
+		return
+	}
+	if failed := model.UsageFromError(err); failed != nil {
+		m.t.addTokens(&failed.Usage)
+	}
 }
 
 func (m *tracked) Stream(ctx context.Context, msgs []*schema.Message, opts ...model.Option) (*schema.StreamReader[*schema.Message], error) {
 	sr, err := m.inner.Stream(ctx, msgs, opts...)
+	if err == nil && sr == nil {
+		err = fmt.Errorf("model %s returned a nil stream", m.name)
+	}
 	if err != nil {
 		m.t.recordFail(m.name)
+		m.recordDirectFailure(ctx, err)
 		return nil, err
 	}
-	m.t.recordServe(m.name)
+	sr.ObserveEnd(func(err error) {
+		if err == io.EOF {
+			m.t.recordServe(m.name)
+			return
+		}
+		m.t.recordFail(m.name)
+		m.recordDirectFailure(ctx, err)
+	})
 	return sr, nil
 }
 
@@ -166,4 +211,24 @@ func NewQwenFallback() (model.ChatModel, *Tracer) {
 		models[i] = &tracked{name: n, inner: qwen.NewTestClient(n), t: tr}
 	}
 	return fallback.New(models, fallback.WithFailoverPolicy(alwaysFailover{})), tr
+}
+
+// NewSmokeModel 根据 CREW_TEST_PROVIDER 创建带调用追踪的冒烟模型。
+// 默认使用 NewQwenFallback，让追踪器分别记录实际服务的候选模型。
+func NewSmokeModel() (model.ChatModel, *Tracer, error) {
+	provider, err := testllm.SmokeProvider()
+	if err != nil {
+		return nil, nil, err
+	}
+	if provider == "qwen" {
+		m, tr := NewQwenFallback()
+		return m, tr, nil
+	}
+	m := testllm.New(provider, 0)
+	name := provider
+	if named, ok := m.(model.ModelNamer); ok {
+		name += "/" + named.ModelName()
+	}
+	tr := &Tracer{}
+	return &tracked{name: name, inner: m, t: tr}, tr, nil
 }

@@ -15,6 +15,15 @@ import (
 	"crew-go/model/qwen"
 )
 
+// SmokeProvider 选择命令行冒烟使用的服务并校验配置，未指定时沿用 Qwen。
+func SmokeProvider() (string, error) {
+	provider := strings.TrimSpace(os.Getenv("CREW_TEST_PROVIDER"))
+	if provider == "" {
+		provider = "qwen"
+	}
+	return provider, CheckProvider(provider)
+}
+
 // CheckProvider 在发起真模型测试前核对服务名称和所需配置。
 func CheckProvider(provider string) error {
 	keys := map[string]string{"openai": "OPENAI_API_KEY", "onepaas": "PAAS_API_KEY", "qwen": "QWEN_API_KEY", "deepseek": "DEEPSEEK_API_KEY"}

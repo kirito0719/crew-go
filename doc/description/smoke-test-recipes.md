@@ -116,6 +116,8 @@ go run ./example/orchestration/nested_smoke
 
 ## 3. a2a 冒烟（3a/3b 必跑；3c/3d 可选）
 
+3b、3e、3f 和第 4、6、7 节共用模型服务选择。默认百炼读取 `QWEN_API_KEY`。使用 OnePaaS 时，在环境中提供对应网关的 `PAAS_API_KEY` 和 HTTPS `PAAS_BASE_URL`，再执行 `export CREW_TEST_PROVIDER=onepaas`。可用 `PAAS_MODEL` 选择已开通的模型。模型调用须支持各场景用到的工具调用及流式输出。[模型配置](testing-conventions.md#使用-openai-和-onepaas-跑真模型用例)
+
 ```bash
 # 3a. a2a_hitl_smoke（~10 秒，自包含——自动拉起 example/a2a/rich_server 子进程）
 go run ./example/a2a/hitl_smoke
@@ -156,19 +158,19 @@ go run -tags integration ./example/a2a/zk_list -zk host:2181 -ns default -tree
 ```
 
 ```bash
-# 3e.（可选，改 PlanAgent×A2A 集成时跑）a2a_plan_smoke——plan-chat 拓扑调 A2A as tool（四层全真 qwen）
+# 3e.（可选，改 PlanAgent×A2A 集成时跑）a2a_plan_smoke——plan-chat 拓扑调 A2A as tool（四层真模型）
 #     chat_entry → AgentAsTool(PlanAgent) → LLMPlanner 派发 → worker BasicAgent → A2A tool → 远程 BasicAgent+确定性工具
 go run ./example/a2a/plan_smoke
-# 预期尾行含: "A2A plan-chat 冒烟 PASS：chat→plan→worker→A2A→远程 qwen 四层真 LLM 闭环"
-# 注: 依赖 qwen.NewTestClient 默认关 thinking（dashscope thinking 与 LLMPlanner 的
+# 预期尾行含: "A2A plan-chat 冒烟 PASS：chat→plan→worker→A2A→远程模型 四层真 LLM 闭环"
+# 注: 百炼使用 qwen.NewTestClient，默认关闭 thinking（dashscope thinking 与 LLMPlanner 的
 #     tool_choice=required 互斥，见 model/qwen WithEnableThinking godoc）
 ```
 
 ```bash
-# 3f.（可选，A2A×编排矩阵全验时跑）a2a_orch_llm_smoke——剩余 6 编排 × A2A × 真 qwen
+# 3f.（可选，A2A×编排矩阵全验时跑）a2a_orch_llm_smoke——六种编排 × A2A × 真模型
 #     Parallel(两独立实例并发) / Loop(每轮打远程) / Routing(LLM classifier 选 A2A 分支+负分支零调用) /
 #     Reflect(actor 经 A2A) / Handoff(transfer→专员经 A2A) / GraphAgent(NodeFunc 内调 RemoteAgent.Run)
-#     断言：远程 lookup_code 调用 delta（atomic 计数）+ 终答含确定性代号
+#     并行分支分别访问两个服务，各取回自己的代号。Loop 逐轮核对远程工具执行和完整代号。
 go run ./example/a2a/orch_llm_smoke
 # 预期尾行含: "A2A × 编排矩阵冒烟全 PASS"
 # （Basic host / Sequential+HITL / Plan 四层由 3b + a2a_plan_smoke 覆盖——合计 9/9 编排 × A2A × 真 LLM）
@@ -179,15 +181,15 @@ go run ./example/a2a/orch_llm_smoke
 - ✅ 3b Part2：wire 上 artifact 事件数 ≥1（chunk→artifact 桥真生效，不是只发 completed）
 - ✅ 3b Part3：终答包含人类答复的颜色（server 侧 taskID↔Resume 映射闭环）
 
-## 4. durability_smoke（真 qwen，可选——改 durability / cp 写时机时跑）
+## 4. durability_smoke（真模型，可选——改 durability / cp 写时机时跑）
 
 ```bash
-# 真 qwen 端到端验 Durability 经 ctx 进 agent_v2 BasicAgent（项目根 .env 需 QWEN_API_KEY）
+# 验证 Durability 经 ctx 传入 BasicAgent
 go run ./example/harness/durability_smoke
 # 4 场景：exit 基线（SaveNS=0）/ sync / async（每超步写 cp + 成功即清）/ 崩溃恢复
 #         （中途 cp 注入 → 同 sid **显式 Resume**，Run2 比 Run1 少调 LLM = 真续跑非重跑。
 #          ⚠️ 不是 auto-load：顶层 Run 恒声明新任务、不捡存档，崩溃恢复必须显式 Resume）
-# 预期尾行: "=== 全部 PASS：durability 经 ctx 进真 qwen BasicAgent 端到端正确（含崩溃恢复）==="
+# 预期尾行: "=== 全部 PASS：durability 经 ctx 进真模型 BasicAgent 端到端正确（含崩溃恢复）==="
 ```
 
 **关键验证点**：
@@ -212,36 +214,21 @@ go run ./example/harness/toolsearch_smoke
 - Part 2 越界 emit + [tool_not_revealed] 拦截（第一次直调被拦不执行）——证 fail-closed 真拦未揭示工具（非仅 mock）
 - Part 2 若 qwen 守规矩走了 tool_search（⊘ 未触发）不算 FAIL；只有「越界 emit 但框架没拦截」才 FAIL
 
-## 6. skill_action_smoke（真 qwen，可选——改 skill action / run_skill_action 时跑）
+## 6. skill_action_smoke（修改 Skill Action 或 run_skill_action 时运行）
 
 ```bash
-# 真 qwen 验 skill action 端到端（项目根 .env 需 QWEN_API_KEY）
 go run ./example/harness/skill_action_smoke
-# inventory skill 的 go-func action get_stock 确定性返一个 LLM 编不出的库存数 237。
-# 真 qwen 被要求查库存 → 自主调 run_skill_action(inventory, get_stock, {sku}) → 框架调
-# SkillBox.RunSkillAction → go-func 跑 → 结果回灌 → qwen 报出 237。
-# 预期尾行: "=== skill action 真 LLM 端到端通过：action 执行 + 结果 237 回灌进答案 ==="
-# 模型走 fallback 链 flash→flash-2026-04-16→plus→plus37（额度满/限流/欠费自动切）
 ```
 
-**关键验证点**：
-- run_skill_action 调用 + go-func action 执行 + 答案含 237——证「LLM→run_skill_action→go-func→回灌」整链通
-- 237 是 LLM 编不出的数据，只有 action 跑了才拿得到（非 LLM 自己编）
+模型调用 `run_skill_action`，选择 `inventory.get_stock` 并传入 `SKU-7788`。程序核对 Go action 的实际执行、下一轮模型消息中与该调用 ID 配对的库存回执，以及终答中的独立数值 237。成功时打印「指定商品的工具回执与最终库存一致」。
 
-## 7. approval_smoke（真 qwen，可选——改工具审批层时跑）
+## 7. approval_smoke（修改工具审批时运行）
 
 ```bash
-# 真 qwen 验工具审批层（harness P1）端到端（项目根 .env 需 QWEN_API_KEY）
 go run ./example/harness/approval_smoke
-# Part 1 approve：qwen 被要求删数据 → 调 delete_records → 框架审批 gate 拦截抛 tool_approval
-#   中断（工具**未**执行）→ caller approve → Resume → 工具执行 → qwen 汇报"88 行"（编不出的标记）。
-# Part 2 deny：同流程但 deny → 工具不执行 → [tool_denied] 回灌 → qwen 汇报被拒。
-# 预期尾行: "=== 全部 PASS：工具审批层经真 qwen 端到端正确（approve 执行 / deny 拦截）==="
 ```
 
-**关键验证点**：
-- 中断时工具**未**执行（gate 拦在 Call 前）+ approve 后真执行 + qwen 答复含 88（回灌链通、非编造）
-- deny 后工具**不**执行（被拒，工具级 `[tool_denied]` 非 abort 整 Run）
+两个场景使用模拟删除工具。批准 `logs` 后工具执行一次，模型收到对应的工具回执，最终答复给出 88 行。拒绝 `events` 后工具执行零次，模型收到该次调用的 `[tool_denied]` 回执并给出终答。
 
 ## 何时跑
 
@@ -259,10 +246,10 @@ go run ./example/harness/approval_smoke
 | 单纯测试改动 | N/A | N/A |
 
 改 `a2a/`（client / registry / server / zk 任一）→ 必跑 §3 的 3a + 3b（CLAUDE.md 交付纪律）。
-改 `compose_v2` durability / cp 写时机（graph_loop 写点 / durability.go）→ 跑 §4 durability_smoke（真 qwen，非 CI）验经 ctx 端到端 fire + 崩溃恢复。
+改 `compose_v2` durability / cp 写时机（graph_loop 写点 / durability.go）→ 跑 §4 durability_smoke（真模型，非 CI）验经 ctx 端到端 fire + 崩溃恢复。
 改 `agent_v2` toolsearch（tool_search.go / makeModelFn 过滤 bind list / makeToolsFn fail-closed）→ 跑 §5 toolsearch_smoke（真 qwen，非 CI）验披露闭环 + fail-closed 拦截。
-改 skill action（`skill/action.go` / `skillbox.go` RunSkillAction / `agent_v2/skill_action_tool.go` run_skill_action 注册）→ 跑 §6 skill_action_smoke（真 qwen，非 CI）验 LLM→run_skill_action→go-func→回灌整链。
-改 `agent_v2` 工具审批层（`approval.go` checkToolApproval / `basic_agent.go` makeToolsFn 审批 gate）→ 跑 §7 approval_smoke（真 qwen，非 CI）验审批中断 + approve 执行 / deny 拦截。
+改 skill action（`skill/action.go` / `skillbox.go` RunSkillAction / `agent_v2/skill_action_tool.go` run_skill_action 注册）→ 跑 §6 skill_action_smoke（真模型，非 CI）验 LLM→run_skill_action→go-func→回灌整链。
+改 `agent_v2` 工具审批层（`approval.go` checkToolApproval / `basic_agent.go` makeToolsFn 审批 gate）→ 跑 §7 approval_smoke（真模型，非 CI）验审批中断 + approve 执行 / deny 拦截。
 改 `decision/`（请求校验、响应解析，或 `jev` / `bailian` 某一家的接入）→ 跑 §9 decision client_smoke，两家各一次（真服务端，非 CI）。
 注意：上句"CI 友好"指上表 nested_smoke + plan_chat_web；a2a 冒烟里 **3a 无外部依赖可进 CI，3b 需所选模型服务的凭据，配置见[测试规约](testing-conventions.md#使用-openai-和-onepaas-跑真模型用例)**。
 

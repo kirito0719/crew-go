@@ -1,22 +1,23 @@
-// skill_action_smoke 用真实 qwen 验 skill action 端到端：
+// skill_action_smoke 用真实模型验证 skill action 端到端：
 //
-//	skill "inventory" 暴露一个 go-func action get_stock（确定性返一个 LLM 编不出来的库存数字
+//	skill "inventory" 暴露一个 go-func action get_stock（返回指定 SKU 的库存数量
 //	237）。真 LLM 被要求查库存 → 自主调 run_skill_action(inventory, get_stock, {sku}) → 框架调
 //	SkillBox.RunSkillAction → go-func 跑 → 结果回灌 → LLM 报出 237。
 //
-// 关键：237 只有 action 跑了才拿得到——若最终答案含 237 且 action.executed 标记为真，证明
-// 「LLM → run_skill_action → go-func action → 结果回灌」整条链通了（非 LLM 自己编）。
-//
-// 模型走 fallback 链 flash → flash-2026-04-16 → plus → plus37（额度满/限流/欠费自动切）。
+// 使用 CREW_TEST_PROVIDER 选择服务，默认百炼支持候选模型切换。
 // QWEN_API_KEY 走项目根 .env。跑：QWEN_API_KEY=xxx go run ./example/harness/skill_action_smoke
 package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"log"
 	"os"
+	"regexp"
+	"slices"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"crew-go/agent_v2"
@@ -27,35 +28,47 @@ import (
 	"crew-go/skill"
 )
 
-// captureHook 记录 LLM 各轮 emit 的 tool_call 名。
-type captureHook struct {
+const stockSKU = "SKU-7788"
+const stockReceipt = "【库存系统】" + stockSKU + " 当前库存 237 件"
+
+var stockNumbers = regexp.MustCompile(`[-+]?[0-9]+(?:[.,][0-9]+)*`)
+
+// stockProbe 分别记录业务 action 的实际成功调用和随后送到模型的配对回执。
+type stockProbe struct {
 	hook.NoOpHooks
-	mu      sync.Mutex
-	emitted []string
+	executions atomic.Int64
+	delivered  atomic.Bool
 }
 
-func (h *captureHook) OnModelEnd(ctx context.Context, _ *hook.AgentInfo, out *schema.ModelOutput) (context.Context, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for _, tc := range schema.GetToolCalls(out.Message) {
-		h.emitted = append(h.emitted, tc.Function.Name)
+func (p *stockProbe) OnModelStart(ctx context.Context, _ *hook.AgentInfo, in *schema.ModelInput) (context.Context, error) {
+	calls := map[string]bool{}
+	for _, msg := range in.Messages {
+		if msg == nil {
+			continue
+		}
+		for _, tc := range schema.GetToolCalls(msg) {
+			var args struct {
+				Skill  string
+				Action string
+				Args   struct{ SKU string }
+			}
+			calls[tc.ID] = tc.Function.Name == agent_v2.RunSkillActionToolName &&
+				json.Unmarshal([]byte(tc.Function.Arguments), &args) == nil &&
+				args.Skill == "inventory" && args.Action == "get_stock" && args.Args.SKU == stockSKU
+		}
+		if msg.Role == schema.RoleTool && calls[schema.GetToolResultID(msg)] && msg.Content == stockReceipt {
+			p.delivered.Store(true)
+		}
 	}
 	return ctx, nil
 }
 
-func (h *captureHook) called(name string) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for _, n := range h.emitted {
-		if n == name {
-			return true
-		}
-	}
-	return false
+func (p *stockProbe) passed(answer string) bool {
+	return p.executions.Load() > 0 && p.delivered.Load() && slices.Contains(stockNumbers.FindAllString(answer, -1), "237")
 }
 
-// buildBox 建含 inventory skill 的 box，注册 go-func action get_stock；executed 在 action 跑时置真。
-func buildBox(root string, executed *bool) (skill.SkillBox, error) {
+// buildBox 只为样本商品提供库存，并记录实际执行。
+func buildBox(root string, probe *stockProbe) (skill.SkillBox, error) {
 	dir := root + "/inventory"
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
@@ -76,21 +89,23 @@ func buildBox(root string, executed *bool) (skill.SkillBox, error) {
 				},
 			},
 			func(_ context.Context, args map[string]any) (*skill.SkillExecutionResult, error) {
-				*executed = true
 				sku, _ := args["sku"].(string)
-				// 237 是 LLM 编不出来的「真实数据」——只有 action 跑了才拿得到。
+				if sku != stockSKU {
+					return nil, fmt.Errorf("unknown sku %q", sku)
+				}
+				probe.executions.Add(1)
 				return &skill.SkillExecutionResult{
 					Success: true,
-					Output:  fmt.Sprintf("【库存系统】%s 当前库存 237 件", sku),
+					Output:  stockReceipt,
 				}, nil
 			}))
 }
 
 func main() {
 	envloader.Load()
-	if os.Getenv("QWEN_API_KEY") == "" {
-		fmt.Println("✗ QWEN_API_KEY 未设置（项目根 .env 或环境变量）")
-		os.Exit(1)
+	m, tr, err := llmtrace.NewSmokeModel()
+	if err != nil {
+		log.Fatal(err)
 	}
 	root, err := os.MkdirTemp("", "skill-action-smoke")
 	if err != nil {
@@ -99,30 +114,28 @@ func main() {
 	}
 	defer os.RemoveAll(root)
 
-	executed := false
-	box, err := buildBox(root, &executed)
+	probe := &stockProbe{}
+	box, err := buildBox(root, probe)
 	if err != nil {
 		fmt.Printf("✗ build box: %v\n", err)
 		os.Exit(1)
 	}
 
-	h := &captureHook{}
-	m, tr := llmtrace.NewQwenFallback()
 	ag := agent_v2.NewBasicAgent(
 		agent_v2.WithName("inv_assistant"),
 		agent_v2.WithModel(m),
 		agent_v2.WithSkills(skill.SkillSource{SkillBox: box}),
 		agent_v2.WithSystemPrompt("你是库存助手。用户查商品库存时，**必须调 run_skill_action 工具调 inventory skill 的 get_stock action**（传 sku 参数）拿真实库存数字，**不要自己编造数字**。拿到结果后用自然语言回答用户。"),
-		agent_v2.WithHooks(hook.NewChainHooks(h, tr.Hooks())),
+		agent_v2.WithHooks(hook.NewChainHooks(probe, tr.Hooks())),
 		agent_v2.WithMaxRounds(6),
 	)
 
-	fmt.Println("=== skill action 真 qwen 端到端：LLM → run_skill_action → go-func action → 结果回灌 ===")
+	fmt.Println("=== skill action 真模型端到端：LLM → run_skill_action → go-func action → 结果回灌 ===")
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	events, err := ag.Run(ctx, agent_v2.NewRunSession(), schema.UserMessage("帮我查一下 SKU-7788 现在有多少库存？"))
 	if err != nil {
-		fmt.Printf("✗ Run 失败（疑似全模型额度/网络问题，非 skill-action bug）：%v\n", err)
+		fmt.Printf("✗ Run 失败：%v\n", err)
 		os.Exit(1)
 	}
 
@@ -130,22 +143,14 @@ func main() {
 	if final := agent_v2.FinalMessage(events); final != nil {
 		answer = final.Content
 	}
-	calledTool := h.called(agent_v2.RunSkillActionToolName)
-
-	fmt.Printf("  LLM 调了 run_skill_action: %v\n", calledTool)
-	fmt.Printf("  go-func action 真执行: %v\n", executed)
+	fmt.Printf("  正确 SKU 实际查询 %d 次，配对的库存结果已送模 %v\n", probe.executions.Load(), probe.delivered.Load())
 	fmt.Printf("  最终答案: %s\n", truncate(answer, 100))
 	fmt.Println("  " + tr.Report())
-
-	// PASS 判定：action 真跑了（executed）+ 结果数字 237 进了最终答案（证明回灌链通、非 LLM 编造）。
-	pass := executed && strings.Contains(answer, "237")
-	fmt.Println()
-	if pass {
-		fmt.Println("=== skill action 真 LLM 端到端通过：action 执行 + 结果 237 回灌进答案 ===")
+	if probe.passed(answer) {
+		fmt.Println("=== skill action 真 LLM 端到端通过：指定商品的工具回执与最终库存一致 ===")
 		return
 	}
-	fmt.Printf("✗ FAIL：executed=%v / 答案含237=%v / 调run_skill_action=%v\n",
-		executed, strings.Contains(answer, "237"), calledTool)
+	fmt.Println("✗ FAIL：未验证完整的库存查询和最终数量")
 	os.Exit(1)
 }
 

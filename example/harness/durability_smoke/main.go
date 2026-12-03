@@ -1,22 +1,21 @@
-// durability_smoke 真 qwen 端到端验 Durability 经 ctx 进 agent_v2 BasicAgent 的完整流程。
+// durability_smoke 真模型 端到端验 Durability 经 ctx 进 agent_v2 BasicAgent 的完整流程。
 //
 // durability 是 compose_v2 级 RunOption，agent_v2 编排没暴露 WithDurability——业务经 ctx
 // （WithDurabilityCtx，同 checkpointer 的 WithCheckpointerCtx 一致模式）透传进 BasicAgent
-// 内部的 compose_v2.Run。本 smoke 验这条路在**真 LLM 多轮 ReAct**（qwen 调工具 → 多超步）下
+// 内部的 compose_v2.Run。本 smoke 验这条路在**真 LLM 多轮 ReAct**（模型调工具 → 多超步）下
 // 工作：
 //   - exit（基线）：durability=exit → 0 每超步写（成功只 DeleteSubtree）
 //   - sync / async：每超步写 cp（SaveNS>0）+ 答案正确 + 成功即清
 //   - 崩溃恢复：sync 跑捕获中途 cp → 注入 fresh checkpointer → 同 sid **显式 Resume** →
 //     续跑完成 + 答案对 + Resume 比 fresh 少调 LLM（证真续跑非重跑）
 //
-// 跑法：QWEN_API_KEY 在项目根 .env 或环境变量。`go run ./example/harness/durability_smoke`。
+// 跑法：默认百炼，也可设置 CREW_TEST_PROVIDER=onepaas。`go run ./example/harness/durability_smoke`。
 package main
 
 import (
 	"context"
 	"fmt"
 	"log"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -37,25 +36,28 @@ const secretCode = "ZephyrNine"
 // （崩溃恢复注入用）。线程安全——async worker 从后台 goroutine 并发调 SaveNS，必须加锁。
 type recCp struct {
 	*compose_v2.InMemoryCheckpointer
-	mu        sync.Mutex
-	saveCount int
-	allData   [][]byte
+	mu      sync.Mutex
+	allData [][]byte
 }
 
 func (r *recCp) SaveNS(ctx context.Context, sid, ns string, cp *compose_v2.Checkpoint) error {
-	r.mu.Lock()
-	r.saveCount++
-	if data, err := compose_v2.MarshalCheckpoint(cp); err == nil {
-		r.allData = append(r.allData, data)
+	data, err := compose_v2.MarshalCheckpoint(cp)
+	if err != nil {
+		return fmt.Errorf("marshal checkpoint: %w", err)
 	}
-	r.mu.Unlock()
-	return r.InMemoryCheckpointer.SaveNS(ctx, sid, ns, cp)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.InMemoryCheckpointer.SaveNS(ctx, sid, ns, cp); err != nil {
+		return err
+	}
+	r.allData = append(r.allData, data)
+	return nil
 }
 
 func (r *recCp) count() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.saveCount
+	return len(r.allData)
 }
 
 func (r *recCp) dataCopy() [][]byte {
@@ -86,9 +88,8 @@ func (c *modelCounter) count() int {
 	return c.n
 }
 
-// newAgent 建一个必须先调工具拿机密代号再作答的真 qwen BasicAgent（强制 ≥2 轮 ReAct）。
-// smokeModel / smokeTracer 由 main 起始 llmtrace.NewQwenFallback 初始化，共享给所有场景的
-// newAgent——累计跨场景 token + 记录服务模型（fallback 链，flash 优先）。
+// newAgent 建一个必须先调工具拿机密代号再作答的真模型 BasicAgent（强制 ≥2 轮 ReAct）。
+// smokeModel 与 smokeTracer 由所有场景共用，累计调用次数与已报告用量。
 var (
 	smokeModel  model.ChatModel
 	smokeTracer *llmtrace.Tracer
@@ -132,8 +133,8 @@ func runScenario(dur compose_v2.Durability) (int, string, bool, error) {
 	if final := agent_v2.FinalMessage(events); final != nil {
 		content = final.Content
 	}
-	residual, _ := cp.InMemoryCheckpointer.ExistsNS(context.Background(), sess.RunID, "")
-	return cp.count(), content, residual, nil
+	residual, err := cp.ExistsNS(ctx, sess.RunID, "")
+	return cp.count(), content, residual, err
 }
 
 // crashRecovery 验真 LLM 崩溃恢复：Run 1 捕获中途 cp，注入 fresh checkpointer 模拟"硬崩盘上
@@ -199,10 +200,11 @@ func crashRecovery() (int, int, string, error) {
 
 func main() {
 	envloader.Load()
-	if os.Getenv("QWEN_API_KEY") == "" {
-		log.Fatal("需要 QWEN_API_KEY（项目根 .env 或环境变量）")
+	var err error
+	smokeModel, smokeTracer, err = llmtrace.NewSmokeModel()
+	if err != nil {
+		log.Fatal(err)
 	}
-	smokeModel, smokeTracer = llmtrace.NewQwenFallback()
 
 	pass := true
 	check := func(cond bool, name, detail string) {
@@ -216,17 +218,18 @@ func main() {
 
 	// 场景 exit（基线）：durability=exit 应 0 每超步写。
 	fmt.Println("=== 场景 exit（基线）：每超步不写 ===")
-	n, content, _, err := runScenario(compose_v2.DurabilityExit)
+	n, content, residual, err := runScenario(compose_v2.DurabilityExit)
 	if err != nil {
 		log.Fatalf("exit run: %v", err)
 	}
 	fmt.Printf("  SaveNS=%d final=%q\n", n, content)
+	check(!residual, "exit 成功后无残留存档", "")
 	check(n == 0, "exit 不每超步写", fmt.Sprintf("（实际 %d）", n))
 	check(hasSecret(content), "真 LLM 调工具拿到代号", "")
 
 	// 场景 sync：每超步同步写 + 成功即清。
 	fmt.Println("=== 场景 sync：每超步同步写 + 成功即清 ===")
-	n, content, residual, err := runScenario(compose_v2.DurabilitySync)
+	n, content, residual, err = runScenario(compose_v2.DurabilitySync)
 	if err != nil {
 		log.Fatalf("sync run: %v", err)
 	}
@@ -261,5 +264,5 @@ func main() {
 	if !pass {
 		log.Fatal("\n✗ 有场景 FAIL")
 	}
-	fmt.Println("\n=== 全部 PASS：durability 经 ctx 进真 qwen BasicAgent 端到端正确（含崩溃恢复）===")
+	fmt.Println("\n=== 全部 PASS：durability 经 ctx 进真模型 BasicAgent 端到端正确（含崩溃恢复）===")
 }

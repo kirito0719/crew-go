@@ -22,7 +22,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"os"
 	"slices"
 	"strings"
 	"time"
@@ -102,11 +101,8 @@ func serve(ag agent_v2.Agent) string {
 
 func main() {
 	envloader.Load()
-	provider := strings.TrimSpace(os.Getenv("CREW_TEST_PROVIDER"))
-	if provider == "" {
-		provider = "qwen"
-	}
-	if err := testllm.CheckProvider(provider); err != nil {
+	provider, err := testllm.SmokeProvider()
+	if err != nil {
 		log.Fatal(err)
 	}
 	ctx := context.Background()
