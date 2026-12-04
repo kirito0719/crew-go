@@ -6,6 +6,19 @@
 
 **证据口径**。以可达提交、当前生产路径和现存回归确认现行契约。只有历史结论或旧符号的记录保留为档案。导入文档中的部分短 SHA 在本地现有历史中无法解析，不能单独证明关闭。源码推导与本次实跑分别注明。本轮在基线复跑 `make test`，根模块、Redis、SQL 和 ZooKeeper 四组全部通过，另实测 ISSUE-24 的双槽存档问题。已有发布和凭据依赖用例的通过记录另列，剩余目标 CI、真实 provider 和业务数据验收见 A02、A03、A05–A07。
 
+## 2026-12-04 A07 OnePaaS 四轮验收
+
+在 `9e304d0` 上用 `TestSmoke_ThinkingReplay` 向 OnePaaS 发送同一段对话的四条合成算术请求。四轮响应均报告模型为 `qwen3.8-max`，用例耗时 10.10 秒。每次发送前，测试核对 HTTP 请求中的 `enable_thinking`，并逐条比对历史正文与先前响应的 `reasoning_content`。[验收入口](../../example/model/thinking_smoke/replay_test.go) · [复跑方式](../description/testing-conventions.md#a07-四轮-thinking-回放)
+
+| 轮次 | 请求 | thinking | 终答 | 本轮返回推理内容 |
+| --- | --- | --- | --- | --- |
+| 1 | 从 7 开始加 2 | 开 | 9 | 有 |
+| 2 | 上一轮结果乘以 2 | 开 | 18 | 有 |
+| 3 | 上一轮结果减去 5 | 开 | 13 | 有 |
+| 4 | 上一轮结果乘以 3 | 关 | 39 | 无 |
+
+另行运行 `GOFLAGS=-count=1 make test-all` 通过，默认配置下跳过 15 个可选真模型用例。推理过程中主动关闭真实流、百炼与 DeepSeek 直连及 Claude 变体仍待实测。[A07 剩余范围](todo.md#p3--发布验收与待输入项)
+
 ## 2026-12-03 供应商用量与流结束标记
 
 基于 `b68416b`，在本地 HTTP 服务回放合成 JSON 和 SSE，使用真实客户端解码。
