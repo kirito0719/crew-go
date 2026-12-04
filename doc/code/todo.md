@@ -4,6 +4,8 @@
 
 **A07 已通过 OnePaaS 四轮真模型验收。** `qwen3.8-max` 在同一段对话中连续三轮返回推理内容，第四轮关闭 thinking 后仍根据历史答出 39。实测核对了每轮发出的开关、对话正文和推理历史。百炼、DeepSeek 和 Claude 的官方变体及真实流中途关闭仍待验收。[四轮实测记录](backlog-audit.md#2026-12-04-a07-onepaas-四轮验收)
 
+**A07 推理中途关闭流已有独立验收入口。** 本地已观测到消费端关闭后 HTTP 请求取消、响应体释放和服务端断连。真模型可用同一入口复跑。[本地对照](backlog-audit.md#推理中途关闭流的本地复核) · [复跑命令](../description/testing-conventions.md#a07-推理中途关闭流)
+
 ## 2026-12-03 进度
 
 **本轮 OnePaaS 全量通过。** 审计覆盖 12 月 2–3 日的 13 个提交。修复工单迟到派发、路由缓存与评分、Graph 和 Plan 验收、超时记录及归档计费后，验证了本地回归和真模型链路。OnePaaS 运行无缓存 `make test-all`，59 条包测试结果通过，12 项教学与 3 项业务对照全部执行，0 项跳过。[审计证据](backlog-audit.md#2026-12-03-两日优化复审) · [前次基线](../../example/decision/trajectory_eval/orchestration-results.md#2026-12-03-复核)

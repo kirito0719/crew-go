@@ -105,10 +105,6 @@ func (round replayRound) check(body io.Reader, provider string) error {
 func checkReplay(t *testing.T, provider string, base http.RoundTripper) {
 	t.Helper()
 	m := testllm.NewWithHTTPClient(provider, 0, &http.Client{Transport: replayTransport{base, provider}})
-	toggle := qwen.WithEnableThinkingOption
-	if provider == "deepseek" {
-		toggle = deepseek.WithThinkingOption
-	}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
 	ctx = compose_v2.WithThreadIDCtx(ctx, "thinking-smoke")
@@ -121,7 +117,7 @@ func checkReplay(t *testing.T, provider string, base http.RoundTripper) {
 		history = append(history, wireMessage{Role: "user", Content: q.prompt})
 		runCtx := context.WithValue(ctx, replayRoundKey{}, replayRound{history: slices.Clone(history), enabled: enabled})
 		events, err := agent.Run(runCtx, agent_v2.NewRunSession(), schema.UserMessage(q.prompt),
-			agent_v2.WithRunModelOptions(toggle(enabled), model.WithMaxTokens(2048)))
+			agent_v2.WithRunModelOptions(thinkingOption(provider, enabled), model.WithMaxTokens(2048)))
 		if err != nil {
 			t.Fatalf("第 %d 轮请求失败: %v", i+1, err)
 		}
@@ -148,13 +144,25 @@ func checkReplay(t *testing.T, provider string, base http.RoundTripper) {
 	}
 }
 
-// TestSmoke_ThinkingReplay 验证所选服务的 Qwen 或 DeepSeek 接口。OnePaaS 使用网关上的 Qwen。
-func TestSmoke_ThinkingReplay(t *testing.T) {
+func thinkingOption(provider string, enabled bool) model.Option {
+	if provider == "deepseek" {
+		return deepseek.WithThinkingOption(enabled)
+	}
+	return qwen.WithEnableThinkingOption(enabled)
+}
+
+func thinkingProvider(t *testing.T) string {
+	t.Helper()
 	envloader.Load()
 	if strings.TrimSpace(os.Getenv("CREW_TEST_PROVIDER")) == "openai" {
 		t.Skip("本用例验证 Qwen 和 DeepSeek 的 thinking 开关")
 	}
-	provider := testllm.Provider(t)
+	return testllm.Provider(t)
+}
+
+// TestSmoke_ThinkingReplay 验证所选服务的 Qwen 或 DeepSeek 接口。OnePaaS 使用网关上的 Qwen。
+func TestSmoke_ThinkingReplay(t *testing.T) {
+	provider := thinkingProvider(t)
 	t.Logf("服务 %s", provider)
 	checkReplay(t, provider, http.DefaultTransport)
 }

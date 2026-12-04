@@ -70,6 +70,14 @@ CREW_TEST_PROVIDER=onepaas go test -count=1 -tags=integration -v -run '^TestSmok
 
 OnePaaS 选择支持 `enable_thinking` 的 Qwen 模型。百炼直连用 `CREW_TEST_PROVIDER=qwen`，DeepSeek 官方使用 `CREW_TEST_PROVIDER=deepseek`。同目录的 `TestAdv_ThinkingReplayFixture` 用本地 TLS 服务走同一个入口，另有缺失推理历史和错误开关的反例。两者随 `make test-all` 运行。
 
+### A07 推理中途关闭流
+
+`TestSmoke_ThinkingClose` 启用 thinking，发送一条合成算术题。消费端收到首个非空推理片段后主动调用 `reader.Close()`。通过条件是调用方上下文仍有效，流的 HTTP 请求已取消，客户端已释放响应体。若先收到正文、拒答、工具调用或结束原因，或关闭时响应体已读至 EOF，用例会失败。服务端停止生成的时刻和计费仍需供应商侧证据。[验收入口与本地反例](../../example/model/thinking_smoke/close_test.go)
+
+```bash
+CREW_TEST_PROVIDER=onepaas go test -count=1 -tags=integration -v -run '^TestSmoke_ThinkingClose$' ./example/model/thinking_smoke
+```
+
 ### 千问默认用例的模型候选
 
 使用千问默认服务的测试和示例通过候选列表选模型，带日期的固定快照在前、滚动别名兜底。
