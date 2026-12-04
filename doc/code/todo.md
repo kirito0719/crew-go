@@ -2,9 +2,9 @@
 
 ## 2026-12-04 进度
 
-**A07 已通过 OnePaaS 四轮真模型验收。** `qwen3.8-max` 在同一段对话中连续三轮返回推理内容，第四轮关闭 thinking 后仍根据历史答出 39。实测核对了每轮发出的开关、对话正文和推理历史。百炼、DeepSeek 和 Claude 的官方变体及真实流中途关闭仍待验收。[四轮实测记录](backlog-audit.md#2026-12-04-a07-onepaas-四轮验收)
+**A07 已通过 OnePaaS 四轮真模型验收。** `qwen3.8-max` 在同一段对话中连续三轮返回推理内容，第四轮关闭 thinking 后仍根据历史答出 39。实测核对了每轮发出的开关、对话正文和推理历史。[四轮实测记录](backlog-audit.md#2026-12-04-a07-onepaas-四轮验收)
 
-**A07 推理中途关闭流已有独立验收入口。** 本地已观测到消费端关闭后 HTTP 请求取消、响应体释放和服务端断连。真模型可用同一入口复跑。[本地对照](backlog-audit.md#推理中途关闭流的本地复核) · [复跑命令](../description/testing-conventions.md#a07-推理中途关闭流)
+**A07 已通过 OnePaaS 真模型推理中途关闭流验收。** 一条合成请求收到首个非空推理片段后，客户端主动关闭流，HTTP 请求随即取消，响应体释放，调用方上下文仍有效。A07 剩余百炼、DeepSeek 和 Claude 官方变体的验收。[实测记录](backlog-audit.md#onepaas-真模型推理中途关闭流) · [复跑命令](../description/testing-conventions.md#a07-推理中途关闭流)
 
 ## 2026-12-03 进度
 
@@ -88,7 +88,7 @@ A03 缓存回归补验了两个进程先后完成不同样本、模型名 `org/m
 | ID | 类型 | 待办 | 完成条件和证据 |
 | --- | --- | --- | --- |
 | A06 | 验收 | Anthropic 真流、错误分类与服务端上下文清理 | 核对空闲流处理、SSE 间隔、真实计费拒绝及 prompt-too-long 原文的可识别性。跑 `TestSmoke_ContextEditing` 确认两种清理的实际统计、与 compaction 组合的请求以及严格前缀回放。另核对实际触发压缩后的交互和编辑前后的缓存用量。依赖 `ANTHROPIC_API_KEY` 与实际返回条件。 [流式冒烟命令](../description/smoke-test-recipes.md) · [清理冒烟](../../example/model/anthropic_smoke/context_editing_test.go) |
-| A07 | 验收 | 跑齐 thinking 多轮回放、关停和 provider 变体 | OnePaaS 上的 Qwen 已通过四轮真模型回放与按请求关闭 thinking。Qwen、DeepSeek 的本地 HTTP 回归也覆盖推理中途关闭流。剩余验收包括真实流中途关闭，以及百炼、DeepSeek 和 Claude 的官方变体。Anthropic 的空闲和计费见 A06。历史 TODO 570。[四轮复跑方式](../description/testing-conventions.md#a07-四轮-thinking-回放) · [本地回归](../../agent_v2/thinking_replay_http_test.go) |
+| A07 | 验收 | 跑齐 thinking 多轮回放、关停和 provider 变体 | OnePaaS 上的 Qwen 已实测四轮回放、按请求关闭 thinking 和推理中途关闭流。Qwen、DeepSeek 的本地 HTTP 回归也观察到服务端断连。百炼、DeepSeek 和 Claude 的官方变体仍待实测。Anthropic 的空闲和计费见 A06。历史 TODO 570。[四轮复跑方式](../description/testing-conventions.md#a07-四轮-thinking-回放) · [真流关闭记录](backlog-audit.md#onepaas-真模型推理中途关闭流) · [本地回归](../../agent_v2/thinking_replay_http_test.go) |
 | A09 | 验收 | Plan Web 生产入口与生命周期 | 本地验证 HTTPS 反代、Cookie 隔离、挂起与终态 TTL、SSE 背压及成功终态写入故障恢复。目标入口仍需验鉴权、代理设置及故障恢复。共享 Redis 迁移、双副本切换和跨副本续跑暂缓。 [ISSUE-90](../issue/issue-90-plan-chat-web-lifecycle-prod.md) · [恢复回归](../../example/orchestration/plan_chat_web/completion_recovery_test.go) |
 | A15 | 验收 | 把 Anthropic 回放的隐藏 thinking 纳入预算核对 | `CountInputTokens` 已通过签名回放与请求字段的本地回归。用 `TestSmoke_ThinkingInputTokens` 比较签名、可见文本、实际输入用量与本地估算，确定压缩触发点。需要 Anthropic 凭据。历史 TODO 329。 [计数入口](../../model/anthropic/token_count.go) · [实测用例](../../example/model/anthropic_smoke/anthropic_smoke_test.go) |
 | Q01 | 待输入 | 真实 Sandbox 后端一致性 | 选定后端后验证远端进程终止、网络、挂载及资源限制。可空退出码和工具侧取消契约已落地。 [沙箱契约](../v2/sandbox.md) |

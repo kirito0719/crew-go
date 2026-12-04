@@ -17,13 +17,19 @@
 | 3 | 上一轮结果减去 5 | 开 | 13 | 有 |
 | 4 | 上一轮结果乘以 3 | 关 | 39 | 无 |
 
-另行运行 `GOFLAGS=-count=1 make test-all` 通过，默认配置下跳过 15 个可选真模型用例。推理过程中主动关闭真实流、百炼与 DeepSeek 直连及 Claude 变体仍待实测。[A07 剩余范围](todo.md#p3--发布验收与待输入项)
+另行运行 `GOFLAGS=-count=1 make test-all` 通过，默认配置下跳过 15 个可选真模型用例。[A07 剩余范围](todo.md#p3--发布验收与待输入项)
 
 ### 推理中途关闭流的本地复核
 
 本地 TLS 服务发出推理增量后保持连接，客户端主动关闭 reader。HTTP 请求随即取消，响应体释放，服务端观察到断连。直接返回正文，以及响应体已读到 EOF 后才取消请求，均未通过验收。临时移除主动关闭操作后，同一正例在 3 秒后因响应体仍打开而失败。恢复后，关闭流与四轮回放的本地回归在 race 检测下连续通过 20 次。[验收入口与反例](../../example/model/thinking_smoke/close_test.go) · [真模型复跑命令](../description/testing-conventions.md#a07-推理中途关闭流)
 
 最终版 `GOFLAGS=-count=1 make test-all` 通过，包含关闭流的正反例，默认配置跳过 15 个可选真模型用例。冒烟包的 `go vet -tags=integration` 通过。
+
+### OnePaaS 真模型推理中途关闭流
+
+在 `575f59d` 上运行 `TestSmoke_ThinkingClose`。测试向 OnePaaS 原网关发出 1 条合成算术请求，请求模型为 `qwen3.8-max`，开启流式与 thinking，输出上限 512 token。收到首个非空推理片段时尚未收到正文或结束原因，消费端随即调用 `reader.Close()`。从调用到确认 HTTP 请求取消并释放响应体耗时 218.959 微秒，当时响应体尚未读到 EOF，调用方上下文仍有效。整个用例用时 1.79 秒。供应商后台停止生成的时刻和账单需要服务端记录核实。[验收断言](../../example/model/thinking_smoke/close_test.go) · [复跑方式](../description/testing-conventions.md#a07-推理中途关闭流)
+
+同一轮另以默认本地配置运行 `GOFLAGS=-count=1 make test-all`，根模块、Redis、SQL、ZooKeeper 子模块和示例集成测试全部通过。15 个可选真模型用例按配置跳过。
 
 ## 2026-12-03 供应商用量与流结束标记
 
