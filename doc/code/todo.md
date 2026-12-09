@@ -1,5 +1,44 @@
 # 项目待办
 
+## 2026-12-09 待办总览
+
+以 `test` 的 `400bf36` 为基线。仓内开放 **15 项编号待办**，其中 **8 项待验收、7 项待输入**。P1 为 0 项，下面的 P2、P3 表分别列出 3 项和 12 项。[仓内问题索引](../issue/issues.md) · [逐条核验台账](backlog-audit.md)
+
+当前可以在本地推进 **A07 的 Claude 验收用例**。已有 Claude 冒烟覆盖两次 Run 和签名回放，四轮算术用例的入口支持 Qwen 与 DeepSeek。可先用本地 Anthropic Messages 响应验证前三轮的签名块回放、第四轮所选模型支持的 thinking 配置，以及在推理片段后关闭流。供应商是否接受相同请求，留到官方端点实测。[Claude 冒烟](../../example/model/anthropic_smoke/anthropic_smoke_test.go) · [四轮回放入口](../../example/model/thinking_smoke/replay_test.go)
+
+## 外部验收条件
+
+表中“验收”表示已有实现，需要集成测试、供应商响应或目标环境来确认。“待输入”表示框架方向已定，下一步需要业务样本、部署条件或应用策略。缺陷以可复现问题或实际调用契约不一致为依据，能力缺口按独立的功能完成条件登记。
+
+## P2 · 业务回归与发布验收
+
+| ID | 类型 | 待办 | 完成条件和证据 |
+| --- | --- | --- | --- |
+| A02 | 验收 | 发版候选 CI 与存档升级 | 收集发布 SHA 对应的 PostgreSQL/MySQL CI 结果。在实际启用的后端验证旧挂起档、迁移与回退。共用存档的互斥和跨副本恢复验收暂缓。 [CI](../../.gitlab-ci.yml) · [升级说明](../release/next.md) |
+| A03 | 验收 | 路由模型接管门槛 | 仓内已有真服务报告与按输入、配置指纹做的离线回放。用当前业务的脱敏样本、人工标签及候选模型结果确定错路由率、承接率和端到端 P95 门槛。 [样本格式](../../example/decision/routing_eval/dataset.go) · [历史实测](../../example/decision/routing_eval/REPORT.md) · [接入和评测](../v2/route-decider.md) · [回放测试](../../example/decision/routing_eval/replay_test.go) |
+| A05 | 验收 | Qwen 真模型链路和 A2A | 本地回归覆盖工具分片与流式替换。OnePaaS 上的 Qwen 已通过 A2A 三段、四层 Plan、六种编排矩阵、Skill Action、工具审批和存档恢复。百炼官方直连待额度可用后复测。 [本地回归](../../example/a2a/llm_smoke/main_test.go) · [冒烟命令](../description/smoke-test-recipes.md) |
+
+## P3 · 发布验收与待输入项
+
+| ID | 类型 | 待办 | 完成条件和证据 |
+| --- | --- | --- | --- |
+| A06 | 验收 | Anthropic 真流、错误分类与服务端上下文清理 | 核对空闲流处理、SSE 间隔、真实计费拒绝及 prompt-too-long 原文的可识别性。跑 `TestSmoke_ContextEditing` 确认两种清理的实际统计、与 compaction 组合的请求以及严格前缀回放。另核对实际触发压缩后的交互和编辑前后的缓存用量。依赖 `ANTHROPIC_API_KEY` 与实际返回条件。 [流式冒烟命令](../description/smoke-test-recipes.md) · [清理冒烟](../../example/model/anthropic_smoke/context_editing_test.go) |
+| A07 | 验收 | 跑齐 thinking 多轮回放、关停和 provider 变体 | OnePaaS 上的 Qwen 已实测四轮回放、按请求关闭 thinking 和推理中途关闭流。Qwen、DeepSeek 的本地 HTTP 回归也观察到服务端断连。百炼、DeepSeek 和 Claude 的官方变体仍待实测。Anthropic 的空闲和计费见 A06。历史 TODO 570。[四轮复跑方式](../description/testing-conventions.md#a07-四轮-thinking-回放) · [真流关闭记录](backlog-audit.md#onepaas-真模型推理中途关闭流) · [本地回归](../../agent_v2/thinking_replay_http_test.go) |
+| A09 | 验收 | Plan Web 生产入口与生命周期 | 本地验证 HTTPS 反代、Cookie 隔离、挂起与终态 TTL、SSE 背压及成功终态写入故障恢复。目标入口仍需验鉴权、代理设置及故障恢复。共享 Redis 迁移、双副本切换和跨副本续跑暂缓。 [ISSUE-90](../issue/issue-90-plan-chat-web-lifecycle-prod.md) · [恢复回归](../../example/orchestration/plan_chat_web/completion_recovery_test.go) |
+| A15 | 验收 | 把 Anthropic 回放的隐藏 thinking 纳入预算核对 | `CountInputTokens` 已通过签名回放与请求字段的本地回归。用 `TestSmoke_ThinkingInputTokens` 比较签名、可见文本、实际输入用量与本地估算，确定压缩触发点。需要 Anthropic 凭据。历史 TODO 329。 [计数入口](../../model/anthropic/token_count.go) · [实测用例](../../example/model/anthropic_smoke/anthropic_smoke_test.go) |
+| Q08 | 验收 | 让 Claude 的签名 thinking 与压缩、工具和缓存前缀共存 | 服务端压缩从有效摘要开始回放，超窗重试按实际摘要窗口裁剪。调整无关 `ExtraBody` 字段时保留签名历史和工具定义的原始序列化。剩余真 API 验收核对 System 与工具集实际变化时的丢块和缓存读写量。历史 TODO 321、352、525。 [送模契约](../v2/model-adaptation.md#54-跟-crew-go-其他功能的冲突) · [本地回归](../../model/anthropic/replay_resume_test.go) |
+| Q01 | 待输入 | 真实 Sandbox 后端一致性 | 选定后端后验证远端进程终止、网络、挂载及资源限制。可空退出码和工具侧取消契约已落地。 [沙箱契约](../v2/sandbox.md) |
+| Q06 | 待输入 | 只读 RCA 试点 | 提供脱敏标注事故和数据源，比较固定取证图的错误归因率与调查时间，再评估动态补查。 [应用提案](../v2/fault-analysis-system.md) |
+| Q12 | 待输入 | 业务写入重放与持久额度 | 给出实际写操作的幂等键、权威回执、计量单位和预算耗尽策略后再扩展。 [后台任务](../v2/durable-background-agent.md) |
+| Q14 | 待输入 | Code Mode 试点 | 提供可对照的多工具任务轨迹和实际隔离后端，验证授权、重放及模型轮数收益。 |
+| Q17 | 待输入 | 数据保留、导出与索引 | 确认各类数据期限、导出目标和脱敏要求，以及数据库真实负载后，再验证导出恢复、清理范围与索引成本。 |
+| Q18 | 待输入 | Plan、Reflect 决策模型试点 | 提供代表性任务、评分细则、人审与误放行成本，再决定启用范围。 [固定图和规划对照](../../example/decision/trajectory_eval/plan_comparison_test.go) |
+| Q27 | 待输入 | 版本化业务状态迁移 | 给出首组源、目标状态结构及回退要求后设计具体转换。启用版本绑定的旧任务继续由原版本工厂处理。 [挂起版本回归](../../sql/agui_workflow_version_test.go) |
+
+另有两项后续工作按条件启动。OpenAI 官方的 15 个评测用例等可用出口后复测，上次遇到 TLS 握手 EOF 或地区限制 403。专用模型训练等积累可复现且有业务判分的失败轨迹后再决定。[OpenAI 复测记录](../../example/decision/trajectory_eval/orchestration-results.md#2026-12-03-复核) · [综合调研实验](#2026-12-02-综合调研实验)
+
+既有 10 项设计已完成取舍，Q05、Q11、Q13 已结案，Q08 已完成本地修复，转入 Claude 实机验收。当前部署使用独立存档，A02、A09 的共用存档升级和跨副本恢复暂缓。[设计决定](../description/three-way-comparison/design-decisions-20261201.md) · [逐条核验台账](backlog-audit.md) · [历史 TODO](todo-history.md) · [仓内 Issue 索引](../issue/issues.md)
+
 ## 2026-12-04 进度
 
 **A07 已通过 OnePaaS 四轮真模型验收。** `qwen3.8-max` 在同一段对话中连续三轮返回推理内容，第四轮关闭 thinking 后仍根据历史答出 39。实测核对了每轮发出的开关、对话正文和推理历史。[四轮实测记录](backlog-audit.md#2026-12-04-a07-onepaas-四轮验收)
@@ -16,16 +55,6 @@
 
 **A06、A07、A15 本地补验。** Claude 的生成与流式调用现在区分未报告用量和明确报告零。模拟末帧只补缓存写入，成功与拒答均保留已报告的 9 个输出 token。Qwen 等兼容客户端对形如 `[DONE]tail` 的损坏帧也完成了回归。供应商实机条件仍见下表。[回归记录](backlog-audit.md#2026-12-03-供应商用量与流结束标记)
 
-**仓内仍有 15 项编号待办**，其中 8 项待验收、7 项待业务或环境输入。P1 为 0 项，P2 为 3 项，P3 为 12 项。当前优先推进以下三项，完整条件见 [P2 清单](#p2--业务回归与发布验收) 和 [P3 清单](#p3--发布验收与待输入项)。
-
-| P2 项 | 具备什么条件后可以继续 |
-| --- | --- |
-| A02 发版与存档升级 | 有发布候选 SHA 后，核对该提交的 PostgreSQL/MySQL CI，在实际后端验证旧挂起档迁移及回退。 |
-| A03 路由模型接管门槛 | 取得脱敏请求、逐条正确分支和可用的候选服务后，测错路由率、承接率及整次耗时 P95。 |
-| A05 Qwen 与 A2A | OnePaaS 已完成编排矩阵和三项工具、存档验收。百炼直连待有可用额度后复测。 |
-
-既有 10 项设计已完成取舍，Q05、Q11、Q13 已结案，Q08 已完成本地修复，转入 Claude 实机验收。当前部署使用独立存档，A02、A09 的共用存档升级和跨副本恢复暂缓。[设计决定](../description/three-way-comparison/design-decisions-20261201.md) · [逐条核验台账](backlog-audit.md) · [历史 TODO](todo-history.md) · [仓内 Issue 索引](../issue/issues.md)
-
 ## 2026-12-02 综合调研实验
 
 四项实验均已完成本地验证，后三项也已用 OnePaaS 实测。各实验以业务终态、实际工具调用和下游回执判分。[两仓综合报告与实验设计](../description/three-way-comparison/industry-survey-20261202.md#实验优先级)
@@ -39,7 +68,6 @@
 
 - [x] 路由评测已分别采集末次调用与整次耗时。模拟首次失败 30 毫秒、退避 2 秒、末次成功 10 毫秒，整次为 2,040 毫秒。旧记录离线回放继续显示末次耗时，缺少整次计时的样本单列覆盖数。 [计时回归](../../example/decision/routing_eval/replay_test.go) · [报告口径](../v2/route-decider.md)
 - [x] A03、审批轨迹及四项实验共用逐次评分。固定轮数区分新预测、暖缓存与离线回放；单列轨迹、业务终态、待答、等待和按成功次数分摊的费用。旧记录的缺测值保留。三轮轨迹 12/12 符合预期，9/12 业务完成，仍有 3 个待答；业务 pass@3 与 pass^3 均为 3/4。另四项本地实验共 102 次，其中 3 次入队后撤权保留待对账，轨迹通过、业务仍未终结。外部计费与业务接管门槛仍由下表对应事项验收。[运行与计分](../../example/decision/eval_summary/README.md) · [分母和费用回归](../../internal/evalreport/report_test.go)
-- [ ] 累积可复现且有业务判分的失败轨迹后，再决定是否试专用模型训练。真实费用、上线阈值和后端验收分别归回原 A、Q 项。
 
 ## 2026-12-02 路由评测复核
 
@@ -68,37 +96,6 @@ A03 缓存回归补验了两个进程先后完成不同样本、模型名 `org/m
 | Q01、Q11、Q14 | 沙箱工具在构造时拒绝空后端，在派发前检查取消；桩验证执行中的取消能传回。用共享 MCP 目录重跑跨成员检索、审批及工具派发隔离。 [沙箱回归](../../sandbox/tool_test.go) · [成员策略](../../agent_v2/tool_search_member_policy_test.go) | 沙箱运行时的隔离和远端终止需实际后端。默认审批和 Code Mode 可执行范围需应用策略。 |
 | Q12、Q13 | SQLite 重跑进程退出接手和历史写入确认丢失。修复可恢复历史把批末旧提交标记误认为本批回执的问题，覆盖过期游标和同标记前有新正文的批次。 [历史回归](../../agent_v2/history_recovery_internal_test.go) | 外部副作用的重放契约、任务预算，以及放弃任务的原话保留范围需应用决定。 |
 | Q06、Q17、Q18 | Q06 的指标、调用链和变更关联已有本地桩记录。本轮重跑 SQLite 转存保留期，以及固定图和 Plan 的三个对照任务。 [既有 RCA 探针记录](../description/three-way-comparison/backlog-review-20261127.md#q06--故障分析-rca) · [转存](../../sql/microcompact_retention_test.go) · [规划对照](../../example/decision/trajectory_eval/plan_comparison_test.go) | RCA 准确率需要标注事故；数据保留和索引需要部署负载；Plan、Reflect 的接管门槛需要任务评分和人审标准。 |
-
-## 外部验收条件
-
-表中“验收”表示已有实现，需要集成测试、供应商响应或目标环境来确认。“待输入”表示框架方向已定，下一步需要业务样本、部署条件或应用策略。缺陷以可复现问题或实际调用契约不一致为依据，能力缺口按独立的功能完成条件登记。
-
-发布验收另按前置条件安排。A02、A09 需要发布候选或目标环境。A03 需要脱敏的业务请求及每条请求的正确分支，例如“查发货进度”交给订单物流，“查退款进度”交给退货退款，再用候选模型测接管门槛。A05、A06、Q08 以及 A07、A15 的真模型部分需要相应供应商和可用凭据。[路由样本格式](../../example/decision/routing_eval/dataset.go)
-
-## P2 · 业务回归与发布验收
-
-| ID | 类型 | 待办 | 完成条件和证据 |
-| --- | --- | --- | --- |
-| A02 | 验收 | 发版候选 CI 与存档升级 | 收集发布 SHA 对应的 PostgreSQL/MySQL CI 结果。在实际启用的后端验证旧挂起档、迁移与回退。共用存档的互斥和跨副本恢复验收暂缓。 [CI](../../.gitlab-ci.yml) · [升级说明](../release/next.md) |
-| A03 | 验收 | 路由模型接管门槛 | 仓内已有真服务报告与按输入、配置指纹做的离线回放。用当前业务的脱敏样本、人工标签及候选模型结果确定错路由率、承接率和端到端 P95 门槛。 [历史实测](../../example/decision/routing_eval/REPORT.md) · [接入和评测](../v2/route-decider.md) · [回放测试](../../example/decision/routing_eval/replay_test.go) |
-| A05 | 验收 | Qwen 真模型链路和 A2A | 本地回归覆盖工具分片与流式替换。OnePaaS 上的 Qwen 已通过 A2A 三段、四层 Plan、六种编排矩阵、Skill Action、工具审批和存档恢复。百炼官方直连待额度可用后复测。 [本地回归](../../example/a2a/llm_smoke/main_test.go) · [冒烟命令](../description/smoke-test-recipes.md) |
-
-## P3 · 发布验收与待输入项
-
-| ID | 类型 | 待办 | 完成条件和证据 |
-| --- | --- | --- | --- |
-| A06 | 验收 | Anthropic 真流、错误分类与服务端上下文清理 | 核对空闲流处理、SSE 间隔、真实计费拒绝及 prompt-too-long 原文的可识别性。跑 `TestSmoke_ContextEditing` 确认两种清理的实际统计、与 compaction 组合的请求以及严格前缀回放。另核对实际触发压缩后的交互和编辑前后的缓存用量。依赖 `ANTHROPIC_API_KEY` 与实际返回条件。 [流式冒烟命令](../description/smoke-test-recipes.md) · [清理冒烟](../../example/model/anthropic_smoke/context_editing_test.go) |
-| A07 | 验收 | 跑齐 thinking 多轮回放、关停和 provider 变体 | OnePaaS 上的 Qwen 已实测四轮回放、按请求关闭 thinking 和推理中途关闭流。Qwen、DeepSeek 的本地 HTTP 回归也观察到服务端断连。百炼、DeepSeek 和 Claude 的官方变体仍待实测。Anthropic 的空闲和计费见 A06。历史 TODO 570。[四轮复跑方式](../description/testing-conventions.md#a07-四轮-thinking-回放) · [真流关闭记录](backlog-audit.md#onepaas-真模型推理中途关闭流) · [本地回归](../../agent_v2/thinking_replay_http_test.go) |
-| A09 | 验收 | Plan Web 生产入口与生命周期 | 本地验证 HTTPS 反代、Cookie 隔离、挂起与终态 TTL、SSE 背压及成功终态写入故障恢复。目标入口仍需验鉴权、代理设置及故障恢复。共享 Redis 迁移、双副本切换和跨副本续跑暂缓。 [ISSUE-90](../issue/issue-90-plan-chat-web-lifecycle-prod.md) · [恢复回归](../../example/orchestration/plan_chat_web/completion_recovery_test.go) |
-| A15 | 验收 | 把 Anthropic 回放的隐藏 thinking 纳入预算核对 | `CountInputTokens` 已通过签名回放与请求字段的本地回归。用 `TestSmoke_ThinkingInputTokens` 比较签名、可见文本、实际输入用量与本地估算，确定压缩触发点。需要 Anthropic 凭据。历史 TODO 329。 [计数入口](../../model/anthropic/token_count.go) · [实测用例](../../example/model/anthropic_smoke/anthropic_smoke_test.go) |
-| Q01 | 待输入 | 真实 Sandbox 后端一致性 | 选定后端后验证远端进程终止、网络、挂载及资源限制。可空退出码和工具侧取消契约已落地。 [沙箱契约](../v2/sandbox.md) |
-| Q06 | 待输入 | 只读 RCA 试点 | 提供脱敏标注事故和数据源，比较固定取证图的错误归因率与调查时间，再评估动态补查。 [应用提案](../v2/fault-analysis-system.md) |
-| Q08 | 验收 | 让 Claude 的签名 thinking 与压缩、工具和缓存前缀共存 | 服务端压缩从有效摘要开始回放，超窗重试按实际摘要窗口裁剪。调整无关 `ExtraBody` 字段时保留签名历史和工具定义的原始序列化。剩余真 API 验收核对 System 与工具集实际变化时的丢块和缓存读写量。历史 TODO 321、352、525。 [送模契约](../v2/model-adaptation.md#54-跟-crew-go-其他功能的冲突) · [本地回归](../../model/anthropic/replay_resume_test.go) |
-| Q12 | 待输入 | 业务写入重放与持久额度 | 给出实际写操作的幂等键、权威回执、计量单位和预算耗尽策略后再扩展。 [后台任务](../v2/durable-background-agent.md) |
-| Q14 | 待输入 | Code Mode 试点 | 提供可对照的多工具任务轨迹和实际隔离后端，验证授权、重放及模型轮数收益。 |
-| Q17 | 待输入 | 数据保留、导出与索引 | 确认各类数据期限、导出目标和脱敏要求，以及数据库真实负载后，再验证导出恢复、清理范围与索引成本。 |
-| Q18 | 待输入 | Plan、Reflect 决策模型试点 | 提供代表性任务、评分细则、人审与误放行成本，再决定启用范围。 [固定图和规划对照](../../example/decision/trajectory_eval/plan_comparison_test.go) |
-| Q27 | 待输入 | 版本化业务状态迁移 | 给出首组源、目标状态结构及回退要求后设计具体转换。启用版本绑定的旧任务继续由原版本工厂处理。 [挂起版本回归](../../sql/agui_workflow_version_test.go) |
 
 ## 已关闭及归并去向
 

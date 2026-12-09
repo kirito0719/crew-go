@@ -12,7 +12,7 @@ HTTP 400: {"error":{"message":"The `reasoning_content` in the thinking mode
 must be passed back to the API.","type":"invalid_request_error"}}
 ```
 
-## 现象
+## 修复前的现象
 
 `model/openai` client (基础适配器,DeepSeek / Qwen 共用) 在 `Generate` /
 `Stream` 返回的 `*schema.Message` 不存 `reasoning_content` 字段; 下一轮把
@@ -38,7 +38,7 @@ assistant 的 reasoning_content 原样回传**——服务端用于继续推理�
 | **LangGraph** | ❌ 无 first-class, 用 `additional_kwargs` 动态扩展 (langchain BaseMessage) | 灵活但易出错 |
 | **crew-go** (本 ISSUE 前) | ❌ silent 丢弃 | — |
 
-## 根因
+## 修复前的根因
 
 1. **`model/openai` client** 不解析 / 不存 `reasoning_content` 字段
 2. **`schema.Message`** 没有 `ReasoningContent` 字段对应位
@@ -63,12 +63,12 @@ assistant 的 reasoning_content 原样回传**——服务端用于继续推理�
 **验证**: `TestAdv_01_BasicAgent` 多轮场景 ed4792e 测试时 1.5s 后 400 → 本 fix
 后 PASS (5.77s 含真实 LLM 多轮 + 工具调用 + 退款流程聚合).
 
-**业务用法**:
+**2026-05-17 临时方案用法**
 ```go
 // 默认 (thinking disabled, 多轮安全)
 m := deepseek.NewClient(apiKey, "")
 
-// 真要 thinking (业务自处理多轮回传, 见长期方案)
+// 启用 thinking。下方长期方案落地后，框架会回传推理历史。
 m := deepseek.NewClient(apiKey, "", deepseek.WithThinking(true))
 ```
 
@@ -98,14 +98,9 @@ m := deepseek.NewClient(apiKey, "", deepseek.WithThinking(true))
 - `model/openai/client.go` — base OpenAI adapter (本 session 加 WithExtraBody)
 - `model/deepseek/client.go` — DeepSeek 适配 (本 session 加 WithThinking + 默认关)
 - `schema/message.go` — Message type alias (来自 modules/common)
-- `modules/common/message.go` — spec Message struct (含 Content / ContentBlocks 但
-  无 ReasoningContent — 长期方案需加)
-- `agent_v2/basic_agent.go` ReAct 多轮回传 — 拼 LLM input 时调 ChatModel.WithTools
+- `modules/common/message.go` 定义 `Message.ReasoningContent`，`schema.Message` 通过类型别名复用该字段。[消息定义](../../modules/common/message.go) · [类型别名](../../schema/message.go)
+- `model/openai` 解码推理内容并在后续请求中回传。BasicAgent 跨 Run 回放和消费端中途关闭流均有 HTTP 回归。[协议回归](../../model/openai/reasoning_test.go) · [跨 Run 回归](../../agent_v2/thinking_replay_http_test.go)
 
-## 重审时机
+## 后续验收
 
-- 测试覆盖加 thinking model 多轮场景必修 (业务要用 thinking 推理时)
-- DeepSeek / Qwen3 thinking 模型在生产路径常见 → 修优先级 MED → 上线前评估
-  thinking-mode 真业务诉求强度决定是否实施长期方案
-- 临时关 thinking 不影响 framework 路径正确性, 仅模型推理能力差异 (DeepSeek
-  普通 chat 仍可用 tool_call + 多轮 + HITL 全套)
+OnePaaS 上的 Qwen 已通过同一会话前三轮开启 thinking、第四轮关闭 thinking 的真模型回放，也已验证推理中途关闭 HTTP 流。百炼、DeepSeek 和 Claude 官方变体的验收统一记在 A07。[实测台账](../code/backlog-audit.md#2026-12-04-a07-onepaas-四轮验收) · [现行待办](../code/todo.md#p3--发布验收与待输入项)
