@@ -6,6 +6,23 @@
 
 **证据口径**。以可达提交、当前生产路径和现存回归确认现行契约。只有历史结论或旧符号的记录保留为档案。导入文档中的部分短 SHA 在本地现有历史中无法解析，不能单独证明关闭。源码推导与本次实跑分别注明。本轮在基线复跑 `make test`，根模块、Redis、SQL 和 ZooKeeper 四组全部通过，另实测 ISSUE-24 的双槽存档问题。已有发布和凭据依赖用例的通过记录另列，剩余目标 CI、真实 provider 和业务数据验收见 A02、A03、A05–A07。
 
+## 2026-12-09 非 Claude 待办复核
+
+从 `12be31f` 复核 12 项含非 Claude 工作的编号。下表记录本轮实跑。A06、A15、Q08 和 A07 的 Claude 部分暂缓。
+
+| 编号 | 本轮结果 | 仍需外部提供 |
+| --- | --- | --- |
+| A02、Q27 | PostgreSQL 16.9 的三种 pgx 模式和 MySQL 8.0.35 的两种参数模式，均在私有 Unix 套接字上的临时实例通过 CI 同款 race 套件。两库都覆盖有版本和无版本的旧审批，缺旧工厂时原档保留，补回后只执行旧分支，新任务走新版本。Redis 旧键迁移另通过定向 race。 | 发布 SHA 的 GitLab 作业结果、部署使用的存量挂起档，以及 Q27 首组业务状态结构和回退要求。[集成入口](../../sql/conformance_integration_test.go) · [版本回归](../../sql/agui_workflow_version_test.go) |
+| A03 | 百炼决策模型、Qwen 分类器、两者的级联通过同一 OnePaaS 网关评测。三个单意图合成样本共九条预测全部命中标签，清空网关密钥后九条均可离线回放。另给出同时寄件和退款的请求，在阈值 1 时首档置信度 0.04，实际升级至 Qwen，输出 `shipping`，预设标签为 `refund`。这条记录用于核对升级和错路由计分。 | 业务脱敏样本、人工标签及部署门槛，尤其是多意图分歧如何计分。[网关评测命令](../v2/route-decider.md#用外部业务样本复测) |
+| A05、A07 | A05 用 OnePaaS 的 `qwen3.8-max` 重跑，工具互通、流式 artifact 和远端挂起补答三段通过。A07 的 OnePaaS Qwen 与官方 DeepSeek 已于同日通过四轮回放和中途关流。 | 百炼直连额度。同日六个候选均返回 HTTP 403。[A07 官方与网关记录](#2026-12-09-a07-官方端点验收) |
+| A09 | 请求仍在线时模拟代理写入失败和刷新失败，两种情况在修复前都无法及时停止续跑。修复后均等待执行结算、释放任务租约，随后按剩余存档恢复成功。另通过 HTTPS 反代、背压终态回归及 Plan Web 的 HTTP mock 冒烟。 | 目标入口的鉴权、代理缓冲、写超时与故障恢复。代理持续阻塞且未报告错误时的时限由部署验证。[断流回归](../../example/orchestration/plan_chat_web/resume_disconnect_test.go) |
+| Q01、Q14 | macOS 临时受限子进程经实际沙箱工具执行，只读源文件可读且拒绝写入，可写文件限长 1024 字节，本机回环连接被拒绝，在途进程取消后被回收。OnePaaS 的只读 Code Mode 两种读法通过 8/8 个合成用例。 | 选定的隔离后端、真实挂载和资源配额，以及代表性业务工具轨迹。[沙箱契约](../v2/sandbox.md) · [Code Mode 对照](../../example/decision/trajectory_eval/code_mode_test.go) |
+| Q06、Q18 | 修复 RCA 示例把健康路由或备份文件匹配成故障来源。三个真实 BasicAgent 通过工具分别查询日志、表和代码，核对正确来源与相似名称的反例。OnePaaS 上单 Agent、固定图和受控委派的合成编排对照通过 15/15，本地另验固定图与 Plan 同题对照。 | 人工标注的事故和只读数据源、代表性任务、人审和误放行成本。[数据源回归](../../example/scenarios/scenario_fault_test.go) · [同题对照](../../example/decision/trajectory_eval/plan_comparison_test.go) |
+| Q12 | SQLite 上工单接管和外部作业回归通过 race，包括提交后丢失回执、审批后撤权、迟到提交、重复通知、漏通知扫描和按原键取消。 | 下游真实幂等键与取消回执、保留窗口、实际计量单位与额度策略。[作业回归](../../sql/example/durable_job/workflow_test.go) |
+| Q17 | MySQL 上将一条挂起审批及其会话历史用 `mysqldump --single-transaction` 导出并恢复到空库。恢复库用原问题 ID 补答，只执行一次，历史由一条变为两条，存档清空。回查源库仍保留原问题和一条历史。SQLite 的转存保留期和分页也已复测。 | 真实保留期限、导出目标、脱敏规则及索引负载。[存储验收](../../sql/microcompact_retention_test.go) |
+
+无缓存 `make test-all` 通过，默认配置跳过的 15 个可选真模型用例已单独通过 OnePaaS 实跑，包含 12 项教学和 3 项合成业务对照，其中记忆更正对照通过 6/6。四个变更包全部通过 race 与 vet，嵌套恢复冒烟通过 12/12。本轮对 OpenAI 官方端点做了不携带密钥的连通性探测，TLS 握手未完成，未收到 HTTP 响应。该端点的模型用例待出口可用后复测。专用模型训练仍待积累带业务判分的失败轨迹。
+
 ## 2026-12-09 A07 官方端点验收
 
 在 `334ac49` 上复跑合成算术用例。DeepSeek 与百炼各使用对应服务的密钥，分别直连官方 Chat Completions 端点。[四轮回放断言](../../example/model/thinking_smoke/replay_test.go) · [关流断言](../../example/model/thinking_smoke/close_test.go)

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,6 +21,7 @@ import (
 	"crew-go/decision"
 	"crew-go/decision/bailian"
 	"crew-go/decision/jev"
+	"crew-go/example/internal/testllm"
 	"crew-go/hook"
 	"crew-go/internal/evalreport"
 	"crew-go/model"
@@ -249,6 +251,19 @@ func newBailianSystem(apiKey string, region bailian.Region, workspaceID, model s
 		provider: "bailian", model: model, endpoint: string(region) + "/" + workspaceID, transport: pooledTransport(concurrency),
 		newClient: func(hc *http.Client) *decision.Client {
 			return bailian.NewClient(apiKey, region, workspaceID, decision.WithModel(model), decision.WithHTTPClient(hc))
+		},
+	}
+}
+
+// 网关的决策端点与 Chat Completions 共用版本前缀，decision.Client 自行追加 /v1/systemone。
+func newGatewayDecider(baseURL, key, name string, concurrency int) *deciderSystem {
+	return &deciderSystem{
+		provider: "onepaas-bailian", model: name, endpoint: baseURL, transport: pooledTransport(concurrency),
+		newClient: func(hc *http.Client) *decision.Client {
+			return decision.NewClient(key, decision.Preset{
+				Provider: "onepaas", BaseURL: strings.TrimSuffix(baseURL, "/v1"),
+				DefaultModel: name, RequestIDHeader: "soa-response-traceid",
+			}, decision.WithHTTPClient(hc))
 		},
 	}
 }
@@ -486,7 +501,11 @@ type cascadeSystem struct {
 }
 
 func (s *cascadeSystem) key() string {
-	return fmt.Sprintf("cascade:%s>%s@%s", s.decider.provider, s.qwen.modelName, strconv.FormatFloat(s.threshold, 'f', -1, 64))
+	classifier := s.qwen.modelName
+	if s.qwen.gatewayURL != "" {
+		classifier = s.qwen.key()
+	}
+	return fmt.Sprintf("cascade:%s>%s@%s", s.decider.provider, classifier, strconv.FormatFloat(s.threshold, 'f', -1, 64))
 }
 
 func (s *cascadeSystem) signature(cond condition, c evalCase) string {
@@ -559,8 +578,9 @@ func (s *cascadeSystem) decide(ctx context.Context, sc scenario, c evalCase, con
 // qwen：框架自带的 LLM classifier 路径，即业务今天的默认做法。
 
 type qwenSystem struct {
-	modelName string
-	chat      model.ChatModel
+	gatewayURL string
+	modelName  string
+	chat       model.ChatModel
 }
 
 // newQwenSystem 固定一个模型快照，不走 fallback 链：基线中途换模型会让对比失去意义。
@@ -572,10 +592,27 @@ func newQwenSystem(modelName string) *qwenSystem {
 	}
 }
 
-func (s *qwenSystem) key() string { return "qwen:" + s.modelName }
+func (opt options) classifier(name string) *qwenSystem {
+	if !opt.onepaas {
+		return newQwenSystem(name)
+	}
+	m := testllm.NewOnePaaS(opt.gatewayURL, os.Getenv("PAAS_API_KEY"), name, 0, nil)
+	return &qwenSystem{gatewayURL: opt.gatewayURL, modelName: name, chat: withFixedOptions(m, model.WithTemperature(0))}
+}
+
+func (s *qwenSystem) key() string {
+	if s.gatewayURL != "" {
+		return "onepaas-qwen:" + s.modelName
+	}
+	return "qwen:" + s.modelName
+}
 
 func (s *qwenSystem) signature(cond condition, c evalCase) string {
-	return "temperature=0\x00" + classifierPrompt(cond.CriteriaLang, c.Tier)
+	signature := "temperature=0\x00" + classifierPrompt(cond.CriteriaLang, c.Tier)
+	if s.gatewayURL != "" {
+		return s.gatewayURL + "\x00" + signature
+	}
+	return signature
 }
 
 func (s *qwenSystem) decide(ctx context.Context, sc scenario, c evalCase, cond condition) record {

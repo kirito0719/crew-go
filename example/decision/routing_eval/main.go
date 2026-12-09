@@ -28,7 +28,8 @@
 //	go run ./example/decision/routing_eval -repeat -review -qwen-ref qwen3.8-max-0902
 //	go run ./example/decision/routing_eval -systems bailian,qwen,cascade-bailian -repeat -bailian-workspace llm-xxxx
 //
-// 联机模式缺 key 的系统跳过。-replay 只使用匹配输入指纹的缓存。
+// 通过 OnePaaS 评测百炼和 Qwen 时选择 -onepaas，设置 PAAS_API_KEY 和 PAAS_BASE_URL。
+// 直连系统缺 key 时跳过。-replay 只使用匹配输入指纹的缓存。
 //
 // 每条预测按系统、条件、轮次、样本 ID 和输入指纹缓存在 -out 目录；报告打印到
 // 标准输出，同时写入 -out 目录下的 report.md。
@@ -39,6 +40,7 @@ import (
 	"flag"
 	"fmt"
 	"math"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -52,6 +54,7 @@ import (
 	"crew-go/decision/bailian"
 	"crew-go/decision/jev"
 	"crew-go/example/envloader"
+	"crew-go/example/internal/testllm"
 	"crew-go/internal/evalreport"
 	"crew-go/model/qwen"
 )
@@ -82,7 +85,8 @@ func main() {
 		setsFlag     = flag.String("set", "", "内嵌样本子集，逗号分隔：standard、hard、real（默认全选）")
 		casePath     = flag.String("cases", "", "业务标注 JSONL 文件，配置后只评测该文件")
 		scenarioPath = flag.String("scenarios", "", "外部样本的分支定义 JSON 文件，留空沿用内嵌定义")
-		qwenModel    = flag.String("qwen-model", qwen.TestModelCandidates[0], "qwen 基线模型快照")
+		onepaas      = flag.Bool("onepaas", os.Getenv("CREW_TEST_PROVIDER") == "onepaas", "通过 OnePaaS 原网关评测百炼决策模型与 Qwen 分类器")
+		qwenModel    = flag.String("qwen-model", "", "Qwen 基线模型，直连默认仓内首个快照，网关默认取 PAAS_MODEL")
 		cascadeQwen  = flag.String("cascade-qwen-model", "", "升级链里 classifier 用的 qwen 模型，留空同 -qwen-model；基线快照额度用完时换一个，基线仍可用缓存")
 		qwenRef      = flag.String("qwen-ref", "", "可选的 qwen 参考模型，只跑 zh，用作上限参照与标注复核")
 		jevModel     = flag.String("jev-model", jev.Model, "Jev 模型名")
@@ -104,7 +108,7 @@ func main() {
 	if err := run(options{
 		systems: splitList(*systemsFlag), conds: splitList(*condsFlag), sets: splitList(*setsFlag),
 		casePath: *casePath, scenarioPath: *scenarioPath,
-		qwenModel: *qwenModel, qwenRef: *qwenRef, jevModel: *jevModel, jevBaseURL: *jevBaseURL,
+		onepaas: *onepaas, gatewayURL: os.Getenv("PAAS_BASE_URL"), qwenModel: *qwenModel, qwenRef: *qwenRef, jevModel: *jevModel, jevBaseURL: *jevBaseURL,
 		bailianWorkspace: *blWorkspace, bailianRegion: *blRegion, bailianModel: *blModel,
 		runs: *runs, prices: *prices, concurrency: *concurrency, limit: *limit, repeat: *repeat, rerun: *rerun, cascadeMin: *cascadeMin,
 		cascadeQwenModel: *cascadeQwen,
@@ -116,6 +120,8 @@ func main() {
 }
 
 type options struct {
+	onepaas                                  bool
+	gatewayURL                               string
 	systems, conds, sets                     []string
 	casePath, scenarioPath                   string
 	qwenModel, qwenRef, jevModel, jevBaseURL string
@@ -134,6 +140,29 @@ func run(opt options) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
+	usesBailian := slices.ContainsFunc(opt.systems, func(name string) bool {
+		return name == "qwen" || name == "bailian" || name == "cascade" || name == "cascade-bailian"
+	})
+	if opt.onepaas && usesBailian {
+		opt.gatewayURL = strings.TrimRight(strings.TrimSpace(opt.gatewayURL), "/")
+		u, err := url.Parse(opt.gatewayURL)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || strings.ContainsAny(opt.gatewayURL, "?#") || !strings.HasSuffix(u.EscapedPath(), "/v1") {
+			return fmt.Errorf("OnePaaS requires an HTTPS PAAS_BASE_URL ending in /v1")
+		}
+		key := os.Getenv("PAAS_API_KEY")
+		if !opt.replay && (strings.TrimSpace(key) == "" || strings.ContainsFunc(key, func(r rune) bool { return r < 0x20 || r == 0x7f })) {
+			return fmt.Errorf("OnePaaS requires PAAS_API_KEY for live evaluation")
+		}
+		if opt.qwenModel == "" {
+			opt.qwenModel = strings.TrimSpace(os.Getenv("PAAS_MODEL"))
+			if opt.qwenModel == "" {
+				opt.qwenModel = testllm.DefaultOnePaaSModel
+			}
+		}
+	}
+	if opt.qwenModel == "" {
+		opt.qwenModel = qwen.TestModelCandidates[0]
+	}
 	if opt.runs < 0 || opt.runs > 0 && opt.repeat {
 		return fmt.Errorf("-runs must be nonnegative and cannot be combined with -repeat")
 	}
@@ -232,7 +261,7 @@ func planJobs(opt options, conds []condition) ([]job, roles, error) {
 		}
 	}
 	for _, name := range opt.systems {
-		if opt.replay && (name == "bailian" || name == "cascade-bailian") && opt.bailianWorkspace == "" {
+		if opt.replay && !opt.onepaas && (name == "bailian" || name == "cascade-bailian") && opt.bailianWorkspace == "" {
 			return nil, roles{}, fmt.Errorf("replay %s requires the original -bailian-workspace", name)
 		}
 		switch name {
@@ -255,24 +284,24 @@ func planJobs(opt options, conds []condition) ([]job, roles, error) {
 				add(s, c, false)
 			}
 		case "qwen":
-			if !opt.replay && os.Getenv("QWEN_API_KEY") == "" {
+			if !opt.onepaas && !opt.replay && os.Getenv("QWEN_API_KEY") == "" {
 				fmt.Fprintln(os.Stderr, "skip qwen: QWEN_API_KEY is not set")
 				continue
 			}
-			base := newQwenSystem(opt.qwenModel)
+			base := opt.classifier(opt.qwenModel)
 			rl.qwen = base.key()
 			for _, c := range conds {
 				add(base, c, false)
 			}
 			if opt.qwenRef != "" {
-				ref := newQwenSystem(opt.qwenRef)
+				ref := opt.classifier(opt.qwenRef)
 				rl.ref = ref.key()
 				for _, c := range conds {
 					add(ref, c, true)
 				}
 			}
 		case "cascade", "cascade-bailian":
-			if !opt.replay && os.Getenv("QWEN_API_KEY") == "" {
+			if !opt.onepaas && !opt.replay && os.Getenv("QWEN_API_KEY") == "" {
 				fmt.Fprintf(os.Stderr, "skip %s: QWEN_API_KEY is not set\n", name)
 				continue
 			}
@@ -288,7 +317,7 @@ func planJobs(opt options, conds []condition) ([]job, roles, error) {
 			if opt.cascadeQwenModel != "" {
 				classifierModel = opt.cascadeQwenModel
 			}
-			s := &cascadeSystem{decider: d, qwen: newQwenSystem(classifierModel), threshold: opt.cascadeMin}
+			s := &cascadeSystem{decider: d, qwen: opt.classifier(classifierModel), threshold: opt.cascadeMin}
 			for _, c := range conds {
 				// 升级链只在中文原文、中文指令下测，这是它面向的部署形态。
 				if c.Name == "zh" {
@@ -327,9 +356,12 @@ func jevDecider(opt options) (*deciderSystem, bool) {
 	return newJevSystem(key, opt.jevBaseURL, opt.jevModel, opt.concurrency), true
 }
 
-// bailianDecider 构造百炼系统；key 取 DASHSCOPE_API_KEY，没有就取 QWEN_API_KEY（同一种百炼 key）。
-// 业务空间 ID 用于确定服务端点。联机模式缺业务空间或 key 时跳过。
+// bailianDecider 按评测配置选择百炼直连或 OnePaaS 网关。
+// 直连按业务空间定位端点，密钥依次取 DASHSCOPE_API_KEY、QWEN_API_KEY。
 func bailianDecider(opt options) (*deciderSystem, bool) {
+	if opt.onepaas {
+		return newGatewayDecider(opt.gatewayURL, os.Getenv("PAAS_API_KEY"), opt.bailianModel, opt.concurrency), true
+	}
 	key := os.Getenv("DASHSCOPE_API_KEY")
 	if key == "" {
 		key = os.Getenv("QWEN_API_KEY")

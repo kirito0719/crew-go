@@ -3,6 +3,7 @@ package scenarios
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"crew-go/agent_v2"
@@ -17,6 +18,9 @@ func init() {
 	Register("fault", buildFaultScenario)
 }
 
+// 示例日志提供文件名和行号。保留该文件的简写与行号范围，其他文件各自取证。
+var orderCodeLocation = regexp.MustCompile(`^(\./)?(db/)?orders\.go(:[0-9]+(-[0-9]+)?)?$`)
+
 func buildFaultScenario(m model.ChatModel, hooks hook.Hooks, extraOpts ...agent_v2.Option) Scenario {
 	// 三个 mock 工具：根据 endpoint/table 名返回事先编排好的"故障线索"。
 	readLog := tool.NewFuncTool(
@@ -29,7 +33,8 @@ func buildFaultScenario(m model.ChatModel, hooks hook.Hooks, extraOpts ...agent_
 		},
 		func(_ context.Context, args map[string]any) (*tool.Result, error) {
 			ep, _ := args["endpoint"].(string)
-			if strings.Contains(ep, "order") {
+			route, _, _ := strings.Cut(strings.TrimPrefix(strings.TrimSpace(ep), "POST "), "?")
+			if route == "/api/order" || route == "order" {
 				return tool.Success(`[mock log] 2026-04-18 10:23:15 ERROR /api/order
 panic: ERROR 1054 (42S22): Unknown column 'shipping_addr' in 'field list'
 at: db/orders.go:88 (*OrderRepo).Insert
@@ -69,7 +74,7 @@ at: db/orders.go:88 (*OrderRepo).Insert
 		},
 		func(_ context.Context, args map[string]any) (*tool.Result, error) {
 			p, _ := args["path"].(string)
-			if strings.Contains(p, "orders.go") {
+			if orderCodeLocation.MatchString(strings.TrimSpace(p)) {
 				return tool.Success(`[mock code] db/orders.go:80-95
 func (r *OrderRepo) Insert(ctx, o *Order) error {
     return r.db.ExecContext(ctx,

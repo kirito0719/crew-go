@@ -226,6 +226,7 @@ func (s *chatServer) chat(w http.ResponseWriter, r *http.Request) {
 	if traceID := observability.TraceIDFromContext(ctx); traceID != "" {
 		sink.send("trace_started", map[string]any{"session_id": sess.RunID, "trace_id": traceID})
 	}
+	ctx, cancelExecution := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -238,6 +239,8 @@ func (s *chatServer) chat(w http.ResponseWriter, r *http.Request) {
 		})
 	}()
 	writeSSE(w, r, sink)
+	// 代理可能先报告响应写入失败，此时请求上下文仍有效。通知在途执行退出并等待存档结算。
+	cancelExecution()
 	<-done
 }
 

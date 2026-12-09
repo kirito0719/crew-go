@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -102,8 +103,32 @@ func (s *interruptedSettleFailure) update(ctx context.Context, key sessionKey, e
 	})
 }
 
+// 代理已在响应侧失败，请求侧暂时仍保持在线。屏障确保故障发生在模型续跑期间。
+type failingProxyResponse struct {
+	*httptest.ResponseRecorder
+	phase string
+	ready <-chan struct{}
+}
+
+func (w *failingProxyResponse) Write(p []byte) (int, error) {
+	if w.phase == "proxy-write" {
+		<-w.ready
+		return 0, io.ErrClosedPipe
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func (w *failingProxyResponse) FlushError() error {
+	if w.phase == "proxy-flush" {
+		<-w.ready
+		return io.ErrClosedPipe
+	}
+	w.Flush()
+	return nil
+}
+
 func TestPlanWebResumeDisconnectKeepsPendingCheckpoint(t *testing.T) {
-	for _, backend := range []string{"memory", "redis", "before-claim", "after-claim", "recovery-read-failure"} {
+	for _, backend := range []string{"memory", "redis", "proxy-write", "proxy-flush", "before-claim", "after-claim", "recovery-read-failure"} {
 		t.Run(backend, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
@@ -119,7 +144,7 @@ func TestPlanWebResumeDisconnectKeepsPendingCheckpoint(t *testing.T) {
 				app.cp = agentRedis.NewCheckpointer(rd, agentRedis.WithCheckpointerPrefix("crew-plan-web"))
 				app.sessions = &redisSessions{client: rd, ttl: time.Minute}
 				app.durable = true
-			} else if backend != "memory" {
+			} else if backend != "memory" && !strings.HasPrefix(backend, "proxy-") {
 				claim = &disconnectClaimCheckpoint{InMemoryCheckpointer: compose_v2.NewInMemoryCheckpointer(),
 					entered: make(chan struct{}), commit: backend == "after-claim", failRead: backend == "recovery-read-failure"}
 				app.cp, resuming, m.resuming = claim, claim.entered, nil
@@ -175,12 +200,37 @@ func TestPlanWebResumeDisconnectKeepsPendingCheckpoint(t *testing.T) {
 			resumeCtx, disconnect := context.WithCancel(ctx)
 			defer disconnect()
 			resumed := make(chan *httptest.ResponseRecorder, 1)
-			go func() { resumed <- request(resumeCtx, http.MethodGet, resumeURL) }()
+			viaProxy := strings.HasPrefix(backend, "proxy-")
+			go func() {
+				if !viaProxy {
+					resumed <- request(resumeCtx, http.MethodGet, resumeURL)
+					return
+				}
+				rr := httptest.NewRecorder()
+				req := httptest.NewRequestWithContext(resumeCtx, http.MethodGet, resumeURL, nil)
+				req.AddCookie(&http.Cookie{Name: ownerCookie, Value: owner})
+				mux.ServeHTTP(&failingProxyResponse{rr, backend, resuming}, req)
+				resumed <- rr
+			}()
 			wait(resuming, "续跑进入指定阶段")
-			if claim == nil || !claim.failRead {
+			if !viaProxy && (claim == nil || !claim.failRead) {
 				disconnect()
 			}
-			firstResume := <-resumed
+			var firstResume *httptest.ResponseRecorder
+			if viaProxy {
+				select {
+				case firstResume = <-resumed:
+				case <-time.After(2 * time.Second):
+					disconnect()
+					<-resumed
+					t.Fatal("断流后执行仍在等待请求超时")
+				}
+				if resumeCtx.Err() != nil {
+					t.Fatal("测试需要在请求上下文仍然有效时观察到执行退出")
+				}
+			} else {
+				firstResume = <-resumed
+			}
 
 			after, err := app.sessions.get(ctx, key)
 			afterCP, loadErr := app.cp.LoadNS(ctx, sid, "")

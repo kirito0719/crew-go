@@ -107,7 +107,7 @@ Redis Checkpointer 将任务 ID 编为独立的 base64url 键段，namespace 及
 
 确认 GitLab pipeline 中 `test-postgres` 和 `test-mysql` 的结果。两个 Job 分别使用 PostgreSQL 16.9、MySQL 8.0.35，覆盖 Store、Checkpointer、HistoryStore、租约和放弃与续跑竞争。 [GitLab CI](../../.gitlab-ci.yml)
 
-真实模型的验证命令见 [冒烟测试速查](../description/smoke-test-recipes.md)。Qwen 使用 `QWEN_API_KEY`，Claude 使用 `ANTHROPIC_API_KEY`。Claude 的计费分类需要一次真实的计费拒绝才有观测结果。
+真实模型的验证命令见 [冒烟测试速查](../description/smoke-test-recipes.md)。Qwen 优先使用 OnePaaS 网关的 `PAAS_API_KEY` 和 `PAAS_BASE_URL`，核对百炼直连时使用 `QWEN_API_KEY`。Claude 使用 `ANTHROPIC_API_KEY`。Claude 的计费分类需要一次真实的计费拒绝才有观测结果。
 
 ## 应用接入
 

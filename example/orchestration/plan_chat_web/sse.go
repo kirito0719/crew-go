@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -67,23 +68,24 @@ func (s *eventSink) close() {
 	s.once.Do(func() { close(s.closed) })
 }
 
-// writeSSE 把事件持续写入 http response，直到 ctx 取消或 sink 关闭。
+// writeSSE 把事件持续写入 http response，直到响应写入失败、ctx 取消或 sink 关闭。
 // 单 writer 单 response，调用方负责保证不被并发调用。
 //
 // **iter-5-N HIGH-3**: 每 5s 检 dropCount, 非 0 时 log warn — 业务排查 SSE 事件丢失
 // 时 grep stderr "plan_chat_web SSE backpressure drop" 立即定位.
 func writeSSE(w http.ResponseWriter, r *http.Request, sink *eventSink) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
-		return
-	}
+	controller := http.NewResponseController(w)
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no") // 防 nginx 缓冲
 	// 立即刷出响应头，让前端 EventSource.onopen 马上触发
-	flusher.Flush()
+	if err := controller.Flush(); err != nil {
+		if errors.Is(err, http.ErrNotSupported) {
+			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		}
+		return
+	}
 
 	ctx := r.Context()
 	// 心跳，防中间件因为长时间没数据误判连接超时。demo 粒度 15s 够用。
@@ -104,10 +106,14 @@ func writeSSE(w http.ResponseWriter, r *http.Request, sink *eventSink) {
 			for {
 				select {
 				case ev := <-sink.ch:
-					writeOne(w, flusher, ev)
+					if err := writeOne(w, controller, ev); err != nil {
+						return
+					}
 				default:
 					for _, ev := range sink.completion {
-						writeOne(w, flusher, ev)
+						if err := writeOne(w, controller, ev); err != nil {
+							return
+						}
 					}
 					if curDrop := sink.dropCount.Load(); curDrop > lastDropCount {
 						log.Printf("[plan_chat_web] SSE backpressure drop final=%d (since session start) — 浏览器慢消费 / 网络慢", curDrop)
@@ -116,10 +122,16 @@ func writeSSE(w http.ResponseWriter, r *http.Request, sink *eventSink) {
 				}
 			}
 		case ev := <-sink.ch:
-			writeOne(w, flusher, ev)
+			if err := writeOne(w, controller, ev); err != nil {
+				return
+			}
 		case <-ping.C:
-			fmt.Fprint(w, ": ping\n\n")
-			flusher.Flush()
+			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+				return
+			}
+			if err := controller.Flush(); err != nil {
+				return
+			}
 		case <-dropWarn.C:
 			if curDrop := sink.dropCount.Load(); curDrop > lastDropCount {
 				log.Printf("[plan_chat_web] SSE backpressure drop +%d (total=%d) — 浏览器慢消费 / 网络慢; 容量=256",
@@ -130,7 +142,7 @@ func writeSSE(w http.ResponseWriter, r *http.Request, sink *eventSink) {
 	}
 }
 
-func writeOne(w http.ResponseWriter, f http.Flusher, ev uiEvent) {
+func writeOne(w http.ResponseWriter, controller *http.ResponseController, ev uiEvent) error {
 	payload, err := json.Marshal(ev)
 	if err != nil {
 		// 编码错误不对外抛，写个 server-level 错误事件以便前端看得到
@@ -138,6 +150,8 @@ func writeOne(w http.ResponseWriter, f http.Flusher, ev uiEvent) {
 	}
 	// SSE 协议：每条事件以 "data: <json>\n\n" 结尾。type 字段由 JSON 自身携带，
 	// 不用 SSE 原生的 event: 字段——前端统一 onmessage 就能拿到。
-	fmt.Fprintf(w, "data: %s\n\n", payload)
-	f.Flush()
+	if _, err := fmt.Fprintf(w, "data: %s\n\n", payload); err != nil {
+		return err
+	}
+	return controller.Flush()
 }

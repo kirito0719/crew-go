@@ -690,6 +690,13 @@ OpenAI 返回词元及浮点对数概率，`-9999` 表示没有该词元的精�
 
 ### 用外部业务样本复测
 
+百炼决策模型和 Qwen 分类器可通过同一 OnePaaS 网关评测。设置该网关的 `PAAS_API_KEY` 和以 `/v1` 结尾的 HTTPS `PAAS_BASE_URL`，用 `-onepaas` 或 `CREW_TEST_PROVIDER=onepaas` 选择。Qwen 默认取 `PAAS_MODEL`，未设置时取 `qwen3.8-max`。基线、参考和级联分类器仍可分别指定模型。网关地址参与预测指纹，离线回放保留原地址和模型配置即可。[网关路由回归](../../example/decision/routing_eval/onepaas_test.go)
+
+```bash
+go run ./example/decision/routing_eval -onepaas -systems bailian,qwen,cascade-bailian \
+  -cases requests.jsonl -scenarios routes.json -conds zh -out /tmp/crew-routing
+```
+
 用 `-cases` 读取外部 JSONL，每行包含唯一的 `id`、场景 `sc`、人工标注的 `gold` 和中文输入 `zh`。
 `tags` 和英文原文 `en` 可选。可把脱敏的前文和最新消息放进 `zh`。`-scenarios` 可另读一个 JSON
 数组，为业务场景声明 `id`、`title` 和 `routes`，每个分支填写 `name`、`desc_zh` 及可选的 `desc_en`。

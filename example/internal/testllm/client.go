@@ -74,11 +74,7 @@ func NewWithHTTPClient(provider string, maxOutput int, client *http.Client) mode
 		}
 		return openai.NewClient(os.Getenv("OPENAI_API_KEY"), name, opts...)
 	case "onepaas":
-		extra := map[string]any{"enable_thinking": false}
-		if maxOutput > 0 {
-			extra["max_tokens"] = maxOutput
-		}
-		return openai.NewCompatible(openai.Preset{System: "onepaas", BaseURL: strings.TrimRight(os.Getenv("PAAS_BASE_URL"), "/"), DefaultModel: "qwen3.8-max", ExtraBody: extra}, os.Getenv("PAAS_API_KEY"), os.Getenv("PAAS_MODEL"), liveHTTPOption(client))
+		return NewOnePaaS(os.Getenv("PAAS_BASE_URL"), os.Getenv("PAAS_API_KEY"), os.Getenv("PAAS_MODEL"), maxOutput, client)
 	case "deepseek":
 		return deepseek.NewClient(os.Getenv("DEEPSEEK_API_KEY"), "", openai.WithHTTPClient(client))
 	case "qwen":
@@ -91,3 +87,18 @@ func NewWithHTTPClient(provider string, maxOutput int, client *http.Client) mode
 		panic("unknown test provider: " + provider)
 	}
 }
+
+// NewOnePaaS 为指定网关和模型构造客户端，供冒烟和固定模型对照共用相同的请求配置。
+func NewOnePaaS(baseURL, key, modelName string, maxOutput int, client *http.Client) model.ChatModel {
+	if client == nil {
+		client = http.DefaultClient
+	}
+	extra := map[string]any{"enable_thinking": false}
+	if maxOutput > 0 {
+		extra["max_tokens"] = maxOutput
+	}
+	return openai.NewCompatible(openai.Preset{System: "onepaas", BaseURL: strings.TrimRight(baseURL, "/"), DefaultModel: DefaultOnePaaSModel, ExtraBody: extra}, key, modelName, liveHTTPOption(client))
+}
+
+// DefaultOnePaaSModel 是网关未显式指定模型时用于评测的 Qwen 模型。
+const DefaultOnePaaSModel = "qwen3.8-max"
