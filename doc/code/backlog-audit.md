@@ -6,6 +6,19 @@
 
 **证据口径**。以可达提交、当前生产路径和现存回归确认现行契约。只有历史结论或旧符号的记录保留为档案。导入文档中的部分短 SHA 在本地现有历史中无法解析，不能单独证明关闭。源码推导与本次实跑分别注明。本轮在基线复跑 `make test`，根模块、Redis、SQL 和 ZooKeeper 四组全部通过，另实测 ISSUE-24 的双槽存档问题。已有发布和凭据依赖用例的通过记录另列，剩余目标 CI、真实 provider 和业务数据验收见 A02、A03、A05–A07。
 
+## 2026-12-09 A07 Claude 本地验收
+
+同一 BasicAgent 在同一会话运行四轮，终答依次为 9、18、13、39。本地 Messages 服务发送带不同签名的 SSE 块。测试在实际请求体中逐轮核对历史消息、块顺序、签名原值以及绑定的 system 与 tools 前缀。第四轮结束后，测试从历史库取回整段对话，经本地计数端点核对最终块。[回归用例](../../model/anthropic/thinking_rounds_test.go)
+
+| 模拟模型 | 第四轮发出的 thinking 配置 | 第四轮存入历史后回放的内容 |
+| --- | --- | --- |
+| Opus 5.5 | 保持 `adaptive`，将 `display` 改为 `omitted`，保留前缀校验 | thinking 文本为空，原签名和答复文本保留 |
+| Haiku 5.5 | 显式 `disabled`，移除 `display` 和 `block_binding`，四轮 effort 均为 `high` | 只有答复文本 |
+
+单独的关流用例让服务端发出第一个推理增量后等待。消费端关闭 reader，服务端观察到断连，流的终态为 `schema.ErrStreamCanceled`，调用方上下文仍有效。三次临时反例分别改错签名、撤掉第四轮配置、撤掉主动关闭，相应用例分别在第二轮、第四轮和等候断连时失败。正常版本在 race 检测下连续通过 20 次。[本地复跑命令](../description/testing-conventions.md#a07-claude-本地签名回放与关流)
+
+`GOFLAGS=-count=1 make test-all` 通过，默认配置跳过 15 个可选真模型用例。`go vet ./model/anthropic` 通过。
+
 ## 2026-12-04 A07 OnePaaS 四轮验收
 
 在 `9e304d0` 上用 `TestSmoke_ThinkingReplay` 向 OnePaaS 发送同一段对话的四条合成算术请求。四轮响应均报告模型为 `qwen3.8-max`，用例耗时 10.10 秒。每次发送前，测试核对 HTTP 请求中的 `enable_thinking`，并逐条比对历史正文与先前响应的 `reasoning_content`。[验收入口](../../example/model/thinking_smoke/replay_test.go) · [复跑方式](../description/testing-conventions.md#a07-四轮-thinking-回放)

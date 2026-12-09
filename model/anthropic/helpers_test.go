@@ -137,11 +137,15 @@ func replySSE(w http.ResponseWriter, events ...sse) {
 
 // 下面几个构造流式事件。
 func evMessageStart(usage map[string]any) sse {
+	return evMessageStartForModel("claude-opus-5-5", usage)
+}
+
+func evMessageStartForModel(name string, usage map[string]any) sse {
 	if usage == nil {
 		usage = map[string]any{"input_tokens": 10, "output_tokens": 1}
 	}
 	return sse{"message_start", map[string]any{"type": "message_start", "message": map[string]any{
-		"id": "msg_test", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
+		"id": "msg_test", "type": "message", "role": "assistant", "model": name,
 		"content": []any{}, "stop_reason": nil, "stop_sequence": nil, "usage": usage,
 	}}}
 }

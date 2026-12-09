@@ -78,6 +78,14 @@ OnePaaS 选择支持 `enable_thinking` 的 Qwen 模型。百炼直连用 `CREW_T
 CREW_TEST_PROVIDER=onepaas go test -count=1 -tags=integration -v -run '^TestSmoke_ThinkingClose$' ./example/model/thinking_smoke
 ```
 
+### A07 Claude 本地签名回放与关流
+
+以下命令使用本机 HTTP 服务模拟 Anthropic Messages SSE。Opus 5.5 在第四轮用 `adaptive` 和 `display: omitted` 保留签名。Haiku 5.5 在固定 `high` effort 下显式发送 `disabled`。关流用例在服务端等待读者主动断连。这些用例随根模块单测运行。[本地用例](../../model/anthropic/thinking_rounds_test.go) · [Anthropic 各模型的 thinking 配置](https://platform.claude.com/docs/en/build-with-claude/thinking-troubleshooting)
+
+```bash
+go test -count=1 -v -run '^(TestBasicAgent_ClaudeFourRoundThinkingReplay|TestStream_ClaudeCloseDuringThinking)$' ./model/anthropic
+```
+
 ### 千问默认用例的模型候选
 
 使用千问默认服务的测试和示例通过候选列表选模型，带日期的固定快照在前、滚动别名兜底。
