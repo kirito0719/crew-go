@@ -4,7 +4,7 @@
 
 以 `test` 的 `400bf36` 为基线。仓内开放 **15 项编号待办**，其中 **8 项待验收、7 项待输入**。P1 为 0 项，下面的 P2、P3 表分别列出 3 项和 12 项。[仓内问题索引](../issue/issues.md) · [逐条核验台账](backlog-audit.md)
 
-**A07 的 Claude 本地验收已通过。** Opus 5.5 和 Haiku 5.5 两组都核对了四轮对话的签名回放和第四轮 thinking 配置。本地服务也观察到客户端在首个推理片段后主动断连。百炼、DeepSeek 和 Claude 官方变体仍待实测。[Claude 本地验收记录](backlog-audit.md#2026-12-09-a07-claude-本地验收)
+**A07 的 DeepSeek 官方验收已通过。** 四轮请求逐轮核对了推理历史，第四轮关闭 thinking 后答出 39。独立的关流请求在首个推理片段后取消了 HTTP 请求并释放响应体。百炼的 6 个候选均返回 HTTP 403，等待可用额度。Claude 已通过 Opus 5.5 和 Haiku 5.5 的本地签名回放与关流回归，官方端点等待可用凭据。[官方端点记录](backlog-audit.md#2026-12-09-a07-官方端点验收) · [Claude 本地验收记录](backlog-audit.md#2026-12-09-a07-claude-本地验收)
 
 ## 外部验收条件
 
@@ -23,7 +23,7 @@
 | ID | 类型 | 待办 | 完成条件和证据 |
 | --- | --- | --- | --- |
 | A06 | 验收 | Anthropic 真流、错误分类与服务端上下文清理 | 核对空闲流处理、SSE 间隔、真实计费拒绝及 prompt-too-long 原文的可识别性。跑 `TestSmoke_ContextEditing` 确认两种清理的实际统计、与 compaction 组合的请求以及严格前缀回放。另核对实际触发压缩后的交互和编辑前后的缓存用量。依赖 `ANTHROPIC_API_KEY` 与实际返回条件。 [流式冒烟命令](../description/smoke-test-recipes.md) · [清理冒烟](../../example/model/anthropic_smoke/context_editing_test.go) |
-| A07 | 验收 | 跑齐 thinking 多轮回放、关停和 provider 变体 | OnePaaS 上的 Qwen 已实测四轮回放、按请求关闭 thinking 和推理中途关闭流。Qwen、DeepSeek 和 Claude 均通过本地关流回归，Claude 另已验证两种第四轮配置和签名历史。剩余百炼、DeepSeek 和 Claude 官方变体验收。Anthropic 的空闲和计费见 A06。历史 TODO 570。[四轮复跑方式](../description/testing-conventions.md#a07-四轮-thinking-回放) · [真流关闭记录](backlog-audit.md#onepaas-真模型推理中途关闭流) · [Claude 本地回归](../../model/anthropic/thinking_rounds_test.go) |
+| A07 | 验收 | 跑齐 thinking 多轮回放、关停和 provider 变体 | DeepSeek 官方端点和 OnePaaS 上的 Qwen 均通过四轮回放、按请求关闭 thinking 和推理中途关闭流。剩余百炼官方直连（需可用额度）与 Claude 官方端点（需凭据，四轮签名及关流已完成本地验证）。Anthropic 的空闲和计费见 A06。历史 TODO 570。[官方端点记录](backlog-audit.md#2026-12-09-a07-官方端点验收) · [OnePaaS 实测](backlog-audit.md#onepaas-真模型推理中途关闭流) · [Claude 本地回归](../../model/anthropic/thinking_rounds_test.go) |
 | A09 | 验收 | Plan Web 生产入口与生命周期 | 本地验证 HTTPS 反代、Cookie 隔离、挂起与终态 TTL、SSE 背压及成功终态写入故障恢复。目标入口仍需验鉴权、代理设置及故障恢复。共享 Redis 迁移、双副本切换和跨副本续跑暂缓。 [ISSUE-90](../issue/issue-90-plan-chat-web-lifecycle-prod.md) · [恢复回归](../../example/orchestration/plan_chat_web/completion_recovery_test.go) |
 | A15 | 验收 | 把 Anthropic 回放的隐藏 thinking 纳入预算核对 | `CountInputTokens` 已通过签名回放与请求字段的本地回归。用 `TestSmoke_ThinkingInputTokens` 比较签名、可见文本、实际输入用量与本地估算，确定压缩触发点。需要 Anthropic 凭据。历史 TODO 329。 [计数入口](../../model/anthropic/token_count.go) · [实测用例](../../example/model/anthropic_smoke/anthropic_smoke_test.go) |
 | Q08 | 验收 | 让 Claude 的签名 thinking 与压缩、工具和缓存前缀共存 | 服务端压缩从有效摘要开始回放，超窗重试按实际摘要窗口裁剪。调整无关 `ExtraBody` 字段时保留签名历史和工具定义的原始序列化。剩余真 API 验收核对 System 与工具集实际变化时的丢块和缓存读写量。历史 TODO 321、352、525。 [送模契约](../v2/model-adaptation.md#54-跟-crew-go-其他功能的冲突) · [本地回归](../../model/anthropic/replay_resume_test.go) |
@@ -43,7 +43,7 @@
 
 **A07 已通过 OnePaaS 四轮真模型验收。** `qwen3.8-max` 在同一段对话中连续三轮返回推理内容，第四轮关闭 thinking 后仍根据历史答出 39。实测核对了每轮发出的开关、对话正文和推理历史。[四轮实测记录](backlog-audit.md#2026-12-04-a07-onepaas-四轮验收)
 
-**A07 已通过 OnePaaS 真模型推理中途关闭流验收。** 一条合成请求收到首个非空推理片段后，客户端主动关闭流，HTTP 请求随即取消，响应体释放，调用方上下文仍有效。A07 剩余百炼、DeepSeek 和 Claude 官方变体的验收。[实测记录](backlog-audit.md#onepaas-真模型推理中途关闭流) · [复跑命令](../description/testing-conventions.md#a07-推理中途关闭流)
+**A07 已通过 OnePaaS 真模型推理中途关闭流验收。** 一条合成请求收到首个非空推理片段后，客户端主动关闭流，HTTP 请求随即取消，响应体释放，调用方上下文仍有效。[实测记录](backlog-audit.md#onepaas-真模型推理中途关闭流) · [复跑命令](../description/testing-conventions.md#a07-推理中途关闭流)
 
 ## 2026-12-03 进度
 

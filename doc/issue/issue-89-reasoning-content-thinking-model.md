@@ -103,4 +103,4 @@ m := deepseek.NewClient(apiKey, "", deepseek.WithThinking(true))
 
 ## 后续验收
 
-OnePaaS 上的 Qwen 已通过同一会话前三轮开启 thinking、第四轮关闭 thinking 的真模型回放，也已验证推理中途关闭 HTTP 流。百炼、DeepSeek 和 Claude 官方变体的验收统一记在 A07。[实测台账](../code/backlog-audit.md#2026-12-04-a07-onepaas-四轮验收) · [现行待办](../code/todo.md#p3--发布验收与待输入项)
+DeepSeek 官方端点和 OnePaaS 上的 Qwen 均已通过同一会话前三轮开启 thinking、第四轮关闭 thinking 的真模型回放，也已验证推理中途关闭 HTTP 流。百炼与 Claude 官方变体继续由 A07 追踪。[官方端点记录](../code/backlog-audit.md#2026-12-09-a07-官方端点验收) · [现行待办](../code/todo.md#p3--发布验收与待输入项)
