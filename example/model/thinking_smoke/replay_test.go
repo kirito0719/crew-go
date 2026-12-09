@@ -47,12 +47,11 @@ type replayRound struct {
 type replayRoundKey struct{}
 
 type replayTransport struct {
-	base     http.RoundTripper
-	provider string
+	base http.RoundTripper
 }
 
 func (tr replayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	round, ok := req.Context().Value(replayRoundKey{}).(replayRound)
+	check, ok := req.Context().Value(replayRoundKey{}).(func(io.Reader) error)
 	if !ok || req.GetBody == nil {
 		if req.Body != nil {
 			_ = req.Body.Close() // 原请求没有转发，结束请求体生命周期。
@@ -61,7 +60,7 @@ func (tr replayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	body, err := req.GetBody()
 	if err == nil {
-		err = round.check(body, tr.provider)
+		err = check(body)
 		_ = body.Close() // 这里只读内存副本。
 	}
 	if err != nil {
@@ -104,7 +103,7 @@ func (round replayRound) check(body io.Reader, provider string) error {
 // 每轮从真实终答构造对照，下一次 HTTP 请求逐条核对正文和 reasoning_content。
 func checkReplay(t *testing.T, provider string, base http.RoundTripper) {
 	t.Helper()
-	m := testllm.NewWithHTTPClient(provider, 0, &http.Client{Transport: replayTransport{base, provider}})
+	m := testllm.NewWithHTTPClient(provider, 0, &http.Client{Transport: replayTransport{base}})
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
 	ctx = compose_v2.WithThreadIDCtx(ctx, "thinking-smoke")
@@ -115,7 +114,8 @@ func checkReplay(t *testing.T, provider string, base http.RoundTripper) {
 	for i, q := range questions {
 		enabled := i < len(questions)-1
 		history = append(history, wireMessage{Role: "user", Content: q.prompt})
-		runCtx := context.WithValue(ctx, replayRoundKey{}, replayRound{history: slices.Clone(history), enabled: enabled})
+		round := replayRound{history: slices.Clone(history), enabled: enabled}
+		runCtx := context.WithValue(ctx, replayRoundKey{}, func(body io.Reader) error { return round.check(body, provider) })
 		events, err := agent.Run(runCtx, agent_v2.NewRunSession(), schema.UserMessage(q.prompt),
 			agent_v2.WithRunModelOptions(thinkingOption(provider, enabled), model.WithMaxTokens(2048)))
 		if err != nil {

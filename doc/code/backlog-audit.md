@@ -20,6 +20,8 @@
 
 同日又在 `08f578c` 上通过 OnePaaS 原网关复测百炼 Qwen。`qwen3.8-max` 的四轮回放耗时 9.21 秒，前三轮逐轮核对推理历史，依次答出 9、18、13。第四轮的请求保留前三轮历史并显式发送 `enable_thinking=false`，答出 39，本轮无推理内容。关流用例单独发出一条合成请求。客户端收到首个非空推理片段时主动关流，此时尚未收到正文或读到 EOF，297.125 微秒内确认请求已取消且响应体已释放，调用方上下文仍有效。[复跑命令](../description/testing-conventions.md#a07-四轮-thinking-回放)
 
+Claude 官方回放与关流已有可直接运行的入口。本机未配置 `ANTHROPIC_API_KEY`，两项官方用例均跳过。用本地 Messages SSE 服务执行相同断言，Haiku 和 Opus 的第四轮分别验证了关闭 thinking 和隐藏文本保留签名，独立关流也通过。临时改错历史签名、改错第四轮 display、撤掉主动关流，三项对照分别在第二轮、第四轮和等待响应体释放时失败。冒烟包连续三次通过 race。无缓存 `make test-all` 通过，默认配置跳过 15 个可选真模型用例。[Claude 复跑命令](../description/testing-conventions.md#a07-claude-官方端点)
+
 ## 2026-12-09 A07 Claude 本地验收
 
 同一 BasicAgent 在同一会话运行四轮，终答依次为 9、18、13、39。本地 Messages 服务发送带不同签名的 SSE 块。测试在实际请求体中逐轮核对历史消息、块顺序、签名原值以及绑定的 system 与 tools 前缀。第四轮结束后，测试从历史库取回整段对话，经本地计数端点核对最终块。[回归用例](../../model/anthropic/thinking_rounds_test.go)

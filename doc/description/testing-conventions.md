@@ -86,6 +86,16 @@ CREW_TEST_PROVIDER=onepaas go test -count=1 -tags=integration -v -run '^TestSmok
 go test -count=1 -v -run '^(TestBasicAgent_ClaudeFourRoundThinkingReplay|TestStream_ClaudeCloseDuringThinking)$' ./model/anthropic
 ```
 
+### A07 Claude 官方端点
+
+设置 `ANTHROPIC_API_KEY` 后，以下命令向 Anthropic Messages 发送四轮同会话算术请求，并另发一条请求验证推理中途关流。默认模型是 Haiku 5.5。验 Opus 5.5 时将 `ANTHROPIC_SMOKE_MODEL` 改为 `claude-opus-5-5`。两种模型分别运行并记录结果。[实测入口](../../example/model/thinking_smoke/claude_test.go)
+
+```bash
+ANTHROPIC_SMOKE_MODEL=claude-haiku-5-5 go test -count=1 -tags=integration -v -run '^TestSmoke_ClaudeThinking(Replay|Close)$' ./example/model/thinking_smoke
+```
+
+前三轮要求实际收到可见推理和非空签名，下一轮逐块比对发出的历史。第四轮 Haiku 显式关闭 thinking，Opus 隐藏推理文本并保留签名。模型未提供所需证据时用例失败。缺少官方凭据时两个用例均跳过。`make test-all` 使用本地 Messages 服务执行同一组验收断言。[本地服务](../../example/model/thinking_smoke/claude_fixture_test.go)
+
 ### 千问默认用例的模型候选
 
 使用千问默认服务的测试和示例通过候选列表选模型，带日期的固定快照在前、滚动别名兜底。

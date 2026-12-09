@@ -73,10 +73,15 @@ func closeDuringThinking(t *testing.T, provider string, base http.RoundTripper) 
 	t.Helper()
 	tr := &closeTransport{base: base}
 	m := testllm.NewWithHTTPClient(provider, 0, &http.Client{Transport: tr})
+	return checkThinkingClose(t, provider, m, tr, thinkingOption(provider, true))
+}
+
+func checkThinkingClose(t *testing.T, provider string, m model.ChatModel, tr *closeTransport, opts ...model.Option) error {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	msg := schema.UserMessage("计算 137 × 283 + 419 × 53，只回答十进制整数。")
-	reader, err := m.Stream(ctx, []*schema.Message{msg}, thinkingOption(provider, true), model.WithMaxTokens(512))
+	reader, err := m.Stream(ctx, []*schema.Message{msg}, append(opts, model.WithMaxTokens(512))...)
 	if err != nil {
 		return err
 	}
