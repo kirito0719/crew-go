@@ -37,6 +37,7 @@ crew-go 是 Go 原生 LLM Agent 编排框架。九种编排统一编译成 chann
 - 新增或改变公开 API 的行为、改动关键内部逻辑或修复具体缺陷时，配套测试锁住相应契约。HITL、Resume、压缩等跨层回归使用真实 `BasicAgent`、`NewLLMPlanner` 等生产组件，按需替换模型或存储边界。stub 要读取并断言下游收到的输入。
 - `make test` 跑根模块及 `redis/`、`sql/`、`a2a/zk/` 子模块。根目录的 `go test ./...` 只覆盖根模块。并发回归用屏障和短超时搭出真正重叠的执行。
 - 真 LLM 或外部服务用例放在 `example/` 或相应后端包，并用 `//go:build integration` 隔离。`make test-integration` 跑 `example/` 下的 LLM 集成用例，默认用 `model/qwen` 的 `qwen.NewTestClient` 和 `qwen.TestModelCandidates`，凭据从 `QWEN_API_KEY` 读取。需要自动切换候选时沿用 `fallback.New`。详见 [测试规约](doc/description/testing-conventions.md)。
+- 做 Qwen 真模型验收时，优先用已配置的 OnePaaS 网关。任务另需百炼官方直连证据时，加跑 DashScope 并分别记录结果。直连缺凭据或额度时，继续完成网关上的用例。[服务选择与复跑命令](doc/description/testing-conventions.md#使用-openai-和-onepaas-跑真模型用例)
 - 每个相关提交前跑对应冒烟，完整命令和预期输出见 [冒烟测试速查](doc/description/smoke-test-recipes.md)。交付时记录实际检查及结果，以及受环境或凭据限制的项目。相关提交说明记录实际通过的 race 检查。完整 CI 门禁见 [GitLab CI](.gitlab-ci.yml)。
 
 ### Backend 一致性

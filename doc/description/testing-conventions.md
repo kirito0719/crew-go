@@ -35,7 +35,7 @@ CREW_SQL_MYSQL_DSN='crew_test:crew_test@tcp(127.0.0.1:3306)/crew_test?parseTime=
 
 教学用例、编排对照实验和 A2A 真模型冒烟支持显式选择服务。OpenAI 使用官方 Chat Completions API，读取 `OPENAI_API_KEY`，模型由 `OPENAI_SMOKE_MODEL` 指定，默认 `gpt-5.4-mini`。OnePaaS 读取独立的 `PAAS_API_KEY` 和 HTTPS 地址 `PAAS_BASE_URL`（到 API 版本前缀），模型由 `PAAS_MODEL` 指定，默认 `qwen3.8-max`。显式选定服务后，缺少配置会使测试失败。[客户端配置](../../example/internal/testllm/client.go)
 
-示例自动加载 crew-go 根目录的 `.env`，已导出的环境变量优先。已有其他项目的可用配置时，可在测试进程中注入所选服务对应的密钥及原网关地址。百炼直连使用 `QWEN_API_KEY`，OnePaaS 网关使用 `PAAS_API_KEY` 和 `PAAS_BASE_URL`。百炼返回 `AllocationQuota.FreeTierOnly` 表示免费额度已用尽。
+示例自动加载 crew-go 根目录的 `.env`，已导出的环境变量优先。已有其他项目的可用配置时，可在测试进程中注入所选服务对应的密钥及原网关地址。Qwen 真模型验收优先显式指定 `CREW_TEST_PROVIDER=onepaas`，使用 `PAAS_API_KEY` 和 `PAAS_BASE_URL`。需要核对百炼官方端点时另跑 `CREW_TEST_PROVIDER=qwen`，使用 `QWEN_API_KEY`。直连返回 `AllocationQuota.FreeTierOnly` 时，将额度问题记在直连项下，继续通过 OnePaaS 验证 Qwen。
 
 从仓库根目录运行下面两条命令，可分别看到两个服务的结果。`-count=1` 禁用 Go 测试结果缓存。每个服务内，编排对照的三组使用相同模型和相同的单次试验预算。教学包也包含名称带 `Mock` 的独立回归。
 
