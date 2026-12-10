@@ -190,3 +190,17 @@ func TestClassifierRetryUsage(t *testing.T) {
 		})
 	}
 }
+
+func TestReplayRejectsEmptyLanguageSelection(t *testing.T) {
+	dir := t.TempDir()
+	opt := options{systems: []string{"qwen"}, conds: []string{"en"}, replay: true,
+		casePath:     writeFixture(t, dir, "cases.jsonl", `{"id":"a","sc":"business","gold":"order","zh":"查订单"}`),
+		scenarioPath: writeFixture(t, dir, "routes.json", testRoutes), outDir: dir}
+	report := writeFixture(t, dir, "report.md", "previous report")
+	if err := run(opt); err == nil || !strings.Contains(err.Error(), "no applicable") {
+		t.Errorf("没有适用的英文样本，应报错：%v", err)
+	}
+	if b, err := os.ReadFile(report); err != nil || string(b) != "previous report" {
+		t.Fatal("空评测覆盖了之前的有效报告")
+	}
+}

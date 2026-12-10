@@ -53,6 +53,9 @@ func routingSummary(cases []evalCase, runs []runResult, prices evalreport.Prices
 			}
 		}
 	}
+	if len(groups) == 0 {
+		return "", nil, fmt.Errorf("no applicable samples for the selected systems and language conditions")
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "## 统一评测\n\n按预测来源分组统计。[逐次试验记录](%s)\n\n", trialFilename(rows.Bytes()))
 	for _, name := range slices.Sorted(maps.Keys(repeats)) {
