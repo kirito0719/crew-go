@@ -4,7 +4,7 @@
 
 [现行优先级清单](todo.md)是选择下一批的入口。这里保留 ISSUE-01 至 ISSUE-99、同编号专题、最近复审及历史 TODO 的逐项证据。历史 TODO 的 490 条含主表 327 行、优先级快照 48 项，以及发布、测试、文档和其他章节 115 项。同一事项在不同快照里的记录仍可回查。行号对应 [TODO 快照](todo-history.md)或 `e185749` 的文件。
 
-**证据口径**。以可达提交、当前生产路径和现存回归确认现行契约。只有历史结论或旧符号的记录保留为档案。导入文档中的部分短 SHA 在本地现有历史中无法解析，不能单独证明关闭。源码推导与本次实跑分别注明。本轮在基线复跑 `make test`，根模块、Redis、SQL 和 ZooKeeper 四组全部通过，另实测 ISSUE-24 的双槽存档问题。已有发布和凭据依赖用例的通过记录另列，剩余目标 CI、真实 provider 和业务数据验收见 A02、A03、A05–A07。
+**证据口径**。以可达提交、当前生产路径和现存回归确认现行契约。只有历史结论或旧符号的记录保留为档案。导入文档中的部分短 SHA 在本地现有历史中无法解析，不能单独证明关闭。源码推导与本次实跑分别注明。本轮在基线复跑 `make test`，根模块、Redis、SQL 和 ZooKeeper 四组全部通过，另实测 ISSUE-24 的双槽存档问题。已有发布和凭据依赖用例的通过记录另列，现行发布、业务路由和 Claude 验收分别见 A02、A03 和 A06、A07、A15、Q08。
 
 ## 2026-12-09 非 Claude 待办复核
 
@@ -14,7 +14,7 @@
 | --- | --- | --- |
 | A02、Q27 | PostgreSQL 16.9 的三种 pgx 模式和 MySQL 8.0.35 的两种参数模式，均在私有 Unix 套接字上的临时实例通过 CI 同款 race 套件。两库都覆盖有版本和无版本的旧审批，缺旧工厂时原档保留，补回后只执行旧分支，新任务走新版本。Redis 旧键迁移另通过定向 race。 | 发布 SHA 的 GitLab 作业结果、部署使用的存量挂起档，以及 Q27 首组业务状态结构和回退要求。[集成入口](../../sql/conformance_integration_test.go) · [版本回归](../../sql/agui_workflow_version_test.go) |
 | A03 | 百炼决策模型、Qwen 分类器、两者的级联通过同一 OnePaaS 网关评测。三个单意图合成样本共九条预测全部命中标签，清空网关密钥后九条均可离线回放。另给出同时寄件和退款的请求，在阈值 1 时首档置信度 0.04，实际升级至 Qwen，输出 `shipping`，预设标签为 `refund`。这条记录用于核对升级和错路由计分。 | 业务脱敏样本、人工标签及部署门槛，尤其是多意图分歧如何计分。[网关评测命令](../v2/route-decider.md#用外部业务样本复测) |
-| A05、A07 | A05 用 OnePaaS 的 `qwen3.8-max` 重跑，工具互通、流式 artifact 和远端挂起补答三段通过。A07 的 OnePaaS Qwen 与官方 DeepSeek 已于同日通过四轮回放和中途关流。 | 百炼直连额度。同日六个候选均返回 HTTP 403。[A07 官方与网关记录](#2026-12-09-a07-官方端点验收) |
+| A05、A07 | A05 用 OnePaaS 的 `qwen3.8-max` 重跑，工具互通、流式 artifact 和远端挂起补答三段通过。A07 的 OnePaaS Qwen 与官方 DeepSeek 已于同日通过四轮回放和中途关流。 | 12 月 10 日按项目验收口径确认 A05 关闭，A07 仅余暂缓的 Claude。六个候选的 HTTP 403 属于 DashScope 直连实测。[A07 官方与网关记录](#2026-12-09-a07-官方端点验收) |
 | A09 | 请求仍在线时模拟代理写入失败和刷新失败，两种情况在修复前都无法及时停止续跑。修复后均等待执行结算、释放任务租约，随后按剩余存档恢复成功。另通过 HTTPS 反代、背压终态回归及 Plan Web 的 HTTP mock 冒烟。 | 目标入口的鉴权、代理缓冲、写超时与故障恢复。代理持续阻塞且未报告错误时的时限由部署验证。[断流回归](../../example/orchestration/plan_chat_web/resume_disconnect_test.go) |
 | Q01、Q14 | macOS 临时受限子进程经实际沙箱工具执行，只读源文件可读且拒绝写入，可写文件限长 1024 字节，本机回环连接被拒绝，在途进程取消后被回收。OnePaaS 的只读 Code Mode 两种读法通过 8/8 个合成用例。 | 选定的隔离后端、真实挂载和资源配额，以及代表性业务工具轨迹。[沙箱契约](../v2/sandbox.md) · [Code Mode 对照](../../example/decision/trajectory_eval/code_mode_test.go) |
 | Q06、Q18 | 修复 RCA 示例把健康路由或备份文件匹配成故障来源。三个真实 BasicAgent 通过工具分别查询日志、表和代码，核对正确来源与相似名称的反例。OnePaaS 上单 Agent、固定图和受控委派的合成编排对照通过 15/15，本地另验固定图与 Plan 同题对照。 | 人工标注的事故和只读数据源、代表性任务、人审和误放行成本。[数据源回归](../../example/scenarios/scenario_fault_test.go) · [同题对照](../../example/decision/trajectory_eval/plan_comparison_test.go) |
@@ -30,7 +30,7 @@
 | 服务 | 请求与结果 | 剩余条件 |
 | --- | --- | --- |
 | DeepSeek | 请求模型为 `deepseek-v4-flash`，四轮响应均报告 `deepseek-flash`，均为 HTTP 200。前三轮开启 thinking，依次答出 9、18、13。第四轮发送 `thinking.type=disabled` 并携带前三轮的原始推理历史，终答为 39，本轮无推理内容。用例耗时 4.54 秒。另一次请求在首个推理片段后主动关流，HTTP 200，耗时 47.458 微秒确认请求取消、响应体释放，调用方上下文仍有效。 | 两项均通过。 |
-| 百炼 | 第一轮依次尝试仓内 6 个 Qwen 候选，均返回 HTTP 403。最终服务错误码为 `AllocationQuota.FreeTierOnly`，未取得模型答复。 | 可用额度恢复后再验四轮回放和中途关流。 |
+| 百炼 | 第一轮依次尝试仓内 6 个 Qwen 候选，均返回 HTTP 403。最终服务错误码为 `AllocationQuota.FreeTierOnly`，未取得模型答复。 | OnePaaS 已完成两项 Qwen 验收。另有直连验收要求时，复测此端点需可用额度。 |
 | Claude | 在进程环境、项目配置及本机 Claude 配置中未找到可用于官方端点的凭据，本轮发送 0 条请求。 | 凭据可用后验四轮签名回放、第四轮 thinking 配置和中途关流。已有两组本地对照。 |
 
 另以默认本地配置运行 `GOFLAGS=-count=1 make test-all`，根模块、三个子模块和示例集成测试全部通过，15 个可选真模型用例按配置跳过。
@@ -326,7 +326,7 @@ Q22 以 `5fe969b` 为基线。BasicAgent 处理第二个请求时，前置钩子
 | OTel `Status.Message` 原查漏 | 关闭 | `observability/handle.go:255` 先脱敏再按 1024 字符截断，同一正文进入 status/exception。当前 `TestErrorMessage_RedactedBeforeTruncated` 同时检验两个出口。 |
 | fallback 首个可见片段前切换 / 原待办 | 关闭 | `fallback/stream.go` 已调用 `StreamReader.ReadAhead`。`schema/stream_read_ahead_test.go` 验证预读与流终态，fallback 相关测试覆盖 429 和切换。 |
 | Postgres、MySQL 真实数据库 | CI 已接入、本机有证据，目标验收 A02 | `.gitlab-ci.yml` 的两个 job、`sql/conformance_integration_test.go` 和 `e185749` 提交中记载的真库结果。目标 pipeline 结果待收集。 |
-| OpenAI、Qwen、Anthropic 真模型 | A04 已完成，A05、A06 待验收 | 2026-11-18 OpenAI 流式与工具调用四项通过。待验收项为 Qwen A2A 与 Anthropic 服务端用例。 [OpenAI 实测结果](../description/smoke-test-recipes.md#2026-11-18-实测结果) · [冒烟命令](../description/smoke-test-recipes.md) |
+| OpenAI、Qwen、Anthropic 真模型 | A04、A05 已完成，A06 暂缓 | 2026-11-18 OpenAI 流式与工具调用四项通过。12 月 9 日 Qwen A2A 经 OnePaaS 复测通过。 [OpenAI 实测结果](../description/smoke-test-recipes.md#2026-11-18-实测结果) · [冒烟命令](../description/smoke-test-recipes.md) |
 | ISSUE-97 / 发布迁移 / ISSUE-70 | 已关闭的内置行为与验收分开 | 内置 SQL/Redis 任务租约与拒绝陈旧写入已实现。旧部署执行迁移和真实并发验收合并到 A02。外部副作用需要应用幂等。 |
 | MCP Streamable HTTP | POST、会话生命周期、C01 和 C02 已关闭 | 回归覆盖独立推送、SSE 续订及图片和音频在 BasicAgent 到模型请求间的配对。 [C01 回归](../../mcp/http_sse_test.go) · [C02 回归](../../mcp/tool_media_test.go) |
 | Sandbox 后端可替换性 | 边界待决 Q01 | `sandbox/sandbox.go` 和 `sandbox/tool_test.go` 有接口与工具适配单测，仓内未提供跨后端可复用 conformance。 |
@@ -504,7 +504,7 @@ OpenAI 真实服务端冒烟四项通过，A04 已完成。GitLab PostgreSQL/MyS
 | 99 · issue-99-state-architecture.md:1898–1911 | 四个主洞已闭合 | `agent_v2/member_dispatch.go`、`history_slot.go:649–667`、`history_external_test.go:39,90`、`history_tenant_conflict_test.go:21`、`history_resume_symmetry_test.go:120` 与 `plan_graphid_stability_test.go:25`。恢复写入、明确 scope、外部补记与 Plan GraphID 稳定均有入点或测试。非内置编排接入需要显式 ctx 和既有 writer 契约。 |
 | 99 · issue-99-state-architecture.md:1915–1923 | 归属设计边界与评测，不复开实例隔离 | checkpoint 执行身份见 96。历史 slot 是业务归属，会跨多跳或同目标输入稳定。 `agent_v2/run_subagent.go` 按位置与 agent scope 写历史。若确有逐次 SendFrom 及 GraphAgent 改写叶子归属的审计需求，应独立定义是否添加实例维度。还没有此决策对应的强契约。可以独立测量深嵌套的回执传播开销。 |
 | 99 · issue-99-state-architecture.md:1985–1999 #1–4 | #1 #2 主路径已闭合，#3 明确取舍，#4 只留多重混合精确拓扑验证 | `graph_agent.go:263,455` 与 `history_graphagent_order_test.go:371` 已直接覆盖顶层 GraphAgent。工具完成账复用，`tool_memo_test.go:76,145` 验 Resume 保留成功调用且不再执行。外壳改写后不补记原文是文档主动选择。共享输入 claim `history.go:1080–1138` 与 `history_concurrent_input_test.go:37`、`history_identity_test.go:373` 已覆盖核心。没有把任一测试等同于旧 `Handoff(Parallel(Seq(Basic)×3))` 含慢后端的精确拓扑。 |
-| 89 · issue-89-reasoning-content-thinking-model.md，历史 TODO 570 | 已修复，官方变体验收归 A07 | DeepSeek 官方和 OnePaaS 上的 Qwen 均已通过四轮回放、第四轮关闭 thinking 和独立的中途关流验收。百炼等待额度，Claude 等待官方凭据。[官方端点记录](#2026-12-09-a07-官方端点验收) · [OnePaaS 四轮实测](#2026-12-04-a07-onepaas-四轮验收) |
+| 89 · issue-89-reasoning-content-thinking-model.md，历史 TODO 570 | 已修复，官方变体验收归 A07 | DeepSeek 官方和 OnePaaS 上的 Qwen 均已通过四轮回放、第四轮关闭 thinking 和独立的中途关流验收。A07 仅余暂缓的 Claude 官方用例。[官方端点记录](#2026-12-09-a07-官方端点验收) · [OnePaaS 四轮实测](#2026-12-04-a07-onepaas-四轮验收) |
 | 94 · issue-94-dangling-cp-nonterminal-error.md，doc/code/todo.md:469–470 | 主体关闭，文档兼容说明 | `CPStatusFailed` 与 `ListPending` 的展示分类仍保留。引擎与 agent 显式恢复以 `HasResumableWork` 判断。直接 compose 图保留失败后自动加载可续档的用法，旧状态门禁的承诺需删改。 |
 | 99 · issue-99-state-architecture.md:1429 #5 | Agent 层已闭合，引擎层显式契约 | `agent_v2/basic_agent.go:701–708`、`fresh_run_signal_test.go:51,238`、`cross_task_isolation_test.go:39`。直接 `compose_v2.Run` 有存档时默认恢复，需明确以 `WithFreshRun` 开新任务。 `compose_v2/recover_or_start_test.go:220` 有对照。与 `doc/code/todo.md:566` 同一事项。 |
 | 99 · issue-99-state-architecture.md:1430–1431 #6–7 | 默认有历史后端的跨 Run 无极限累积已缓解，绝对 token 上限是独立边界 | `agent_v2/history_read.go:297–307` 只读普通消息窗口所需的后段，更早的 Skill body 可重新激活。 `history_read_internal_test.go:99,178` 和 `history_tail_read_test.go:95`。当前 `basic_agent.go:1134–1189` 仍保留读入窗口中的保护内容及工具配对，所以长度或 token 不等于普通消息上限。明确读全量、自设 HistoryCompactor 和无历史后端路径按各自契约评价。默认 Skill 参考按需读见 ISSUE-92。 |

@@ -1,12 +1,12 @@
 # 项目待办
 
-## 2026-12-09 待办总览
+## 2026-12-10 待办总览
 
-本轮从 `test` 的 `12be31f` 核对。仓内开放 **15 项编号待办**，其中 **8 项待验收、7 项待输入**。P1 为 0 项，下面的 P2、P3 表分别列出 3 项和 12 项。[仓内问题索引](../issue/issues.md) · [逐条核验台账](backlog-audit.md)
+以 `test` 的 `5dc2df0` 为基线。仓内开放 **14 项编号待办**，其中 **7 项待验收、7 项待输入**。P1 为 0 项，P2 为 2 项，P3 为 12 项。Claude 相关 4 项暂缓，其余 10 项依赖业务输入或目标环境。[仓内问题索引](../issue/issues.md) · [逐条核验台账](backlog-audit.md)
 
-**本轮完成 12 项非 Claude 待办中可在本机或 OnePaaS 验证的部分。** A02 用 CI 指定的两种数据库通过集成测试，Q17 验证了挂起档和历史的备份恢复。A03 打通百炼决策模型与 Qwen 的网关基线和升级链，A09 修复代理断流后执行仍等待超时，Q06 修复相似数据源误报订单故障。OnePaaS 的 15 项真模型用例全部通过。A06、A15、Q08 和 A07 的 Claude 变体按本轮安排暂缓。[逐项验收与外部条件](backlog-audit.md#2026-12-09-非-claude-待办复核)
+12 月 9 日已完成当时 12 项涉及非 Claude 工作的本地和 OnePaaS 验证。 A02 用 CI 指定的两种数据库通过集成测试，Q17 验证了挂起档和历史的备份恢复。A03 打通百炼决策模型与 Qwen 的网关基线和升级链，A09 修复代理断流后执行仍等待超时，Q06 修复相似数据源误报订单故障。OnePaaS 的 15 项真模型用例全部通过。[逐项验收与外部条件](backlog-audit.md#2026-12-09-非-claude-待办复核)
 
-**A07 的百炼 Qwen（OnePaaS）和 DeepSeek（官方端点）均已通过。** 两个服务各自通过四轮推理历史回放、第四轮关闭 thinking 和首个推理片段后主动关流。百炼官方直连的 6 个候选均返回额度错误，待额度恢复后补验该端点。Claude 的 Opus 5.5 和 Haiku 5.5 已通过本地签名回放与关流回归，官方用例已就绪，等待 `ANTHROPIC_API_KEY`。[Claude 官方复跑命令](../description/testing-conventions.md#a07-claude-官方端点) · [12 月 9 日实测记录](backlog-audit.md#2026-12-09-a07-官方端点验收) · [Claude 本地验收记录](backlog-audit.md#2026-12-09-a07-claude-本地验收)
+**A05 已通过 OnePaaS 完成。A07 的 Qwen 和 DeepSeek 已通过，仅保留暂缓的 Claude 官方验收。** Qwen 真模型验收优先走 OnePaaS。只有任务明确要求 DashScope 直连证据时，才另跑该端点并记录其额度和结果。[服务选择与命令](../description/testing-conventions.md#使用-openai-和-onepaas-跑真模型用例) · [四轮回放与关流实测](backlog-audit.md#2026-12-09-a07-官方端点验收)
 
 ## 外部验收条件
 
@@ -18,14 +18,13 @@
 | --- | --- | --- | --- |
 | A02 | 验收 | 发版候选 CI 与存档升级 | PostgreSQL 16.9 和 MySQL 8.0.35 本机已通过 CI 同款 race 套件。仍需收集发布 SHA 对应的 GitLab 作业结果。在实际启用的后端验证旧挂起档、迁移与回退。共用存档的互斥和跨副本恢复验收暂缓。 [CI](../../.gitlab-ci.yml) · [升级说明](../release/next.md) |
 | A03 | 验收 | 路由模型接管门槛 | OnePaaS 上百炼决策、Qwen 分类和级联均完成合成实测与离线回放。双意图反例触发了升级并与预设标签不符。用当前业务的脱敏样本、人工标签及候选模型结果确定错路由率、承接率和端到端 P95 门槛。 [样本格式](../../example/decision/routing_eval/dataset.go) · [历史实测](../../example/decision/routing_eval/REPORT.md) · [接入和评测](../v2/route-decider.md) · [回放测试](../../example/decision/routing_eval/replay_test.go) |
-| A05 | 验收 | Qwen 真模型链路和 A2A | 本地回归覆盖工具分片与流式替换。OnePaaS 上的 Qwen 已通过 A2A 三段、四层 Plan、六种编排矩阵、Skill Action、工具审批和存档恢复。百炼官方直连待额度可用后复测。 [本地回归](../../example/a2a/llm_smoke/main_test.go) · [冒烟命令](../description/smoke-test-recipes.md) |
 
 ## P3 · 发布验收与待输入项
 
 | ID | 类型 | 待办 | 完成条件和证据 |
 | --- | --- | --- | --- |
 | A06 | 验收 | Anthropic 真流、错误分类与服务端上下文清理 | 核对空闲流处理、SSE 间隔、真实计费拒绝及 prompt-too-long 原文的可识别性。跑 `TestSmoke_ContextEditing` 确认两种清理的实际统计、与 compaction 组合的请求以及严格前缀回放。另核对实际触发压缩后的交互和编辑前后的缓存用量。依赖 `ANTHROPIC_API_KEY` 与实际返回条件。 [流式冒烟命令](../description/smoke-test-recipes.md) · [清理冒烟](../../example/model/anthropic_smoke/context_editing_test.go) |
-| A07 | 验收 | 跑齐 thinking 多轮回放、关停和 provider 变体 | DeepSeek 官方端点和 OnePaaS 上的 Qwen 均通过四轮回放、按请求关闭 thinking 和推理中途关闭流。剩余百炼官方直连（需可用额度）与 Claude 官方端点（需凭据，四轮签名及关流已完成本地验证）。Anthropic 的空闲和计费见 A06。历史 TODO 570。[官方端点记录](backlog-audit.md#2026-12-09-a07-官方端点验收) · [OnePaaS 实测](backlog-audit.md#onepaas-真模型推理中途关闭流) · [Claude 官方复跑命令](../description/testing-conventions.md#a07-claude-官方端点) |
+| A07 | 验收 | 跑齐 thinking 多轮回放、关停和 provider 变体 | DeepSeek 官方端点和 OnePaaS 上的 Qwen 均通过四轮回放、按请求关闭 thinking 和推理中途关闭流。仅余 Claude 官方端点验收，当前暂缓。四轮签名回放和关流已完成本地验证。Anthropic 的空闲和计费见 A06。历史 TODO 570。[官方端点记录](backlog-audit.md#2026-12-09-a07-官方端点验收) · [OnePaaS 实测](backlog-audit.md#onepaas-真模型推理中途关闭流) · [Claude 官方复跑命令](../description/testing-conventions.md#a07-claude-官方端点) |
 | A09 | 验收 | Plan Web 生产入口与生命周期 | 本地验证 HTTPS 反代、Cookie 隔离、TTL、SSE 背压和终态写入恢复。代理写入或刷新失败后，执行已能退出并再次续跑。目标入口仍需验鉴权、代理设置及故障恢复。共享 Redis 迁移、双副本切换和跨副本续跑暂缓。 [ISSUE-90](../issue/issue-90-plan-chat-web-lifecycle-prod.md) · [恢复回归](../../example/orchestration/plan_chat_web/completion_recovery_test.go) |
 | A15 | 验收 | 把 Anthropic 回放的隐藏 thinking 纳入预算核对 | `CountInputTokens` 已通过签名回放与请求字段的本地回归。用 `TestSmoke_ThinkingInputTokens` 比较签名、可见文本、实际输入用量与本地估算，确定压缩触发点。需要 Anthropic 凭据。历史 TODO 329。 [计数入口](../../model/anthropic/token_count.go) · [实测用例](../../example/model/anthropic_smoke/anthropic_smoke_test.go) |
 | Q08 | 验收 | 让 Claude 的签名 thinking 与压缩、工具和缓存前缀共存 | 服务端压缩从有效摘要开始回放，超窗重试按实际摘要窗口裁剪。调整无关 `ExtraBody` 字段时保留签名历史和工具定义的原始序列化。剩余真 API 验收核对 System 与工具集实际变化时的丢块和缓存读写量。历史 TODO 321、352、525。 [送模契约](../v2/model-adaptation.md#54-跟-crew-go-其他功能的冲突) · [本地回归](../../model/anthropic/replay_resume_test.go) |
@@ -100,6 +99,8 @@ A03 缓存回归补验了两个进程先后完成不同样本、模型名 `org/m
 | Q06、Q17、Q18 | Q06 的指标、调用链和变更关联已有本地桩记录。本轮重跑 SQLite 转存保留期，以及固定图和 Plan 的三个对照任务。 [既有 RCA 探针记录](../description/three-way-comparison/backlog-review-20261127.md#q06--故障分析-rca) · [转存](../../sql/microcompact_retention_test.go) · [规划对照](../../example/decision/trajectory_eval/plan_comparison_test.go) | RCA 准确率需要标注事故；数据保留和索引需要部署负载；Plan、Reflect 的接管门槛需要任务评分和人审标准。 |
 
 ## 已关闭及归并去向
+
+- **A05 已关闭。** OnePaaS 上的 Qwen 已通过 A2A 工具互通、流式 artifact、远端挂起补答，以及编排、Skill Action、工具审批和存档恢复。[A05 真模型实测](backlog-audit.md#2026-12-03-a05-onepaas-补验) · [12 月 9 日复测](backlog-audit.md#2026-12-09-非-claude-待办复核)
 
 11 月行业调研已通过 `5d29a77` 合入 `test`。11 月 27 日的复核记录保留了当时 7 项验收的本地证据和 11 项设计的取舍依据。[本地验证与设计建议](../description/three-way-comparison/backlog-review-20261127.md)
 
