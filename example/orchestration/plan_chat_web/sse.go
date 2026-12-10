@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -73,8 +74,20 @@ func (s *eventSink) close() {
 //
 // **iter-5-N HIGH-3**: 每 5s 检 dropCount, 非 0 时 log warn — 业务排查 SSE 事件丢失
 // 时 grep stderr "plan_chat_web SSE backpressure drop" 立即定位.
-func writeSSE(w http.ResponseWriter, r *http.Request, sink *eventSink) {
+func writeSSE(ctx context.Context, w http.ResponseWriter, sink *eventSink) {
 	controller := http.NewResponseController(w)
+	// 代理停止读取时 Write 和 Flush 都可能阻塞。取消后让底层写入到期，
+	// 返回前等待回调结束，避免在 HTTP 处理结束后再操作响应。
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(interrupted)
+		_ = controller.SetWriteDeadline(time.Now()) // 自定义 writer 若不支持写时限，由其中间件负责解除阻塞。
+	})
+	defer func() {
+		if !stop() {
+			<-interrupted
+		}
+	}()
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Connection", "keep-alive")
@@ -87,7 +100,6 @@ func writeSSE(w http.ResponseWriter, r *http.Request, sink *eventSink) {
 		return
 	}
 
-	ctx := r.Context()
 	// 心跳，防中间件因为长时间没数据误判连接超时。demo 粒度 15s 够用。
 	ping := time.NewTicker(15 * time.Second)
 	defer ping.Stop()

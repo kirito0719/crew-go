@@ -121,9 +121,19 @@ func (s *chatServer) chat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := sessionKey{owner: s.owner(w, r, !resuming), id: id}
+	requestCtx, responseCtx := r.Context(), r.Context()
+	if s.requestTimeout > 0 {
+		deadline := time.Now().Add(s.requestTimeout)
+		var stopExecution, stopResponse context.CancelFunc
+		requestCtx, stopExecution = context.WithDeadline(requestCtx, deadline)
+		defer stopExecution()
+		// 执行超时后，健康连接仍有一个结算窗口用于接收终态；父请求取消同时约束两者。
+		responseCtx, stopResponse = context.WithDeadline(responseCtx, deadline.Add(sessionFinishTimeout))
+		defer stopResponse()
+	}
 	sess := agent_v2.NewRunSession()
 	if resuming {
-		if _, err := s.load(r.Context(), key); err != nil {
+		if _, err := s.load(requestCtx, key); err != nil {
 			writeSessionError(w, err)
 			return
 		}
@@ -133,12 +143,7 @@ func (s *chatServer) chat(w http.ResponseWriter, r *http.Request) {
 	}
 	mode := strings.TrimSpace(q.Get("mode"))
 	action := parseResumeAction(strings.TrimSpace(q.Get("action")))
-	ctx := s.taskContext(r.Context(), key.owner)
-	if s.requestTimeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, s.requestTimeout)
-		defer cancel()
-	}
+	ctx := s.taskContext(requestCtx, key.owner)
 	ctx, release, err := s.acquire(ctx, key.id, resuming && action == agent_v2.ResumeActionAbort)
 	if err != nil {
 		writeSessionError(w, err)
@@ -238,7 +243,7 @@ func (s *chatServer) chat(w http.ResponseWriter, r *http.Request) {
 			return s.finish(finishCtx, key, status, pendingID, historySize)
 		})
 	}()
-	writeSSE(w, r, sink)
+	writeSSE(responseCtx, w, sink)
 	// 代理可能先报告响应写入失败，此时请求上下文仍有效。通知在途执行退出并等待存档结算。
 	cancelExecution()
 	<-done

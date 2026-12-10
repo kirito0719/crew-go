@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
@@ -290,4 +291,33 @@ func TestPlanWebResumeDisconnectKeepsPendingCheckpoint(t *testing.T) {
 			}
 		})
 	}
+}
+
+type waitingSessionLookup struct {
+	sessionStore
+	cause error
+}
+
+func (s *waitingSessionLookup) get(ctx context.Context, _ sessionKey) (*sessionRecord, error) {
+	<-ctx.Done()
+	s.cause = ctx.Err()
+	return nil, s.cause
+}
+
+func TestPlanWebRequestTimeoutIncludesResumeLookup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sessions := &waitingSessionLookup{}
+		app := &chatServer{sessions: sessions, requestTimeout: time.Second}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/chat?session_id=previous", nil)
+		r.AddCookie(&http.Cookie{Name: ownerCookie, Value: rand.Text()})
+		writer := httptest.NewRecorder()
+		start := time.Now()
+		app.routes().ServeHTTP(writer, r)
+		if elapsed := time.Since(start); elapsed != time.Second || ctx.Err() != nil ||
+			!errors.Is(sessions.cause, context.DeadlineExceeded) || writer.Code < 400 {
+			t.Fatalf("首次存档索引读取未遵守服务端时限：elapsed=%v cause=%v HTTP=%d", elapsed, sessions.cause, writer.Code)
+		}
+	})
 }

@@ -30,6 +30,8 @@
 
 ## 恢复边界
 
+设置 `-request-timeout-seconds` 后，服务端从首次查询续跑会话起计时。工作时限到期后，健康连接最多再保留 5 秒供会话结算和发送终态，客户端或上游的较短期限优先。响应到期时，标准 HTTP writer 会中断阻塞的写入或刷新。包装 writer 的中间件需支持 `SetWriteDeadline` 或 `Unwrap` 才能传递写时限。使用默认值 0 时，连接时限由客户端和部署入口控制。[阻塞刷新回归](../../example/orchestration/plan_chat_web/sse_internal_test.go)
+
 代理报告响应写入或刷新失败时，服务端取消本次执行并等待会话结算。即使请求上下文仍有效，续跑也能退出并释放租约。重连后以结算后的会话状态和存档继续。[代理断流回归](../../example/orchestration/plan_chat_web/resume_disconnect_test.go)
 
 会话索引保存状态及时间，SSE 事件由当前连接消费。进度队列满时可以丢弃增量。连接仍可写时，

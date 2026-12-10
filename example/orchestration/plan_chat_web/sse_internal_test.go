@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"crew-go/agent_v2"
@@ -70,7 +72,7 @@ func TestPlanWebSSECompletionSurvivesProgressBackpressure(t *testing.T) {
 			}
 
 			recorder := httptest.NewRecorder()
-			writeSSE(recorder, httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/chat?q=start", nil), sink)
+			writeSSE(ctx, recorder, sink)
 			var events []uiEvent
 			var chunksSeen int
 			for line := range strings.SplitSeq(recorder.Body.String(), "\n") {
@@ -106,4 +108,53 @@ func TestPlanWebSSECompletionSurvivesProgressBackpressure(t *testing.T) {
 			}
 		})
 	}
+}
+
+// stalledProxyWriter 用不读取的 net.Pipe 对端模拟初次刷新一直阻塞的代理。
+type stalledProxyWriter struct {
+	*httptest.ResponseRecorder
+	net.Conn
+	started chan struct{}
+}
+
+func (w *stalledProxyWriter) Write(b []byte) (int, error) { return w.Conn.Write(b) }
+
+func (w *stalledProxyWriter) FlushError() error {
+	close(w.started)
+	_, err := w.Write([]byte("headers"))
+	return err
+}
+
+func TestPlanWebRequestTimeoutReleasesBlockedFlush(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		backend, peer := net.Pipe()
+		defer backend.Close()
+		defer peer.Close()
+		writer := &stalledProxyWriter{httptest.NewRecorder(), backend, make(chan struct{})}
+		app := &chatServer{model: burstModel(1), obs: observability.New(), sessions: newMemorySessions(time.Minute),
+			cp: compose_v2.NewInMemoryCheckpointer(), requestTimeout: 150 * time.Millisecond}
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/chat?q=test", nil)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			app.routes().ServeHTTP(writer, req)
+		}()
+		defer func() {
+			_ = peer.Close() // 即使断言失败，也让模拟代理释放写入并等处理协程退出。
+			<-done
+		}()
+		select {
+		case <-writer.started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("未开始刷新 SSE")
+		}
+		select {
+		case <-done:
+			if req.Context().Err() != nil {
+				t.Fatal("应由服务端请求时限终止写入")
+			}
+		case <-time.After(sessionFinishTimeout + time.Second):
+			t.Fatal("服务端请求时限和结算窗口均已结束，SSE 刷新仍未退出")
+		}
+	})
 }
