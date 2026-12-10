@@ -15,8 +15,8 @@ func testDelete(t *testing.T, factory CheckpointerFactory) {
 		cp := factory()
 		ctx := context.Background()
 
-		_ = cp.SaveNS(ctx, "sid", "ns_a", newCheckpoint("g", compose_v2.CPStatusUnset))
-		_ = cp.SaveNS(ctx, "sid", "ns_b", newCheckpoint("g", compose_v2.CPStatusUnset))
+		saveCheckpoint(t, ctx, cp, "sid", "ns_a", newCheckpoint("g", compose_v2.CPStatusUnset))
+		saveCheckpoint(t, ctx, cp, "sid", "ns_b", newCheckpoint("g", compose_v2.CPStatusUnset))
 
 		n, err := cp.DeleteSubtree(ctx, "sid", "ns_a")
 		if err != nil {
@@ -27,12 +27,10 @@ func testDelete(t *testing.T, factory CheckpointerFactory) {
 		}
 
 		// ns_a 没了, ns_b 还在
-		exists, _ := cp.ExistsNS(ctx, "sid", "ns_a")
-		if exists {
+		if checkpointExists(t, ctx, cp, "sid", "ns_a") {
 			t.Error("ns_a should be deleted")
 		}
-		exists, _ = cp.ExistsNS(ctx, "sid", "ns_b")
-		if !exists {
+		if !checkpointExists(t, ctx, cp, "sid", "ns_b") {
 			t.Error("ns_b should be preserved")
 		}
 	})
@@ -41,20 +39,22 @@ func testDelete(t *testing.T, factory CheckpointerFactory) {
 		cp := factory()
 		ctx := context.Background()
 
-		_ = cp.SaveNS(ctx, "sid", "parent", newCheckpoint("g", compose_v2.CPStatusUnset))
-		_ = cp.SaveNS(ctx, "sid", "parent/child1", newCheckpoint("g", compose_v2.CPStatusUnset))
-		_ = cp.SaveNS(ctx, "sid", "parent/child2/deep", newCheckpoint("g", compose_v2.CPStatusUnset))
-		_ = cp.SaveNS(ctx, "sid", "unrelated", newCheckpoint("g", compose_v2.CPStatusUnset))
+		saveCheckpoint(t, ctx, cp, "sid", "parent", newCheckpoint("g", compose_v2.CPStatusUnset))
+		saveCheckpoint(t, ctx, cp, "sid", "parent/child1", newCheckpoint("g", compose_v2.CPStatusUnset))
+		saveCheckpoint(t, ctx, cp, "sid", "parent/child2/deep", newCheckpoint("g", compose_v2.CPStatusUnset))
+		saveCheckpoint(t, ctx, cp, "sid", "unrelated", newCheckpoint("g", compose_v2.CPStatusUnset))
 
-		n, _ := cp.DeleteSubtree(ctx, "sid", "parent")
+		n, err := cp.DeleteSubtree(ctx, "sid", "parent")
+		if err != nil {
+			t.Fatalf("DeleteSubtree: %v", err)
+		}
 		// 应删 3 个 (parent + parent/child1 + parent/child2/deep)
 		if n != 3 {
 			t.Errorf("expected 3 cp deleted under parent prefix, got %d", n)
 		}
 
 		// unrelated 仍在
-		exists, _ := cp.ExistsNS(ctx, "sid", "unrelated")
-		if !exists {
+		if !checkpointExists(t, ctx, cp, "sid", "unrelated") {
 			t.Error("unrelated cp should be preserved")
 		}
 	})
@@ -63,18 +63,20 @@ func testDelete(t *testing.T, factory CheckpointerFactory) {
 		cp := factory()
 		ctx := context.Background()
 
-		_ = cp.SaveNS(ctx, "sid_to_clear", "ns_a", newCheckpoint("g", compose_v2.CPStatusUnset))
-		_ = cp.SaveNS(ctx, "sid_to_clear", "ns_b", newCheckpoint("g", compose_v2.CPStatusUnset))
-		_ = cp.SaveNS(ctx, "other_sid", "ns_a", newCheckpoint("g", compose_v2.CPStatusUnset))
+		saveCheckpoint(t, ctx, cp, "sid_to_clear", "ns_a", newCheckpoint("g", compose_v2.CPStatusUnset))
+		saveCheckpoint(t, ctx, cp, "sid_to_clear", "ns_b", newCheckpoint("g", compose_v2.CPStatusUnset))
+		saveCheckpoint(t, ctx, cp, "other_sid", "ns_a", newCheckpoint("g", compose_v2.CPStatusUnset))
 
-		n, _ := cp.DeleteSubtree(ctx, "sid_to_clear", "")
+		n, err := cp.DeleteSubtree(ctx, "sid_to_clear", "")
+		if err != nil {
+			t.Fatalf("DeleteSubtree: %v", err)
+		}
 		if n != 2 {
 			t.Errorf("expected 2 cp deleted in session, got %d", n)
 		}
 
 		// other_sid 仍在
-		exists, _ := cp.ExistsNS(ctx, "other_sid", "ns_a")
-		if !exists {
+		if !checkpointExists(t, ctx, cp, "other_sid", "ns_a") {
 			t.Error("other_sid cp should be preserved")
 		}
 	})
@@ -107,11 +109,11 @@ func testDelete(t *testing.T, factory CheckpointerFactory) {
 		// 再检分隔符, 只放长度恰好 +1 的 sibling 会被那道早退**免费**挡下 ——
 		// 分隔符检查有没有在干活测不出来 (redis backend 实测: 把段级检查整个
 		// 拆掉退化成裸前缀匹配, 只有 +1 sibling 的旧 fixture 照样全绿)。
-		_ = cp.SaveNS(ctx, "sid", "ns_a", newCheckpoint("g", compose_v2.CPStatusUnset))
-		_ = cp.SaveNS(ctx, "sid", "ns_a/child", newCheckpoint("g", compose_v2.CPStatusUnset))
-		_ = cp.SaveNS(ctx, "sid", "ns_ab", newCheckpoint("g", compose_v2.CPStatusUnset))
-		_ = cp.SaveNS(ctx, "sid", "ns_a1", newCheckpoint("g", compose_v2.CPStatusUnset))
-		_ = cp.SaveNS(ctx, "sid", "ns_abc", newCheckpoint("g", compose_v2.CPStatusUnset))
+		saveCheckpoint(t, ctx, cp, "sid", "ns_a", newCheckpoint("g", compose_v2.CPStatusUnset))
+		saveCheckpoint(t, ctx, cp, "sid", "ns_a/child", newCheckpoint("g", compose_v2.CPStatusUnset))
+		saveCheckpoint(t, ctx, cp, "sid", "ns_ab", newCheckpoint("g", compose_v2.CPStatusUnset))
+		saveCheckpoint(t, ctx, cp, "sid", "ns_a1", newCheckpoint("g", compose_v2.CPStatusUnset))
+		saveCheckpoint(t, ctx, cp, "sid", "ns_abc", newCheckpoint("g", compose_v2.CPStatusUnset))
 
 		// DeleteSubtree("ns_a") 应删 ns_a 自身 + ns_a/child (真后代 = 2 个), 不删
 		// ns_ab / ns_a1 (sibling 共字符前缀不算后代)
@@ -125,15 +127,15 @@ func testDelete(t *testing.T, factory CheckpointerFactory) {
 
 		// ns_ab / ns_a1 / ns_abc 必须仍在 — 这是业务 PG `LIKE 'ns_a%'` 经典坑
 		for _, sib := range []string{"ns_ab", "ns_a1", "ns_abc"} {
-			if ex, _ := cp.ExistsNS(ctx, "sid", sib); !ex {
+			if !checkpointExists(t, ctx, cp, "sid", sib) {
 				t.Errorf("%s should be preserved (sibling, not descendant)", sib)
 			}
 		}
 		// ns_a + ns_a/child 应已删
-		if ex, _ := cp.ExistsNS(ctx, "sid", "ns_a"); ex {
+		if checkpointExists(t, ctx, cp, "sid", "ns_a") {
 			t.Error("ns_a should be deleted")
 		}
-		if ex, _ := cp.ExistsNS(ctx, "sid", "ns_a/child"); ex {
+		if checkpointExists(t, ctx, cp, "sid", "ns_a/child") {
 			t.Error("ns_a/child should be deleted")
 		}
 	})
@@ -189,12 +191,12 @@ func testDelete(t *testing.T, factory CheckpointerFactory) {
 		}
 
 		for _, ns := range descendants {
-			if ex, _ := cp.ExistsNS(ctx, "sid", ns); ex {
+			if checkpointExists(t, ctx, cp, "sid", ns) {
 				t.Errorf("ns %q 在 \"sub\" 的子树里却没被删", ns)
 			}
 		}
 		for _, ns := range survivors {
-			if ex, _ := cp.ExistsNS(ctx, "sid", ns); !ex {
+			if !checkpointExists(t, ctx, cp, "sid", ns) {
 				t.Errorf("ns %q 被误删——它不在 \"sub\" 这次执行的子树里（`#`/`@` 是同一个节点的"+
 					"兄弟执行、字符前缀相同也不算）；判据以 compose_v2.IsNSInSubtree 为准", ns)
 			}
@@ -241,7 +243,7 @@ func testDelete(t *testing.T, factory CheckpointerFactory) {
 		descendants := []string{"sub@1", "sub@1/inner"}
 		survivors := []string{"sub", "sub@11", "sub@111", "sub#0"}
 		for _, ns := range append(append([]string{}, descendants...), survivors...) {
-			_ = cp.SaveNS(ctx, "sid", ns, newCheckpoint("g", compose_v2.CPStatusUnset))
+			saveCheckpoint(t, ctx, cp, "sid", ns, newCheckpoint("g", compose_v2.CPStatusUnset))
 		}
 
 		n, err := cp.DeleteSubtree(ctx, "sid", "sub@1")
@@ -250,12 +252,12 @@ func testDelete(t *testing.T, factory CheckpointerFactory) {
 		}
 
 		for _, ns := range descendants {
-			if ex, _ := cp.ExistsNS(ctx, "sid", ns); ex {
+			if checkpointExists(t, ctx, cp, "sid", ns) {
 				t.Errorf("ns %q 是 \"sub@1\" 的后代却没被删", ns)
 			}
 		}
 		for _, ns := range survivors {
-			if ex, _ := cp.ExistsNS(ctx, "sid", ns); !ex {
+			if !checkpointExists(t, ctx, cp, "sid", ns) {
 				t.Errorf("ns %q 被误删——它不是 \"sub@1\" 的后代;"+
 					"`@` 段也要段级匹配,不能用裸前缀 LIKE 'sub@1%%'", ns)
 			}

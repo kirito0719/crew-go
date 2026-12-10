@@ -25,10 +25,7 @@ func testSaveBatch(t *testing.T, factory CheckpointerFactory) {
 
 		// 3 个全持久化
 		for _, ns := range []string{"ns_a", "ns_b", "ns_c"} {
-			loaded, _ := cp.LoadNS(ctx, "sid", ns)
-			if loaded == nil {
-				t.Errorf("ns=%q expected non-nil after SaveBatch, got nil", ns)
-			}
+			loadCheckpoint(t, ctx, cp, "sid", ns)
 		}
 	})
 

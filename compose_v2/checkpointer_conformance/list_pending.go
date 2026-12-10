@@ -14,13 +14,13 @@ func testListPending(t *testing.T, factory CheckpointerFactory) {
 		ctx := context.Background()
 
 		// 1 Unset + 2 Pending + 1 Failed
-		_ = cp.SaveNS(ctx, "sid", "ns_unset", newCheckpoint("g", compose_v2.CPStatusUnset))
-		_ = cp.SaveNS(ctx, "sid", "ns_p1", newCheckpoint("g", compose_v2.CPStatusPending))
-		_ = cp.SaveNS(ctx, "sid", "ns_p2", newCheckpoint("g", compose_v2.CPStatusPending))
+		saveCheckpoint(t, ctx, cp, "sid", "ns_unset", newCheckpoint("g", compose_v2.CPStatusUnset))
+		saveCheckpoint(t, ctx, cp, "sid", "ns_p1", newCheckpoint("g", compose_v2.CPStatusPending))
+		saveCheckpoint(t, ctx, cp, "sid", "ns_p2", newCheckpoint("g", compose_v2.CPStatusPending))
 		// **失败现场不算 pending**：上次 Run 带着业务错退出留下的存档，存着完整 frontier。
 		// `ListPending` 是「谁在等答案」的入口，失败现场不属于这一类。⚠️ 别把这条读成
 		// 「失败档不会被续跑」——2026-08-13 起续跑闸门按内容判、不读 Status，它照样被捡起。
-		_ = cp.SaveNS(ctx, "sid", "ns_failed", newCheckpoint("g", compose_v2.CPStatusFailed))
+		saveCheckpoint(t, ctx, cp, "sid", "ns_failed", newCheckpoint("g", compose_v2.CPStatusFailed))
 
 		pending, err := cp.ListPending(ctx, "sid")
 		if err != nil {
@@ -67,12 +67,12 @@ func testListPending(t *testing.T, factory CheckpointerFactory) {
 		ctx := context.Background()
 
 		// sid_1: 2 pending + 1 unset
-		_ = cp.SaveNS(ctx, "sid_1", "ns_p1", newCheckpoint("g", compose_v2.CPStatusPending))
-		_ = cp.SaveNS(ctx, "sid_1", "ns_p2", newCheckpoint("g", compose_v2.CPStatusPending))
-		_ = cp.SaveNS(ctx, "sid_1", "ns_u1", newCheckpoint("g", compose_v2.CPStatusUnset))
+		saveCheckpoint(t, ctx, cp, "sid_1", "ns_p1", newCheckpoint("g", compose_v2.CPStatusPending))
+		saveCheckpoint(t, ctx, cp, "sid_1", "ns_p2", newCheckpoint("g", compose_v2.CPStatusPending))
+		saveCheckpoint(t, ctx, cp, "sid_1", "ns_u1", newCheckpoint("g", compose_v2.CPStatusUnset))
 
 		// sid_2: 1 pending
-		_ = cp.SaveNS(ctx, "sid_2", "ns_other", newCheckpoint("g", compose_v2.CPStatusPending))
+		saveCheckpoint(t, ctx, cp, "sid_2", "ns_other", newCheckpoint("g", compose_v2.CPStatusPending))
 
 		// ListPending(sid_1) 必须恰返 sid_1 的 2 个 pending, 不混 sid_2 的
 		pending, err := cp.ListPending(ctx, "sid_1")
@@ -95,7 +95,10 @@ func testListPending(t *testing.T, factory CheckpointerFactory) {
 		}
 
 		// 反向验 sid_2 只返自己的 1 个
-		pending2, _ := cp.ListPending(ctx, "sid_2")
+		pending2, err := cp.ListPending(ctx, "sid_2")
+		if err != nil {
+			t.Fatalf("ListPending: %v", err)
+		}
 		if len(pending2) != 1 {
 			t.Errorf("expected 1 pending in sid_2, got %d", len(pending2))
 		}

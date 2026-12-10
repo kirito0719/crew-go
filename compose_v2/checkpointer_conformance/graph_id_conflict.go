@@ -27,7 +27,7 @@ func testGraphIDConflict(t *testing.T, factory CheckpointerFactory) {
 		cp := factory()
 		ctx := context.Background()
 
-		_ = cp.SaveNS(ctx, "sid", "ns", newCheckpoint("graph_a", compose_v2.CPStatusUnset))
+		saveCheckpoint(t, ctx, cp, "sid", "ns", newCheckpoint("graph_a", compose_v2.CPStatusUnset))
 		err := cp.SaveNS(ctx, "sid", "ns", newCheckpoint("graph_b", compose_v2.CPStatusUnset))
 		if err == nil {
 			t.Error("SaveNS with different GraphID should return ErrGraphIDConflict")
@@ -43,7 +43,7 @@ func testGraphIDConflict(t *testing.T, factory CheckpointerFactory) {
 
 		// existing.GraphID == "" 或 cp.GraphID == "" 时跳过 conflict check
 		// (兼容旧 cp / 业务不设 GraphID 场景)
-		_ = cp.SaveNS(ctx, "sid", "ns", newCheckpoint("", compose_v2.CPStatusUnset))
+		saveCheckpoint(t, ctx, cp, "sid", "ns", newCheckpoint("", compose_v2.CPStatusUnset))
 		if err := cp.SaveNS(ctx, "sid", "ns", newCheckpoint("graph_a", compose_v2.CPStatusUnset)); err != nil {
 			t.Errorf("SaveNS with prior empty GraphID should succeed, got: %v", err)
 		}

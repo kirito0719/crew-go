@@ -74,6 +74,7 @@
 package checkpointer_conformance
 
 import (
+	"context"
 	"testing"
 
 	"crew-go/compose_v2"
@@ -136,4 +137,34 @@ func newCheckpoint(graphID string, status compose_v2.CheckpointStatus) *compose_
 		Status:    status,
 		CreatedAt: 1,
 	}
+}
+
+// saveCheckpoint 确认前置存档已落地，再执行依赖该存档的断言。
+func saveCheckpoint(t *testing.T, ctx context.Context, cp compose_v2.Checkpointer, sid, ns string, value *compose_v2.Checkpoint) {
+	t.Helper()
+	if err := cp.SaveNS(ctx, sid, ns, value); err != nil {
+		t.Fatalf("SaveNS(%q, %q): %v", sid, ns, err)
+	}
+}
+
+// loadCheckpoint 用于预期存档存在的回读。缺档与读取错误均定位到具体的存档槽。
+func loadCheckpoint(t *testing.T, ctx context.Context, cp compose_v2.Checkpointer, sid, ns string) *compose_v2.Checkpoint {
+	t.Helper()
+	got, err := cp.LoadNS(ctx, sid, ns)
+	if err != nil {
+		t.Fatalf("LoadNS(%q, %q): %v", sid, ns, err)
+	}
+	if got == nil {
+		t.Fatalf("LoadNS(%q, %q): expected saved checkpoint", sid, ns)
+	}
+	return got
+}
+
+func checkpointExists(t *testing.T, ctx context.Context, cp compose_v2.Checkpointer, sid, ns string) bool {
+	t.Helper()
+	exists, err := cp.ExistsNS(ctx, sid, ns)
+	if err != nil {
+		t.Fatalf("ExistsNS(%q, %q): %v", sid, ns, err)
+	}
+	return exists
 }

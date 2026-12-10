@@ -26,7 +26,7 @@ func testExists(t *testing.T, factory CheckpointerFactory) {
 		cp := factory()
 		ctx := context.Background()
 
-		_ = cp.SaveNS(ctx, "sid", "ns", newCheckpoint("g", compose_v2.CPStatusUnset))
+		saveCheckpoint(t, ctx, cp, "sid", "ns", newCheckpoint("g", compose_v2.CPStatusUnset))
 
 		exists, err := cp.ExistsNS(ctx, "sid", "ns")
 		if err != nil {
@@ -41,10 +41,9 @@ func testExists(t *testing.T, factory CheckpointerFactory) {
 		cp := factory()
 		ctx := context.Background()
 
-		_ = cp.SaveNS(ctx, "sid", "ns_a", newCheckpoint("g", compose_v2.CPStatusUnset))
+		saveCheckpoint(t, ctx, cp, "sid", "ns_a", newCheckpoint("g", compose_v2.CPStatusUnset))
 
-		exists, _ := cp.ExistsNS(ctx, "sid", "ns_b")
-		if exists {
+		if checkpointExists(t, ctx, cp, "sid", "ns_b") {
 			t.Error("ExistsNS for different ns should return false")
 		}
 	})

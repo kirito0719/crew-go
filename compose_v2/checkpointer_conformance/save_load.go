@@ -86,9 +86,9 @@ func testSaveLoad(t *testing.T, factory CheckpointerFactory) {
 
 		// 不预填 cp.ID / cp.NS, SaveNS 应自动覆盖填入参 sid/ns
 		c := newCheckpoint("g", compose_v2.CPStatusUnset)
-		_ = cp.SaveNS(ctx, "auto_sid", "auto_ns", c)
+		saveCheckpoint(t, ctx, cp, "auto_sid", "auto_ns", c)
 
-		loaded, _ := cp.LoadNS(ctx, "auto_sid", "auto_ns")
+		loaded := loadCheckpoint(t, ctx, cp, "auto_sid", "auto_ns")
 		if loaded.ID != "auto_sid" {
 			t.Errorf("expected loaded.ID='auto_sid', got %q", loaded.ID)
 		}
@@ -174,10 +174,10 @@ func testSaveLoad(t *testing.T, factory CheckpointerFactory) {
 		cp := factory()
 		ctx := context.Background()
 
-		_ = cp.SaveNS(ctx, "sid", "ns", newCheckpoint("g_old", compose_v2.CPStatusUnset))
-		_ = cp.SaveNS(ctx, "sid", "ns", newCheckpoint("g_old", compose_v2.CPStatusPending)) // GraphID 同, 状态变
+		saveCheckpoint(t, ctx, cp, "sid", "ns", newCheckpoint("g_old", compose_v2.CPStatusUnset))
+		saveCheckpoint(t, ctx, cp, "sid", "ns", newCheckpoint("g_old", compose_v2.CPStatusPending)) // GraphID 同, 状态变
 
-		loaded, _ := cp.LoadNS(ctx, "sid", "ns")
+		loaded := loadCheckpoint(t, ctx, cp, "sid", "ns")
 		if loaded.Status != compose_v2.CPStatusPending {
 			t.Errorf("expected overwritten Status=Pending, got %v", loaded.Status)
 		}
@@ -613,10 +613,7 @@ func testSaveLoad(t *testing.T, factory CheckpointerFactory) {
 			t.Fatalf("SaveNS: %v", err)
 		}
 
-		loaded, _ := cp.LoadNS(ctx, "sid", "parent/child")
-		if loaded == nil {
-			t.Fatal("LoadNS expected non-nil")
-		}
+		loaded := loadCheckpoint(t, ctx, cp, "sid", "parent/child")
 		if loaded.ParentNS != "parent" {
 			t.Errorf("SaveNS should auto-fill ParentNS='parent' from ns='parent/child', got %q (业务 backend 漏 auto-fill 协议)",
 				loaded.ParentNS)

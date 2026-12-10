@@ -13,10 +13,10 @@ func testLoadAllInSession(t *testing.T, factory CheckpointerFactory) {
 		cp := factory()
 		ctx := context.Background()
 
-		_ = cp.SaveNS(ctx, "sid_a", "ns1", newCheckpoint("g", compose_v2.CPStatusUnset))
-		_ = cp.SaveNS(ctx, "sid_a", "ns2", newCheckpoint("g", compose_v2.CPStatusPending))
-		_ = cp.SaveNS(ctx, "sid_a", "ns3", newCheckpoint("g", compose_v2.CPStatusUnset))
-		_ = cp.SaveNS(ctx, "sid_b", "ns1", newCheckpoint("g", compose_v2.CPStatusUnset))
+		saveCheckpoint(t, ctx, cp, "sid_a", "ns1", newCheckpoint("g", compose_v2.CPStatusUnset))
+		saveCheckpoint(t, ctx, cp, "sid_a", "ns2", newCheckpoint("g", compose_v2.CPStatusPending))
+		saveCheckpoint(t, ctx, cp, "sid_a", "ns3", newCheckpoint("g", compose_v2.CPStatusUnset))
+		saveCheckpoint(t, ctx, cp, "sid_b", "ns1", newCheckpoint("g", compose_v2.CPStatusUnset))
 
 		all, err := cp.LoadAllInSession(ctx, "sid_a")
 		if err != nil {
@@ -55,12 +55,15 @@ func testLoadAllInSession(t *testing.T, factory CheckpointerFactory) {
 		cp := factory()
 		ctx := context.Background()
 
-		_ = cp.SaveNS(ctx, "sid_a", "ns1", newCheckpoint("g", compose_v2.CPStatusUnset))
-		_ = cp.SaveNS(ctx, "sid_a", "ns2", newCheckpoint("g", compose_v2.CPStatusUnset))
-		_ = cp.SaveNS(ctx, "sid_b", "ns1", newCheckpoint("g", compose_v2.CPStatusUnset))
-		_ = cp.SaveNS(ctx, "sid_b", "ns3", newCheckpoint("g", compose_v2.CPStatusUnset))
+		saveCheckpoint(t, ctx, cp, "sid_a", "ns1", newCheckpoint("g", compose_v2.CPStatusUnset))
+		saveCheckpoint(t, ctx, cp, "sid_a", "ns2", newCheckpoint("g", compose_v2.CPStatusUnset))
+		saveCheckpoint(t, ctx, cp, "sid_b", "ns1", newCheckpoint("g", compose_v2.CPStatusUnset))
+		saveCheckpoint(t, ctx, cp, "sid_b", "ns3", newCheckpoint("g", compose_v2.CPStatusUnset))
 
-		all, _ := cp.LoadAllInSession(ctx, "sid_a")
+		all, err := cp.LoadAllInSession(ctx, "sid_a")
+		if err != nil {
+			t.Fatalf("LoadAllInSession: %v", err)
+		}
 		if len(all) != 2 {
 			t.Fatalf("expected 2 cps in sid_a, got %d", len(all))
 		}

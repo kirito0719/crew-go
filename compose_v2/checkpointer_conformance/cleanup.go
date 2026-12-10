@@ -64,15 +64,13 @@ func testCleanup(t *testing.T, factory CheckpointerFactory) {
 
 		// 验留下的 3 个 sid (CreatedAt 顶 3, 字典序前 3 — 业务实现按 CreatedAt 才对)
 		for _, sid := range []string{"sid_aaa", "sid_bbb", "sid_ccc"} {
-			ex, _ := cp.ExistsNS(ctx, sid, "")
-			if !ex {
+			if !checkpointExists(t, ctx, cp, sid, "") {
 				t.Errorf("%s should be kept (CreatedAt in top 3), got deleted (业务 backend 可能按字典序排序而非 CreatedAt)", sid)
 			}
 		}
 		// 验删了的 2 个 (CreatedAt 底 2)
 		for _, sid := range []string{"sid_ddd", "sid_eee"} {
-			ex, _ := cp.ExistsNS(ctx, sid, "")
-			if ex {
+			if checkpointExists(t, ctx, cp, sid, "") {
 				t.Errorf("%s should be deleted (CreatedAt below top 3), still exists", sid)
 			}
 		}
@@ -82,8 +80,8 @@ func testCleanup(t *testing.T, factory CheckpointerFactory) {
 		cp := factory()
 		ctx := context.Background()
 
-		_ = cp.SaveNS(ctx, "sid_a", "", newCheckpoint("g", compose_v2.CPStatusUnset))
-		_ = cp.SaveNS(ctx, "sid_b", "", newCheckpoint("g", compose_v2.CPStatusUnset))
+		saveCheckpoint(t, ctx, cp, "sid_a", "", newCheckpoint("g", compose_v2.CPStatusUnset))
+		saveCheckpoint(t, ctx, cp, "sid_b", "", newCheckpoint("g", compose_v2.CPStatusUnset))
 
 		// keepLastN=0 删全部
 		deleted, err := cp.Cleanup(ctx, 0)
@@ -99,10 +97,13 @@ func testCleanup(t *testing.T, factory CheckpointerFactory) {
 		cp := factory()
 		ctx := context.Background()
 
-		_ = cp.SaveNS(ctx, "sid_a", "", newCheckpoint("g", compose_v2.CPStatusUnset))
+		saveCheckpoint(t, ctx, cp, "sid_a", "", newCheckpoint("g", compose_v2.CPStatusUnset))
 
 		// keepLastN<0 等价 0 (crew-go 协议 checkpointer.go:80)
-		deleted, _ := cp.Cleanup(ctx, -5)
+		deleted, err := cp.Cleanup(ctx, -5)
+		if err != nil {
+			t.Fatalf("Cleanup: %v", err)
+		}
 		if deleted != 1 {
 			t.Errorf("expected 1 cp deleted with keepLastN=-5 (≡0), got %d", deleted)
 		}
@@ -115,37 +116,37 @@ func testCleanup(t *testing.T, factory CheckpointerFactory) {
 		// sid_old: 2 ns 最大 CreatedAt=100; sid_new: 2 ns 最大 CreatedAt=500
 		c1a := newCheckpoint("g", compose_v2.CPStatusUnset)
 		c1a.CreatedAt = 50
-		_ = cp.SaveNS(ctx, "sid_old", "ns_a", c1a)
+		saveCheckpoint(t, ctx, cp, "sid_old", "ns_a", c1a)
 		c1b := newCheckpoint("g", compose_v2.CPStatusUnset)
 		c1b.CreatedAt = 100
-		_ = cp.SaveNS(ctx, "sid_old", "ns_b", c1b)
+		saveCheckpoint(t, ctx, cp, "sid_old", "ns_b", c1b)
 
 		c2a := newCheckpoint("g", compose_v2.CPStatusUnset)
 		c2a.CreatedAt = 400
-		_ = cp.SaveNS(ctx, "sid_new", "ns_a", c2a)
+		saveCheckpoint(t, ctx, cp, "sid_new", "ns_a", c2a)
 		c2b := newCheckpoint("g", compose_v2.CPStatusUnset)
 		c2b.CreatedAt = 500
-		_ = cp.SaveNS(ctx, "sid_new", "ns_b", c2b)
+		saveCheckpoint(t, ctx, cp, "sid_new", "ns_b", c2b)
 
 		// keepLastN=1 保留 sid_new (最大 500 > 100), 删 sid_old 整 2 个 ns
-		deleted, _ := cp.Cleanup(ctx, 1)
+		deleted, err := cp.Cleanup(ctx, 1)
+		if err != nil {
+			t.Fatalf("Cleanup: %v", err)
+		}
 		if deleted != 2 {
 			t.Errorf("expected 2 cps deleted (整 sid_old), got %d", deleted)
 		}
 
 		// sid_new 全保留
-		ex, _ := cp.ExistsNS(ctx, "sid_new", "ns_a")
-		if !ex {
+		if !checkpointExists(t, ctx, cp, "sid_new", "ns_a") {
 			t.Error("sid_new/ns_a should be kept")
 		}
-		ex, _ = cp.ExistsNS(ctx, "sid_new", "ns_b")
-		if !ex {
+		if !checkpointExists(t, ctx, cp, "sid_new", "ns_b") {
 			t.Error("sid_new/ns_b should be kept")
 		}
 
 		// sid_old 全删
-		ex, _ = cp.ExistsNS(ctx, "sid_old", "ns_a")
-		if ex {
+		if checkpointExists(t, ctx, cp, "sid_old", "ns_a") {
 			t.Error("sid_old/ns_a should be deleted")
 		}
 	})

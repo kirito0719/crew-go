@@ -44,7 +44,10 @@ func testConcurrent(t *testing.T, factory CheckpointerFactory) {
 			t.Fatalf("concurrent SaveNS encountered %d errors", errCount.Load())
 		}
 
-		all, _ := cp.LoadAllInSession(ctx, "shared_sid")
+		all, err := cp.LoadAllInSession(ctx, "shared_sid")
+		if err != nil {
+			t.Fatalf("LoadAllInSession: %v", err)
+		}
 		if len(all) != N {
 			t.Errorf("expected %d cps in shared_sid, got %d", N, len(all))
 		}
@@ -57,7 +60,7 @@ func testConcurrent(t *testing.T, factory CheckpointerFactory) {
 
 		// 预置数据 — Status=Unset
 		for i := 0; i < N; i++ {
-			_ = cp.SaveNS(ctx, "sid", fmt.Sprintf("ns_%d", i),
+			saveCheckpoint(t, ctx, cp, "sid", fmt.Sprintf("ns_%d", i),
 				newCheckpoint("g", compose_v2.CPStatusUnset))
 		}
 
@@ -68,14 +71,18 @@ func testConcurrent(t *testing.T, factory CheckpointerFactory) {
 			go func(idx int) {
 				defer wg.Done()
 				<-start
-				_, _ = cp.LoadNS(ctx, "sid", fmt.Sprintf("ns_%d", idx))
+				if got, err := cp.LoadNS(ctx, "sid", fmt.Sprintf("ns_%d", idx)); err != nil || got == nil {
+					t.Errorf("concurrent LoadNS(%d): checkpoint=%v err=%v", idx, got, err)
+				}
 			}(i)
 			go func(idx int) {
 				defer wg.Done()
 				<-start
 				// 并发 SaveNS 改 Status=Pending
-				_ = cp.SaveNS(ctx, "sid", fmt.Sprintf("ns_%d", idx),
-					newCheckpoint("g", compose_v2.CPStatusPending))
+				if err := cp.SaveNS(ctx, "sid", fmt.Sprintf("ns_%d", idx),
+					newCheckpoint("g", compose_v2.CPStatusPending)); err != nil {
+					t.Errorf("concurrent SaveNS(%d): %v", idx, err)
+				}
 			}(i)
 		}
 		close(start)
