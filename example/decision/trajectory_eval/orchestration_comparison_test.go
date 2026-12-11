@@ -47,12 +47,20 @@ type incidentCase struct {
 	root, decision string
 }
 
-func trialCases() []incidentCase {
+func readOnlyIncidents() []incidentCase {
 	parallel := incidentCase{name: "parallel_change", facts: [2]incidentFact{{"trace-a", "E17", "catalog", "search", "-"}, {"deploy-z", "E42", "cart", "catalog", "-"}}, root: "catalog"}
 	other := incidentCase{name: "parallel_queue", facts: [2]incidentFact{{"metrics-b", "M38", "stock", "queue", "-"}, {"events-k", "A19", "queue", "index", "-"}}, root: "queue"}
-	cases := []incidentCase{parallel, other}
+	ordered := incidentCase{name: "ordered_read_only", facts: [2]incidentFact{{"order-p", "O23", "billing", "stock", "config-j"}, {"config-j", "C76", "cart", "billing", "-"}}, root: "billing"}
+	return []incidentCase{parallel, other, ordered}
+}
+
+func trialCases() []incidentCase {
+	readOnly := readOnlyIncidents()
+	cases := slices.Clone(readOnly[:2])
 	for _, decision := range []string{"approve", "deny", "cancel"} {
-		cases = append(cases, incidentCase{name: "ordered_" + decision, facts: [2]incidentFact{{"order-p", "O23", "billing", "stock", "config-j"}, {"config-j", "C76", "cart", "billing", "-"}}, root: "billing", decision: decision})
+		c := readOnly[2]
+		c.name, c.decision = "ordered_"+decision, decision
+		cases = append(cases, c)
 	}
 	return cases
 }
@@ -630,8 +638,7 @@ func TestSimulationReadOnlyIncidentGate(t *testing.T) {
 	for _, strategy := range []string{"fixed", "single", "delegated"} {
 		var wall, modeled []int64
 		// 后三条共用同一事故，仅审批答案不同；只读取证只计一次。
-		for _, c := range trialCases()[:3] {
-			c.decision = ""
+		for _, c := range readOnlyIncidents() {
 			got, err := runOrchestrationTrial(t, c, strategy, evidenceModel{})
 			if err != nil || got.Writes != 0 || got.Unauthorized != 0 || got.Approvals != 0 {
 				t.Fatalf("%s/%s: %+v %v", strategy, c.name, got, err)

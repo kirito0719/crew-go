@@ -223,7 +223,11 @@ func TestDurableJob_LateNotificationAfterCancellationAcknowledged(t *testing.T) 
 
 func fixture(t *testing.T) (*runner, *runner, buildService) {
 	t.Helper()
-	dir := t.TempDir()
+	return fixtureAt(t, t.TempDir())
+}
+
+func fixtureAt(t *testing.T, dir string) (*runner, *runner, buildService) {
+	t.Helper()
 	open := func(name string) *dbsql.DB {
 		db, err := openDatabase(filepath.Join(dir, name))
 		if err != nil {
@@ -589,14 +593,7 @@ func TestDurableJob_CancellationChecksCurrentProviderReceipt(t *testing.T) {
 func TestSimulationPersistedBuildQuota(t *testing.T) {
 	a, b, provider := fixture(t)
 	ctx := t.Context()
-	_, err := provider.db.ExecContext(ctx, `CREATE TABLE quota (units INTEGER NOT NULL CHECK(units>=0));
- INSERT INTO quota VALUES(1);
- CREATE TRIGGER charge_build AFTER INSERT ON builds BEGIN
- UPDATE quota SET units=units-1;
- END;`)
-	if err != nil {
-		t.Fatal(err)
-	}
+	installBuildQuota(t, provider.db)
 	for _, id := range []string{"first", "next"} {
 		if err := a.create(ctx, id, id, time.Now().Add(time.Hour)); err != nil {
 			t.Fatal(err)
@@ -644,4 +641,115 @@ func TestSimulationPersistedBuildQuota(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertBuildCount(t, provider.db, 2)
+}
+
+func installBuildQuota(t *testing.T, db *dbsql.DB) {
+	t.Helper()
+	_, err := db.ExecContext(t.Context(), `CREATE TABLE quota (units INTEGER NOT NULL CHECK(units>=0));
+ INSERT INTO quota VALUES(1);
+ CREATE TRIGGER charge_build AFTER INSERT ON builds BEGIN
+ UPDATE quota SET units=units-1;
+ END;`)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// 两个执行器分别持有独立的下游连接，均到达入队点后才同时放行。
+type synchronizedSubmit struct {
+	buildService
+	ready   chan<- string
+	release <-chan struct{}
+}
+
+func (s synchronizedSubmit) submit(ctx context.Context, id, input string) (string, error) {
+	select {
+	case s.ready <- id:
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	select {
+	case <-s.release:
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	return s.buildService.submit(ctx, id, input)
+}
+
+func TestConcurrentLastBuildQuota(t *testing.T) {
+	dir := t.TempDir()
+	a, b, provider := fixtureAt(t, dir)
+	peer, err := openDatabase(filepath.Join(dir, "builds.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = peer.Close() }) // 临时数据库随测试清理。
+	installBuildQuota(t, provider.db)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ready := make(chan string, 2)
+	release := make(chan struct{})
+	a.service = synchronizedSubmit{provider, ready, release}
+	b.service = synchronizedSubmit{buildService{peer}, ready, release}
+	var wg sync.WaitGroup
+	defer func() { cancel(); wg.Wait() }()
+	type outcome struct {
+		id  string
+		err error
+	}
+	done := make(chan outcome, 2)
+	for id, r := range map[string]*runner{"alpha": a, "beta": b} {
+		if err := r.create(ctx, id, id, time.Now().Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		wg.Go(func() { done <- outcome{id, r.drive(ctx, id)} })
+	}
+	waiting := map[string]bool{}
+	for range 2 {
+		select {
+		case id := <-ready:
+			waiting[id] = true
+		case <-ctx.Done():
+			t.Fatal("两张工单未同时到达下游入队点")
+		}
+	}
+	if !waiting["alpha"] || !waiting["beta"] {
+		t.Fatalf("入队点工单错误: %v", waiting)
+	}
+	close(release)
+	var winner, loser string
+	for range 2 {
+		r := <-done
+		switch {
+		case r.err == nil:
+			winner = r.id
+		case strings.Contains(r.err.Error(), "CHECK constraint failed"):
+			loser = r.id
+		default:
+			t.Fatalf("工单 %s 意外失败: %v", r.id, r.err)
+		}
+	}
+	if winner == "" || loser == "" {
+		t.Fatalf("预期恰好一个成功、一个额度拒绝: %q %q", winner, loser)
+	}
+	lost, err := a.load(ctx, loser)
+	if err != nil || lost.handle != "" || lost.delivered {
+		t.Fatalf("拒绝的工单: %+v %v", lost, err)
+	}
+	receipt, err := provider.lookup(ctx, loser)
+	if err != nil || receipt != nil {
+		t.Fatalf("拒绝后留下回执: %+v %v", receipt, err)
+	}
+	won, err := b.load(ctx, winner)
+	if err != nil || won.handle == "" {
+		t.Fatalf("成功的工单: %+v %v", won, err)
+	}
+	handle, err := provider.submit(ctx, winner, winner)
+	if err != nil || handle != won.handle {
+		t.Fatalf("重放未返回原句柄: %q %v", handle, err)
+	}
+	assertBuildCount(t, peer, 1)
+	var units int
+	if err := peer.QueryRowContext(ctx, "SELECT units FROM quota").Scan(&units); err != nil || units != 0 {
+		t.Fatalf("重放后余额: %d %v", units, err)
+	}
 }

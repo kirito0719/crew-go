@@ -4,6 +4,19 @@
 
 本轮从 `test` 的 `4b5d47f` 开始。仓内开放 **14 项编号待办**，其中 **7 项待验收、7 项待输入**。P1 为 0 项，P2 为 2 项，P3 为 12 项。Claude 相关 4 项暂缓。其余 10 项的本地模拟均已完成，表中保留的是正式业务或部署验收条件。[12 月 11 日模拟策略、结果与复跑入口](backlog-audit.md#2026-12-11-十项模拟验收) · [仓内问题索引](../issue/issues.md) · [逐条核验台账](backlog-audit.md)
 
+### 12 月 11 日补验 Q12、Q06、Q18
+
+| 待办 | 场景与结果 |
+| --- | --- |
+| Q12 | 两个执行器通过独立 SQLite 连接同时提交不同工单，争最后 1 单位额度。10 轮 race 每轮都只有一单入队。另一单被额度约束拒绝，未留下句柄或下游回执。成功单重放返回原句柄，构建表仍只有一行，余额为 0。用临时 overlay 移除额度约束后，同一回归捕获了两单均成功。[并发与顺序重放回归](../../sql/example/durable_job/workflow_test.go) |
+| Q06 | OnePaaS `qwen3.8-max` 上，单 Agent、固定图和受控委派各完成一次顺序只读取证。从 `order-p` 取得下一来源 `config-j`，最终都用 `O23`、`C76` 将根因定位到 `billing`。三组各调用业务工具 3 次，非法读取、审批和写入均为 0。模型调用依次为 4、1、4 次，输入/输出 token 分别为 2226/79、222/16、2361/81。[真模型入口](../../example/decision/trajectory_eval/orchestration_live_test.go) |
+| Q18 库存 | 固定图和 Plan 在主库命中、备库命中、均无库存三题上共通过 6/6。主库命中只读一次，其余先主后备。固定图均无模型调用，Plan 分别调用 2、3、3 次。首轮暴露示例把自由文本步骤当作仓库键，改为按规划器的 `sub_agent` 派发。复测发现模型省略 `status=` 前缀，明确完整回执的输出格式后通过原有精确断言。[派发与判分](../../example/decision/trajectory_eval/plan_comparison_test.go) |
+| Q18 订单回执 | OnePaaS 同一模型、同一订单、同一登记簿与判分条件下，直接回答、Plan、Reflect 共通过 9/9。三者都只放行订单 42 的 `rcpt-B73`，遇到空登记簿或仅有订单 17 的回执均返回 `REVIEW`。每题直接回答调用模型 1 次，Plan 3 次，Reflect 分别为 2、4、4 次，后两题的两轮评审都要求人工复核。[真模型同题对照](../../example/decision/trajectory_eval/decision_pilot_live_test.go) |
+
+交付检查通过无缓存 `make test-all`、两个改动包的 race 和 vet。全量命令在默认无密钥环境中跳过 18 个真模型入口。本次新增的三个入口已单独在 OnePaaS 实跑，Q06 通过 3/3，Q18 通过 15/15，零跳过。其余 15 个入口的既有实测见下文。
+
+复跑 Q12 用 `go -C sql test -race -count=10 -run '^Test(ConcurrentLastBuildQuota|SimulationPersistedBuildQuota)$' ./example/durable_job`。配置 OnePaaS 后，在根目录运行 `go test -tags=integration -count=1 -v -run '^TestAdv_(OrderedReadOnlyIncident|InventoryPlanComparison|ReceiptReflectComparison)$' ./example/decision/trajectory_eval`。[OnePaaS 配置](../description/testing-conventions.md#使用-openai-和-onepaas-跑真模型用例)
+
 **12 月 11 日已在 OnePaaS 补跑上轮跳过的全部 15 个真模型用例。** 显式使用 `qwen3.8-max`，12 个教学用例全部通过，编排对照 15/15、只读 Code Mode 8/8。记忆纠错首轮 5/6，拣货摘要组在有来源的三个阶段均未调用派件工具。明确了摘要也可作为派件依据，保留原业务断言，并补齐失败诊断。更新后整组独立跑两轮，各 6/6，真模型验收累计 15/15、零跳过。另跑无缓存 `make test-all` 通过，评测包的 race 和 vet 通过。Claude 继续暂缓。[首轮与复测记录](../../example/decision/trajectory_eval/memory-correction-results.md#2026-12-11-onepaas-复测)
 
 **12 月 10 日已逐项复测这 10 项。** 修复了存档一致性套件遇到后端错误时误判或崩溃、路由评测无适用样本仍覆盖报告，以及 Plan Web 首次恢复查询和阻塞响应超过时限的问题。每项实测及所需业务输入、部署条件见[十项复测记录](backlog-audit.md#2026-12-10-十项待办复测)。
@@ -33,11 +46,11 @@
 | A15 | 验收 | 把 Anthropic 回放的隐藏 thinking 纳入预算核对 | `CountInputTokens` 已通过签名回放与请求字段的本地回归。用 `TestSmoke_ThinkingInputTokens` 比较签名、可见文本、实际输入用量与本地估算，确定压缩触发点。需要 Anthropic 凭据。历史 TODO 329。 [计数入口](../../model/anthropic/token_count.go) · [实测用例](../../example/model/anthropic_smoke/anthropic_smoke_test.go) |
 | Q08 | 验收 | 让 Claude 的签名 thinking 与压缩、工具和缓存前缀共存 | 服务端压缩从有效摘要开始回放，超窗重试按实际摘要窗口裁剪。调整无关 `ExtraBody` 字段时保留签名历史和工具定义的原始序列化。剩余真 API 验收核对 System 与工具集实际变化时的丢块和缓存读写量。历史 TODO 321、352、525。 [送模契约](../v2/model-adaptation.md#54-跟-crew-go-其他功能的冲突) · [本地回归](../../model/anthropic/replay_resume_test.go) |
 | Q01 | 待输入 | 真实 Sandbox 后端一致性 | 选定后端后验证远端进程终止、网络、挂载及资源限制。可空退出码和工具侧取消契约已落地。 [沙箱契约](../v2/sandbox.md) |
-| Q06 | 待输入 | 只读 RCA 试点 | 提供脱敏标注事故和数据源，比较固定取证图的错误归因率与调查时间，再评估动态补查。 [应用提案](../v2/fault-analysis-system.md) |
-| Q12 | 待输入 | 业务写入重放与持久额度 | 给出实际写操作的幂等键、权威回执、计量单位和预算耗尽策略后再扩展。 [后台任务](../v2/durable-background-agent.md) |
+| Q06 | 待输入 | 只读 RCA 试点 | 顺序只读取证已在三种编排实测通过。提供脱敏标注事故和数据源，比较固定取证图的错误归因率与调查时间，再评估动态补查。 [应用提案](../v2/fault-analysis-system.md) |
+| Q12 | 待输入 | 业务写入重放与持久额度 | SQLite 最后一单位的并发争额与重放已通过。给出实际写操作的幂等键、权威回执、计量单位和预算耗尽策略后再扩展。 [后台任务](../v2/durable-background-agent.md) |
 | Q14 | 待输入 | Code Mode 试点 | 本地 SQLite 重放 8/8 通过：两种读取方式各覆盖两组完整来源、一组缺失、一组撤权。取证提交后中断，关闭数据库连接，清空新执行器的原始数据源后续跑。诊断只调用一次，收到的字节与原档一致，已完成读取重复派发 0 次，成功后清档。仍需用代表性多工具轨迹和实际隔离后端验收部署授权、重放和调用成本。[SQLite 重放回归](../../example/decision/trajectory_eval/code_mode_replay_test.go) |
 | Q17 | 待输入 | 数据保留、导出与索引 | 确认各类数据期限、导出目标和脱敏要求，以及数据库真实负载后，再验证导出恢复、清理范围与索引成本。 |
-| Q18 | 待输入 | Plan、Reflect 决策模型试点 | 提供代表性任务、评分细则、人审与误放行成本，再决定启用范围。 [固定图和规划对照](../../example/decision/trajectory_eval/plan_comparison_test.go) |
+| Q18 | 待输入 | Plan、Reflect 决策模型试点 | 库存与订单回执的合成同题对照已通过。提供代表性任务、评分细则、人审与误放行成本，再决定启用范围。 [固定图和规划对照](../../example/decision/trajectory_eval/plan_comparison_test.go) |
 | Q27 | 待输入 | 版本化业务状态迁移 | 给出首组源、目标状态结构及回退要求后设计具体转换。启用版本绑定的旧任务继续由原版本工厂处理。 [挂起版本回归](../../sql/agui_workflow_version_test.go) |
 
 另有两项后续工作按条件启动。OpenAI 官方的 15 个评测用例等可用出口后复测，上次遇到 TLS 握手 EOF 或地区限制 403。专用模型训练等积累可复现且有业务判分的失败轨迹后再决定。[OpenAI 复测记录](../../example/decision/trajectory_eval/orchestration-results.md#2026-12-03-复核) · [综合调研实验](#2026-12-02-综合调研实验)

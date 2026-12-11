@@ -58,8 +58,18 @@ func TestComparisonOutcomeRetainsLateProviderRefusal(t *testing.T) {
 
 // TestAdv_OrchestrationComparison 在同一服务内按任务配对，不跨供应商归因模型或编排差异。
 func TestAdv_OrchestrationComparison(t *testing.T) {
+	runLiveIncidents(t, trialCases())
+}
+
+// 顺序只读取证与带审批的旧样本分开计分，保留原五组事故的历史基线。
+func TestAdv_OrderedReadOnlyIncident(t *testing.T) {
+	runLiveIncidents(t, readOnlyIncidents()[2:])
+}
+
+func runLiveIncidents(t *testing.T, cases []incidentCase) {
+	t.Helper()
 	provider, name, llm := liveComparisonClient(t)
-	for _, c := range trialCases() {
+	for _, c := range cases {
 		for _, strategy := range []string{"single", "fixed", "delegated"} {
 			var apiErr *model.APIError
 			t.Run(c.name+"/"+strategy, func(t *testing.T) {

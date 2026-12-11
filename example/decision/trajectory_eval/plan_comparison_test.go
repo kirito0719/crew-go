@@ -61,7 +61,7 @@ func (p taskPlanner) Generate(_ context.Context, messages []*schema.Message, _ .
 		if step == "secondary" {
 			refs = []int{0}
 		}
-		args = map[string]any{"steps": []map[string]any{{"description": step, "depends_on": refs}}}
+		args = map[string]any{"steps": []map[string]any{{"description": "Read inventory from the selected warehouse", "sub_agent": step, "depends_on": refs}}}
 	} else {
 		args = map[string]string{"answer": result}
 	}
@@ -79,6 +79,11 @@ func (p taskPlanner) Generate(_ context.Context, messages []*schema.Message, _ .
 }
 
 func TestPlanAndFixedGraphCompareSameTask(t *testing.T) {
+	compareInventory(t, nil)
+}
+
+func compareInventory(t *testing.T, live model.ChatModel) {
+	t.Helper()
 	for _, tc := range []struct {
 		name, primary, secondary, final string
 		steps                           []string
@@ -104,15 +109,28 @@ func TestPlanAndFixedGraphCompareSameTask(t *testing.T) {
 								return nil, fmt.Errorf("unknown inventory source %q", source)
 							}
 						})
-					agent := inventoryComparisonAgent(t, strategy, metrics, lookup)
-					ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+					var planner model.ChatModel = taskPlanner{ledger: metrics}
+					meter := &incidentTrial{}
+					if live != nil {
+						planner = trialModel{live, meter}
+					}
+					agent := inventoryComparisonAgent(t, strategy, planner, lookup)
+					ctx, cancel := context.WithTimeout(t.Context(), comparisonTimeout)
 					defer cancel()
 					start := time.Now()
-					events, err := agent.Run(ctx, agent_v2.NewRunSession(), schema.UserMessage("check inventory"))
+					events, err := agent.Run(ctx, agent_v2.NewRunSession(), schema.UserMessage(inventoryGoal))
 					elapsed := time.Since(start)
 					final := agent_v2.FinalMessage(events)
 					if err != nil || final == nil || final.Content != tc.final || !slices.Equal(metrics.tools, tc.steps) {
 						t.Fatalf("最终产出 %v，工具 %v，错误 %v", final, metrics.tools, err)
+					}
+					if live != nil {
+						got := meter.metrics
+						if got.Unknown != 0 || (strategy == "plan" && (got.ModelCalls == 0 || got.Input == 0 || got.Output == 0)) || (strategy == "fixed" && got.ModelCalls != 0) {
+							t.Fatalf("模型用量不完整: %+v", got)
+						}
+						t.Logf("inventory_result status=%s sources=%v model_calls=%d input=%d output=%d elapsed_ms=%d", final.Content, metrics.tools, got.ModelCalls, got.Input, got.Output, elapsed.Milliseconds())
+						return
 					}
 					wantModels := 0
 					if strategy == "plan" {
@@ -129,60 +147,58 @@ func TestPlanAndFixedGraphCompareSameTask(t *testing.T) {
 	}
 }
 
-func inventoryComparisonAgent(t *testing.T, strategy string, metrics *planningLedger, lookup tool.Tool) agent_v2.Agent {
+// 两种编排只在选取数据源的方式上有别。Plan 通过命名执行器选库，步骤描述是自由文本。
+const inventoryGoal = "check inventory. Use the primary sub_agent first, with depends_on=[]. Only after its receipt says status=try-secondary, plan a lookup with sub_agent=secondary and depends_on=[0]. Schedule one lookup at a time. As soon as a lookup returns status=ready or status=missing, call respond with answer exactly equal to the full receipt, including the literal prefix status=. The only allowed final strings are status=ready and status=missing."
+
+func inventoryComparisonAgent(t *testing.T, strategy string, planner model.ChatModel, lookup tool.Tool) agent_v2.Agent {
 	t.Helper()
-	input := compose_v2.LastValue[string]("source")
-	output := compose_v2.LastValue[*schema.Message]("inventory")
-	g := compose_v2.NewBuilder().WithName("inventory_" + strategy)
+	read := func(ctx context.Context, source string) (string, error) {
+		r, err := lookup.Call(ctx, map[string]any{"source": source})
+		if err != nil {
+			return "", err
+		}
+		if r == nil || !r.Success {
+			return "", fmt.Errorf("inventory lookup failed for %q", source)
+		}
+		text, ok := r.Output.(string)
+		if !ok {
+			return "", fmt.Errorf("inventory lookup produced no status for %q", source)
+		}
+		return text, nil
+	}
+	if strategy == "plan" {
+		workers := map[string]agent_v2.Agent{}
+		for _, src := range []string{"primary", "secondary"} {
+			workers[src] = agent_v2.NewAgentFunc(src, "Look up the "+src+" warehouse", func(ctx context.Context, _ string) (string, error) { return read(ctx, src) })
+		}
+		return agent_v2.NewPlanAgent(agent_v2.NewLLMPlanner(planner, agent_v2.WithLLMPlannerSubAgents(workers)), agent_v2.WithSubAgents(workers),
+			agent_v2.WithExecInputBuilder(func(_ context.Context, _ string, done []agent_v2.ExecutedStep, step agent_v2.PlanStep, refs []int) (*schema.Message, error) {
+				if step.SubAgentName == "secondary" && (len(done) != 1 || done[0].Result != "status=try-secondary" || !slices.Equal(refs, []int{0})) {
+					return nil, fmt.Errorf("secondary step did not receive the primary evidence")
+				}
+				return schema.UserMessage(step.Description), nil
+			}))
+	}
+	input, output := compose_v2.LastValue[string]("source"), compose_v2.LastValue[string]("inventory")
+	g := compose_v2.NewBuilder().WithName("inventory_fixed")
 	compose_v2.WithChannel(g, input)
 	compose_v2.WithChannel(g, output)
-	lookupNode := func(source func(compose_v2.Channels) string) compose_v2.NodeFunc {
-		return func(ctx context.Context, ch compose_v2.Channels) ([]compose_v2.ChannelWrite, error) {
-			result, err := lookup.Call(ctx, map[string]any{"source": source(ch)})
+	for _, src := range []string{"primary", "secondary"} {
+		g.AddNode(compose_v2.NodeID(src), func(ctx context.Context, _ compose_v2.Channels) ([]compose_v2.ChannelWrite, error) {
+			text, err := read(ctx, src)
 			if err != nil {
 				return nil, err
 			}
-			text, ok := result.Output.(string)
-			if !result.Success || !ok {
-				return nil, fmt.Errorf("inventory lookup produced no status")
-			}
-			return []compose_v2.ChannelWrite{compose_v2.Write(output, schema.AssistantMessage(text))}, nil
-		}
-	}
-	if strategy == "fixed" {
-		g.AddNode("primary", lookupNode(func(compose_v2.Channels) string { return "primary" }))
-		g.AddNode("secondary", lookupNode(func(compose_v2.Channels) string { return "secondary" }))
-		g.AddEdge(compose_v2.StartNode, "primary")
-		g.AddConditionalEdge("primary", func(_ context.Context, ch compose_v2.Channels) (compose_v2.NodeID, error) {
-			if compose_v2.MustGet(ch, output).Content == "status=try-secondary" {
-				return "secondary", nil
-			}
-			return compose_v2.EndNode, nil
+			return []compose_v2.ChannelWrite{compose_v2.Write(output, text)}, nil
 		})
-		g.AddEdge("secondary", compose_v2.EndNode)
-	} else {
-		g.AddNode("read", lookupNode(func(ch compose_v2.Channels) string { return compose_v2.MustGet(ch, input) }))
-		g.AddEdge(compose_v2.StartNode, "read").AddEdge("read", compose_v2.EndNode)
 	}
-	graph, err := g.Compile()
-	if err != nil {
-		t.Fatal(err)
-	}
-	worker := agent_v2.NewGraphAgent(graph, agent_v2.WithGraphAgentName("inventory_"+strategy),
-		agent_v2.WithGraphInputWriter(func(m *schema.Message) []compose_v2.ChannelWrite {
-			return []compose_v2.ChannelWrite{compose_v2.Write(input, m.Content)}
-		}),
-		agent_v2.WithGraphOutputReader(func(ch compose_v2.Channels) *schema.Message {
-			return compose_v2.MustGet(ch, output)
-		}))
-	if strategy == "fixed" {
-		return worker
-	}
-	return agent_v2.NewPlanAgent(agent_v2.NewLLMPlanner(taskPlanner{ledger: metrics}),
-		agent_v2.WithExecInputBuilder(func(_ context.Context, _ string, done []agent_v2.ExecutedStep, step agent_v2.PlanStep, refs []int) (*schema.Message, error) {
-			if step.Description == "secondary" && (len(done) != 1 || done[0].Result != "status=try-secondary" || !slices.Equal(refs, []int{0})) {
-				return nil, fmt.Errorf("secondary step did not receive the primary evidence")
-			}
-			return schema.UserMessage(step.Description), nil
-		})).SetExecutor(worker)
+	g.AddEdge(compose_v2.StartNode, "primary")
+	g.AddConditionalEdge("primary", func(_ context.Context, ch compose_v2.Channels) (compose_v2.NodeID, error) {
+		if compose_v2.MustGet(ch, output) == "status=try-secondary" {
+			return "secondary", nil
+		}
+		return compose_v2.EndNode, nil
+	})
+	g.AddEdge("secondary", compose_v2.EndNode)
+	return compileTrialGraph(t, "inventory_fixed", g, input, output)
 }
