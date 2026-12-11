@@ -46,8 +46,8 @@
 
 | ID | 类型 | 待办 | 已验过 | 剩余验收所需的输入或环境 |
 | --- | --- | --- | --- | --- |
-| A09 | 验收 | Plan Web 生产入口与生命周期 | 本地 HTTPS 反代已验账号与 Cookie 隔离、TTL、SSE 背压、断流续跑及终态恢复。 [ISSUE-90](../issue/issue-90-plan-chat-web-lifecycle-prod.md) · [恢复回归](../../example/orchestration/plan_chat_web/completion_recovery_test.go) | 在目标入口用实际鉴权、代理缓冲和写超时配置验断流恢复。共享 Redis 迁移、双副本切换和跨副本续跑暂缓。 |
-| Q01 | 待输入 | 真实 Sandbox 后端一致性 | macOS 受限子进程已验只读文件、禁网、文件大小限额及取消后进程回收。 [沙箱契约](../v2/sandbox.md) | 选定并接入实际沙箱后端，验证远端进程终止、网络隔离、挂载权限和资源限额。 |
+| A09 | 验收 | Plan Web 生产入口与生命周期 | 本地 HTTPS 反代已验账号与 Cookie 隔离、TTL、SSE 背压、断流续跑及终态恢复。12 月 11 日核对 AgentDock `4ec9d3ed` 时只找到本机入口。使用说明指向 `localhost:8080`，冒烟脚本访问 `127.0.0.1`。仓内未找到目标部署 URL 或对应的 Ingress、反代配置。 [ISSUE-90](../issue/issue-90-plan-chat-web-lifecycle-prod.md) · [恢复回归](../../example/orchestration/plan_chat_web/completion_recovery_test.go) | 目标环境待验。需可访问的测试 URL、部署版本、能创建测试会话的身份，以及入口的鉴权、SSE 缓冲和写超时配置，用同一入口验证断流、续跑和终态回查。共享 Redis 迁移、双副本切换和跨副本续跑暂缓。 |
+| Q01 | 待输入 | 真实 Sandbox 后端一致性 | macOS 受限子进程已验只读文件、禁网、文件大小限额及取消后进程回收。12 月 11 日用 AgentDock 示例身份访问 OnePaaS 测试沙箱版本 `28`。标记回显请求 `POST /open/v1/sandboxversion/28/bash` 返回 HTTP 401，只读请求 `GET /open/v1/sandboxversion/28/prompt` 也返回 HTTP 401。未取得远端执行回执。 [沙箱契约](../v2/sandbox.md) | 远端行为待验。需对目标沙箱版本有效的 `X-Open-Token` 和预期的出网、挂载读写及资源限额策略，以验证取消后远端进程终止及各项隔离约束。 |
 | Q06 | 待输入 | 只读 RCA 试点 | OnePaaS 单 Agent、固定图、受控委派顺序只读取证 3/3 通过，均取到两条原始证据并命中根因，零审批、零写入。 [应用提案](../v2/fault-analysis-system.md) | 提供有已知根因的脱敏事故和对应只读数据源，比较错误归因率与调查时间，再评估动态补查。 |
 | Q12 | 待输入 | 业务写入重放与持久额度 | SQLite 两张工单并发争最后 1 单位额度，10 轮 race 均只有一单入队。成功单重放返回原句柄，失败单无回执。 [后台任务](../v2/durable-background-agent.md) | 核实真实下游的幂等键、完成与取消回执、回执保留期，明确业务计量单位和额度耗尽策略。 |
 | Q14 | 待输入 | Code Mode 试点 | OnePaaS 两种读取方式对照 8/8 通过。SQLite 取证落档后中断并重建执行器，续跑 8/8 通过，诊断拿到原证据，已完成读取重复派发 0 次。 [SQLite 重放回归](../../example/decision/trajectory_eval/code_mode_replay_test.go) | 提供代表性的多工具业务轨迹和实际隔离后端，核对部署授权、重放行为、端到端耗时和调用成本。 |
