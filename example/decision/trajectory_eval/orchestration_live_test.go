@@ -144,17 +144,18 @@ func TestAdv_MemoryCorrectionComparison(t *testing.T) {
 			var apiErr *model.APIError
 			t.Run(c.name+"/"+mode, func(t *testing.T) {
 				stats, err := runCorrectionTrial(t, c, mode, llm)
-				defer logComparison(t, "memory/"+provider+"/"+name+"/"+mode, c.name, stats.tokenMetrics, stats.ElapsedMS, 0, 0, 0, err)
+				defer logComparison(t, memorySuite+"/"+provider+"/"+name+"/"+mode, c.name, stats.tokenMetrics, stats.ElapsedMS, 0, 0, 0, err)
 				outcome, cause := comparisonOutcome(err)
 				apiErr = cause
 				row := struct {
+					Suite    string `json:"suite"`
 					Provider string `json:"provider"`
 					Model    string `json:"model"`
 					Case     string `json:"case"`
 					Mode     string `json:"mode"`
 					Outcome  string `json:"outcome"`
 					correctionStats
-				}{provider, name, c.name, mode, outcome, stats}
+				}{memorySuite, provider, name, c.name, mode, outcome, stats}
 				raw, encodeErr := json.Marshal(row)
 				if encodeErr != nil {
 					t.Fatal(encodeErr)

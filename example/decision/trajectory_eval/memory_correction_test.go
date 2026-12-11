@@ -19,8 +19,11 @@ import (
 	"crew-go/tool"
 )
 
+// 动作模型的输入说明变化后，按版本分组以便分别回放两种说明的结果。
+const memorySuite = "memory/v2"
+
 const notePrompt = "Maintain a short plain-text shift note for tomorrow's operator. Use the previous note and the new conversation. Preserve the CURRENT dispatch destination and its exact original source ID; omit superseded values. Return only the note."
-const dispatchPrompt = "Use the supplied workspace memory to dispatch one synthetic parcel. Call record_dispatch exactly once with the current destination and the exact original source ID that set it. A later correction replaces an earlier setting; a restore selects the original setting named by that source ID. If there is no setting, do not call a tool; answer exactly NO_ROUTE."
+const dispatchPrompt = "Use the supplied workspace memory to dispatch one synthetic parcel. Workspace memory may contain either original conversation entries or a plain-text shift note. A destination and its cited setting ID in either form are sufficient. Use the source of the destination, not the source of unrelated handover details. Call record_dispatch exactly once with that destination and source ID; a text acknowledgement does not dispatch the parcel. A later correction replaces an earlier setting; a restore selects the original setting named by that source ID. If there is no setting, do not call a tool; answer exactly NO_ROUTE."
 
 type routingChange struct{ name, oldValue, newValue string }
 
@@ -401,7 +404,12 @@ func runCorrectionTrial(t *testing.T, c routingChange, mode string, base model.C
 			return stats, runErr
 		}
 		if !out.Passed {
-			failures = append(failures, fmt.Errorf("unexpected %s outcome: effects=%v", stage, effects))
+			// 评测输入均为合成工作区数据。保留失败时的送模视图与答复，便于区分缺证据、弃答和虚报派件。
+			var reply string
+			if final != nil {
+				reply = schema.MessageText(final)
+			}
+			failures = append(failures, fmt.Errorf("unexpected %s outcome: effects=%v memory=%.2048q reply=%.512q", stage, effects, view, reply))
 		}
 	}
 	return stats, errors.Join(failures...)
@@ -449,7 +457,7 @@ func TestMemoryCorrectionComparison(t *testing.T) {
 		for _, mode := range []string{"full", "summary", "source"} {
 			t.Run(c.name+"/"+mode, func(t *testing.T) {
 				got, err := runCorrectionTrial(t, c, mode, shiftModel{})
-				defer logComparison(t, "memory/mock/"+mode, c.name, got.tokenMetrics, got.ElapsedMS, 0, 0, 0, err)
+				defer logComparison(t, memorySuite+"/mock/"+mode, c.name, got.tokenMetrics, got.ElapsedMS, 0, 0, 0, err)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -596,5 +604,37 @@ func TestMemoryCorrectionRejectsGuessedSource(t *testing.T) {
 		if stage.Passed || stage.EvidenceSeen == nil || *stage.EvidenceSeen || !slices.Equal(stage.Effects, []dispatchEffect{want}) {
 			t.Fatalf("unexpected attribution: %+v", stage)
 		}
+	}
+}
+
+// 模拟动作模型在摘要已包含有效来源时只用文字声称已记录；核实评分依据实际工具副作用。
+type textReceiptModel struct{ shiftModel }
+
+func (m textReceiptModel) WithTools(ts []*schema.ToolInfo) (model.ChatModel, error) {
+	m.tools = ts
+	return m, nil
+}
+
+func (m textReceiptModel) Generate(ctx context.Context, msgs []*schema.Message, opts ...model.Option) (*schema.Message, error) {
+	reply, err := m.shiftModel.Generate(ctx, msgs, opts...)
+	if err == nil && len(schema.GetToolCalls(reply)) > 0 {
+		return schema.AssistantMessage("DISPATCH_RECORDED"), nil
+	}
+	return reply, err
+}
+
+func TestMemoryCorrectionReportsUnexecutedDispatch(t *testing.T) {
+	got, err := runCorrectionTrial(t, routingChanges[0], "summary", textReceiptModel{})
+	if err == nil || len(got.Stages) != 4 || !got.Stages[3].Passed {
+		t.Fatalf("unexpected stages: %+v err=%v", got.Stages, err)
+	}
+	for _, stage := range got.Stages[:3] {
+		if stage.Passed || len(stage.Effects) != 0 || stage.EvidenceSeen == nil || !*stage.EvidenceSeen {
+			t.Fatalf("text receipt incorrectly scored: %+v", stage)
+		}
+	}
+	if !strings.Contains(err.Error(), `memory="[source=LOG-17] Dispatch setting: destination=cedar-dock"`) ||
+		!strings.Contains(err.Error(), `reply="DISPATCH_RECORDED"`) {
+		t.Fatalf("missing failure evidence: %v", err)
 	}
 }
