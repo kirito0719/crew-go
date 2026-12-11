@@ -33,8 +33,14 @@
 
 | ID | 类型 | 待办 | 已验过 | 剩余验收所需的输入或环境 |
 | --- | --- | --- | --- | --- |
-| A02 | 验收 | 发版候选 CI 与存档升级 | 本机 PostgreSQL 16.9、MySQL 8.0.35 通过 CI 同款 race 套件。SQLite 已用原问题 ID 演练升级和回退，Redis 旧键迁移通过。 [CI](../../.gitlab-ci.yml) · [升级说明](../release/next.md) | 取得发布候选 SHA 的 GitLab 作业结果，用实际启用的后端和存量挂起档验证升级、回退。 |
-| A03 | 验收 | 路由模型接管门槛 | OnePaaS 上百炼决策、Qwen 分类和级联均已实测。离线回放覆盖双意图分歧、自动错路由、退避和整次 P95。 [样本格式](../../example/decision/routing_eval/dataset.go) · [历史实测](../../example/decision/routing_eval/REPORT.md) · [接入和评测](../v2/route-decider.md) · [回放测试](../../example/decision/routing_eval/replay_test.go) | 提供脱敏业务请求、人工路由标签及多意图评分规则，确定可接受的错路由率、自动承接率和端到端 P95。 |
+| A02 | 验收 | 发版候选 CI 与存档升级 | 本机 PostgreSQL 16.9、MySQL 8.0.35 通过 CI 同款 race 套件。SQLite 已用原问题 ID 演练升级和回退，Redis 旧键迁移通过。 [CI](../../.gitlab-ci.yml) · [升级说明](../release/next.md) | 提供 crew-go 正式发布候选的完整 SHA，以及能对应该 SHA、列出各作业结果的 GitLab 流水线链接或导出记录。升级与回退另需目标后端的存量挂起档。 |
+| A03 | 验收 | 路由模型接管门槛 | OnePaaS 上百炼决策、Qwen 分类和级联均已实测。离线回放覆盖双意图分歧、自动错路由、退避和整次 P95。 [样本格式](../../example/decision/routing_eval/dataset.go) · [历史实测](../../example/decision/routing_eval/REPORT.md) · [接入和评测](../v2/route-decider.md) · [回放测试](../../example/decision/routing_eval/replay_test.go) | 提供真实业务请求脱敏后的 JSONL，每条含唯一 `id`、场景 `sc`、输入 `zh` 和人工确认的路由 `gold`。分支与内置场景不同时附业务路由表，并明确多意图判分规则，以确定错路由率、自动承接率和端到端 P95 门槛。 |
+
+### 12 月 11 日核对记录（A02、A03 均待验）
+
+**A02**　核对时，crew-go 远端 `test` 指向 `1eec4b0f3d8668119b32c130b9e675cf01c1f845`。远端没有发布标签，仓内也未查到将该提交指定为发布候选的记录。按完整 SHA 查询 GitHub，push 工作流运行记录和提交状态记录均为 0 条。内部 GitLab 匿名查询未返回可见的 crew-go 项目，私有流水线状态仍待确认。AgentDock 发版记录中的流水线 `#733457` 归属 `agentdock-go`。[本次核对的 crew-go 提交](https://github.com/kirito0719/crew-go/commit/1eec4b0f3d8668119b32c130b9e675cf01c1f845)
+
+**A03**　AgentDock 本地 `dev@4ec9d3ed` 的标准集 189 条、困难集 180 条、会话集 89 条，共 458 条，均含 `gold`。三个文件逐字节与 crew-go 内置样本一致。AgentDock 的 `example/decision/routing_eval/main.go` 说明 `cases_real.jsonl` 按常见生产模板人工构造，其待办 T228 仍登记缺少脱敏且经人工标注的线上会话。本轮仅核对样本来源和文件内容，模型调用为 0 次。[业务样本格式与评测入口](../v2/route-decider.md#用外部业务样本复测)
 
 ## P3 · 发布验收与待输入项
 
