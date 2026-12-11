@@ -446,13 +446,17 @@ func (r *reporter) hybridWith(decider, title string) {
 	}
 	r.p("## 混合方案模拟（中文）：%s\n\n", title)
 	var n, qRight int
-	var baseline []float64
+	var baseline, baselineWall []float64
 	for _, c := range r.cases {
 		_, okA := r.correct(jr, c.ID)
 		qc, okB := r.correct(qr, c.ID)
 		if okA && okB {
 			n++
-			baseline = append(baseline, qr.Records[c.ID].TotalMS)
+			rec := qr.Records[c.ID]
+			baseline = append(baseline, rec.TotalMS)
+			if rec.WallMS != nil {
+				baselineWall = append(baselineWall, *rec.WallMS)
+			}
 			if qc {
 				qRight++
 			}
@@ -462,10 +466,11 @@ func (r *reporter) hybridWith(decider, title string) {
 		r.p("该子集没有两条路径均成功的样本。\n\n")
 		return
 	}
-	r.p("%s 置信度达到阈值时采纳其路由，否则回落 qwen classifier。两条路径配对成功 %d 条。模拟耗时加总决策和被升级样本的备选耗时。\n\n", title, n)
-	r.p("| 阈值 | %s 自动承接 | 升级比例 | 自动承接错路由 | 混合准确率 | 模拟 P95 (ms) |\n|---|---|---|---|---|---|\n", title)
+	r.p("%s 置信度达到阈值时采纳其路由，否则回落 qwen classifier。两条路径配对成功 %d 条。模拟耗时加总所用阶段。整次耗时含重试和退避，只统计所用阶段均有计时的样本。\n\n", title, n)
+	r.p("| 阈值 | %s 自动承接 | 升级比例 | 自动承接错路由 | 混合准确率 | 模拟 P95（末次调用 ms） | 模拟整次 P95 (ms) | 整次计时覆盖 |\n|---|---|---|---|---|---|---|---|\n", title)
 	for _, t := range r.thresholds {
 		var handled, wrongAuto, right int
+		var wall []float64
 		latencies := make([]float64, 0, n)
 		for _, c := range r.cases {
 			jc, okA := r.correct(jr, c.ID)
@@ -477,6 +482,9 @@ func (r *reporter) hybridWith(decider, title string) {
 			if rec.Pred != noRoute && rec.Confidence != nil && *rec.Confidence >= t {
 				handled++
 				latencies = append(latencies, rec.TotalMS)
+				if rec.WallMS != nil {
+					wall = append(wall, *rec.WallMS)
+				}
 				if jc {
 					right++
 				} else {
@@ -484,15 +492,19 @@ func (r *reporter) hybridWith(decider, title string) {
 				}
 				continue
 			}
-			latencies = append(latencies, rec.TotalMS+qr.Records[c.ID].TotalMS)
+			backup := qr.Records[c.ID]
+			latencies = append(latencies, rec.TotalMS+backup.TotalMS)
+			if rec.WallMS != nil && backup.WallMS != nil {
+				wall = append(wall, *rec.WallMS+*backup.WallMS)
+			}
 			if qc {
 				right++
 			}
 		}
-		r.p("| %g | %s | %s | %s | %s | %s |\n", t, pct(handled, n), pct(n-handled, n), pct(wrongAuto, handled),
-			pct(right, n), fmtMS(percentile(latencies, 95)))
+		r.p("| %g | %s | %s | %s | %s | %s | %s | %d/%d |\n", t, pct(handled, n), pct(n-handled, n), pct(wrongAuto, handled),
+			pct(right, n), fmtMS(percentile(latencies, 95)), fmtMS(percentile(wall, 95)), len(wall), n)
 	}
-	r.p("| 只用 qwen | 0%% | 100%% | — | %s | %s |\n\n", pct(qRight, n), fmtMS(percentile(baseline, 95)))
+	r.p("| 只用 qwen | 0%% | 100%% | — | %s | %s | %s | %d/%d |\n\n", pct(qRight, n), fmtMS(percentile(baseline, 95)), fmtMS(percentile(baselineWall, 95)), len(baselineWall), n)
 }
 
 // cascade 用真实执行的阶段和耗时计算升级情况，基础设施失败单列在概况。

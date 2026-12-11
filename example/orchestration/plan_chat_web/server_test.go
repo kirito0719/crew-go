@@ -14,6 +14,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -349,5 +350,62 @@ func TestPlanWebExpiredLeaseCannotCommitSession(t *testing.T) {
 	rec, readErr := store.get(t.Context(), key)
 	if !errors.Is(finishErr, compose_v2.ErrTaskLeaseLost) || readErr != nil || rec == nil || rec.Status != statusRunning {
 		t.Fatalf("transaction succeeded with expired token: err=%v record=%+v read err=%v", finishErr, rec, readErr)
+	}
+}
+
+// 模拟组织网关将已认证账号映射为应用 owner，覆盖客户端自带 Cookie 的情况。
+func TestSimulationPlanWebAuthenticatedIngress(t *testing.T) {
+	sessions := newMemorySessions(time.Hour)
+	owners := map[string]string{"Bearer fixture-a": rand.Text(), "Bearer fixture-b": rand.Text()}
+	key := sessionKey{owner: owners["Bearer fixture-a"], id: "private-session"}
+	if err := sessions.update(t.Context(), key, func(*sessionRecord) (*sessionRecord, error) {
+		return &sessionRecord{ID: key.id, Status: statusSuccess, LastActivity: time.Now()}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	app := (&chatServer{sessions: sessions}).routes()
+	var upstream atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstream.Add(1)
+		app.ServeHTTP(w, r)
+	}))
+	defer origin.Close()
+	target, err := url.Parse(origin.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	gateway := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		owner, ok := owners[r.Header.Get("Authorization")]
+		if !ok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		r.Header.Del("Authorization")
+		r.Header.Del("Cookie")
+		r.AddCookie(&http.Cookie{Name: ownerCookie, Value: owner})
+		proxy.ServeHTTP(w, r)
+	}))
+	defer gateway.Close()
+	for _, tc := range []struct {
+		token  string
+		status int
+		calls  int32
+	}{{"", 401, 0}, {"Bearer fixture-b", 404, 1}, {"Bearer fixture-a", 200, 2}} {
+		req, err := http.NewRequestWithContext(t.Context(), "GET", gateway.URL+"/api/sessions/"+key.id, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", tc.token)
+		req.AddCookie(&http.Cookie{Name: ownerCookie, Value: key.owner})
+		resp, err := gateway.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != tc.status || upstream.Load() != tc.calls || strings.Contains(string(body), key.id) != (tc.status == 200) {
+			t.Fatalf("status %d upstream %d: %s %v", resp.StatusCode, upstream.Load(), body, err)
+		}
 	}
 }

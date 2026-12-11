@@ -444,3 +444,28 @@ func TestCodeModeReadBudget(t *testing.T) {
 		t.Fatalf("requests=%d lookups=%v rows=%d err=%v", a.stats.Checks, a.lookups, len(a.rows), err)
 	}
 }
+
+// 模拟串行跨网关派发；生成与诊断各计 500ms，单条和 cell 走相同的逐源授权。
+func TestSimulationCodeModeDispatchLatency(t *testing.T) {
+	for _, c := range retrievalCases() {
+		direct, err := runRetrievalTrial(t, c, "direct", &retrievalModel{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cell, err := runRetrievalTrial(t, c, "cell", &retrievalModel{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if direct.Denied != cell.Denied || direct.Checks != cell.Checks {
+			t.Fatalf("授权检查不一致: %+v %+v", direct, cell)
+		}
+		for _, hop := range []int{100, 800} {
+			directMS := direct.ModelCalls*500 + direct.Dispatches*hop
+			cellMS := cell.ModelCalls*500 + cell.Dispatches*hop
+			if (cellMS < directMS) != (hop == 800) {
+				t.Fatalf("单条 %d，批量 %d，派发 %d", directMS, cellMS, hop)
+			}
+			t.Logf("%s 派发 %dms: 单条 %dms，批量 %dms", c.name, hop, directMS, cellMS)
+		}
+	}
+}

@@ -62,3 +62,44 @@ func TestAdv_08_ReflectAgent_Mock(t *testing.T) {
 		t.Errorf("最终方案应含完整关键词，实际 %q", out.Content)
 	}
 }
+
+// 合成发布策略只放行通过证据校验的最终版本，评审预算耗尽时转人工。
+func TestAdv_SimulationReflectReviewCost(t *testing.T) {
+	const accepted = "order=42 evidence=receipt-42"
+	for _, tc := range []struct {
+		name    string
+		drafts  []string
+		reviews int
+	}{
+		{"first_pass", []string{accepted}, 0},
+		{"corrected", []string{"order=42 evidence=unknown", accepted}, 0},
+		{"unresolved", []string{"order=42 evidence=unknown", "order=42 evidence=missing"}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			m := &stubModel{reply: func(_, _ string, _ []*schema.Message) *schema.Message {
+				draft := tc.drafts[min(calls, len(tc.drafts)-1)]
+				calls++
+				return schema.AssistantMessage(draft)
+			}}
+			actor := agent_v2.NewBasicAgent(agent_v2.WithName("order-review"), agent_v2.WithModel(m))
+			ra := agent_v2.NewReflectAgent(agent_v2.WithReflectName("receipt-review"), agent_v2.WithReflectMaxRounds(2), agent_v2.WithEvalFunc(func(_ context.Context, m *schema.Message) (bool, error) { return m.Content == accepted, nil })).WithActor(actor)
+			ev, err := ra.Run(ctx60sMock(t), agent_v2.NewRunSession(), schema.UserMessage("核对订单 42 与原始回执"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := agent_v2.FinalMessage(ev)
+			if out == nil {
+				t.Fatal("缺少最终产出")
+			}
+			reviews := 0
+			if out.Content != accepted {
+				reviews = 1
+			}
+			if calls != len(tc.drafts) || reviews != tc.reviews {
+				t.Fatalf("模型调用 %d 次，送审 %d 次，最终 %q", calls, reviews, out.Content)
+			}
+			t.Logf("模型调用 %d，每次 1 单位；人工复核 %d，每次 5 单位；合计 %d", calls, reviews, calls+5*reviews)
+		})
+	}
+}

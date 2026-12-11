@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -582,4 +583,65 @@ func TestDurableJob_CancellationChecksCurrentProviderReceipt(t *testing.T) {
 	if err := provider.db.QueryRowContext(ctx, "SELECT state FROM builds WHERE id = 'active'").Scan(&state); err != nil || state != cancelled {
 		t.Fatalf("原始回执应取消作业：state=%q err=%v", state, err)
 	}
+}
+
+// 模拟下游按首次成功入队计一单位，耗尽时拒绝新键，旧键重放免费。
+func TestSimulationPersistedBuildQuota(t *testing.T) {
+	a, b, provider := fixture(t)
+	ctx := t.Context()
+	_, err := provider.db.ExecContext(ctx, `CREATE TABLE quota (units INTEGER NOT NULL CHECK(units>=0));
+ INSERT INTO quota VALUES(1);
+ CREATE TRIGGER charge_build AFTER INSERT ON builds BEGIN
+ UPDATE quota SET units=units-1;
+ END;`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"first", "next"} {
+		if err := a.create(ctx, id, id, time.Now().Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	handle, err := provider.submit(ctx, "first", "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	replay, err := provider.submit(ctx, "first", "first")
+	if err != nil || replay != handle {
+		t.Fatalf("quota blocked replay: %q %v", replay, err)
+	}
+	if err := b.drive(ctx, "first"); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.complete(ctx, "first", "artifact"); err != nil {
+		t.Fatal(err)
+	}
+	if status := sendCallback(ctx, b, "first"); status != http.StatusAccepted {
+		t.Fatalf("callback: %d", status)
+	}
+	assertJob(t, b, "first", handle, completed, "artifact")
+	for range 2 {
+		if err := b.drive(ctx, "next"); err == nil || !strings.Contains(err.Error(), "CHECK constraint failed") {
+			t.Fatalf("expected quota rejection: %v", err)
+		}
+		j, err := b.load(ctx, "next")
+		if err != nil || j.handle != "" || j.delivered {
+			t.Fatalf("exhausted job changed: %+v %v", j, err)
+		}
+	}
+	assertBuildCount(t, provider.db, 1)
+	var units int
+	if err := provider.db.QueryRowContext(ctx, "SELECT units FROM quota").Scan(&units); err != nil || units != 0 {
+		t.Fatalf("remaining units: %d %v", units, err)
+	}
+	if _, err := provider.db.ExecContext(ctx, "UPDATE quota SET units=1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.drive(ctx, "next"); err != nil {
+		t.Fatal(err)
+	}
+	assertBuildCount(t, provider.db, 2)
 }

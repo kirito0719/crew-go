@@ -55,6 +55,8 @@ func TestReplayScansThresholdsWithoutCredentials(t *testing.T) {
 		}
 		for _, c := range cases {
 			rec := entries[c.ID]
+			wall := rec.TotalMS
+			rec.WallMS = &wall
 			rec.ID, rec.InputHash = c.ID, inputHash(jb.sys, c.scenario, c, jb.cond)
 			entries[c.ID] = rec
 		}
@@ -72,15 +74,52 @@ func TestReplayScansThresholdsWithoutCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{"离线重算", "模拟 P95",
-		"| 0.8 | 66.7% | 33.3% | 50.0% | 66.7% | 83 |",
-		"| 0.9 | 33.3% | 66.7% | 0.0% | 100.0% | 87 |",
-		"| 只用 qwen | 0% | 100% | — | 100.0% | 76 |"} {
+		"| 0.8 | 66.7% | 33.3% | 50.0% | 66.7% | 83 | 83 | 3/3 |",
+		"| 0.9 | 33.3% | 66.7% | 0.0% | 100.0% | 87 | 87 | 3/3 |",
+		"| 只用 qwen | 0% | 100% | — | 100.0% | 76 | 76 | 3/3 |"} {
 		if !strings.Contains(string(raw), want) {
 			t.Fatalf("report is missing %q:\n%s", want, raw)
 		}
 	}
 	if strings.Count(string(raw), "| 0.9 |") != 1 {
 		t.Fatal("duplicate threshold rendered")
+	}
+	// 模拟 a 首档经历退避，c 的备选仍是旧记录。整次计时只纳入各必经阶段均有观测的请求。
+	for _, jb := range jobs {
+		for _, c := range cases {
+			hash := inputHash(jb.sys, c.scenario, c, jb.cond)
+			rec, ok, err := readPrediction(predictionPath(dir, jb, c.ID, hash), c.ID, hash)
+			if err != nil || !ok {
+				t.Fatalf("读取回放样本 %s: %v", c.ID, err)
+			}
+			wall := rec.TotalMS
+			if isDecider(jb.sys) && c.ID == "a" {
+				wall += 2000
+			}
+			rec.WallMS = &wall
+			if !isDecider(jb.sys) && c.ID == "c" {
+				rec.WallMS = nil
+			}
+			if err := savePrediction(dir, jb, rec); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := run(opt); err != nil {
+		t.Fatal(err)
+	}
+	raw, err = os.ReadFile(filepath.Join(dir, "report.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []string{
+		"| 0.8 | 66.7% | 33.3% | 50.0% | 66.7% | 83 | 1910 | 2/3 |",
+		"| 0.9 | 33.3% | 66.7% | 0.0% | 100.0% | 87 | 1912 | 2/3 |",
+		"| 只用 qwen | 0% | 100% | — | 100.0% | 76 | 40 | 2/3 |",
+	} {
+		if !strings.Contains(string(raw), row) {
+			t.Fatalf("混合回放计时缺少 %s", row)
+		}
 	}
 	opt.jevBaseURL = "https://changed.invalid"
 	if err := run(opt); err == nil || !strings.Contains(err.Error(), "missing or stale cache for \"a\"") {

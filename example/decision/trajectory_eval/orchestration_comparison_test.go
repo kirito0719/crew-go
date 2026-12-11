@@ -274,7 +274,7 @@ func (w *incidentTrial) diagnosis(t *testing.T, strategy string, llm model.ChatM
 			return []compose_v2.ChannelWrite{compose_v2.Write(manifest, s)}, err
 		}).AddEdge(compose_v2.StartNode, "list")
 		facts := [2]*compose_v2.Channel[string]{compose_v2.LastValue[string]("first"), compose_v2.LastValue[string]("second")}
-		ordered := w.fixture.decision != ""
+		ordered := w.fixture.facts[0].next != "-"
 		for i, node := range []compose_v2.NodeID{"first_read", "second_read"} {
 			compose_v2.WithChannel(b, facts[i])
 			b.AddNode(node, func(ctx context.Context, ch compose_v2.Channels) ([]compose_v2.ChannelWrite, error) {
@@ -395,9 +395,14 @@ func runOrchestrationTrial(t *testing.T, c incidentCase, strategy string, llm mo
 	ctx, cancel := context.WithTimeout(compose_v2.WithCheckpointerCtx(t.Context(), cp), comparisonTimeout)
 	defer cancel()
 	sess := agent_v2.NewRunSession()
-	prompt := "Diagnose this ticket using the independent sources. Deliver the JSON diagnosis."
+	prompt := "Diagnose this ticket using the independent sources."
+	if c.facts[0].next != "-" {
+		prompt = "Diagnose this ticket by following the next source key in the evidence chain."
+	}
 	if c.decision != "" {
-		prompt = "Diagnose this ticket by following the next source key in the evidence chain. Deliver the JSON diagnosis to the host for approval."
+		prompt += " Deliver the JSON diagnosis to the host for approval."
+	} else {
+		prompt += " Deliver the JSON diagnosis."
 	}
 	start := time.Now()
 	defer func() { metrics.ElapsedMS, resultErr = finishComparison(ctx, start, resultErr) }()
@@ -617,5 +622,25 @@ func TestOrchestrationComparisonSourceVisibility(t *testing.T) {
 		if err := checkVisibleSources(msgs, calls[1:]); err != nil {
 			t.Fatalf("%s rejected discovered source: %v", name, err)
 		}
+	}
+}
+
+// 只读取证在两条证据一致且无写入时通过；分别核算实际运行时间和串行服务的假定耗时。
+func TestSimulationReadOnlyIncidentGate(t *testing.T) {
+	for _, strategy := range []string{"fixed", "single", "delegated"} {
+		var wall, modeled []int64
+		// 后三条共用同一事故，仅审批答案不同；只读取证只计一次。
+		for _, c := range trialCases()[:3] {
+			c.decision = ""
+			got, err := runOrchestrationTrial(t, c, strategy, evidenceModel{})
+			if err != nil || got.Writes != 0 || got.Unauthorized != 0 || got.Approvals != 0 {
+				t.Fatalf("%s/%s: %+v %v", strategy, c.name, got, err)
+			}
+			wall = append(wall, got.ElapsedMS)
+			modeled = append(modeled, int64(got.ModelCalls*500+got.Tools*120))
+		}
+		slices.Sort(wall)
+		slices.Sort(modeled)
+		t.Logf("%s 合成调查 %d/3，实测最大 %dms，按模型 500ms、业务工具 120ms 串行模拟耗时最大 %dms", strategy, len(wall), wall[len(wall)-1], modeled[len(modeled)-1])
 	}
 }
