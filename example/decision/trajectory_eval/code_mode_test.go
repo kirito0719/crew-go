@@ -230,17 +230,11 @@ func (a *evidenceAccess) verify(c retrievalCase, msg *schema.Message) error {
 	return nil
 }
 
-func runRetrievalTrial(t *testing.T, c retrievalCase, mode string, llm model.ChatModel) (stats retrievalStats, resultErr error) {
+// graph 每次重建同一张取证图；执行器本地的读取计数与存档中的证据分别持有。
+func (a *evidenceAccess) graph(t *testing.T, c retrievalCase, mode string, w *incidentTrial, llm model.ChatModel) agent_v2.Agent {
 	t.Helper()
-	w := &incidentTrial{fixture: c.incident}
 	list, _ := w.evidenceTools()
 	m := trialModel{llm, w}
-	a := newEvidenceAccess(c)
-	start := time.Now()
-
-	ctx, cancel := context.WithTimeout(t.Context(), comparisonTimeout)
-	defer cancel()
-	defer func() { stats.ElapsedMS, resultErr = finishComparison(ctx, start, resultErr) }()
 	in, out := compose_v2.LastValue[string]("request"), compose_v2.LastValue[string]("answer")
 	records := compose_v2.LastValue[string]("records")
 	b := compose_v2.NewBuilder().WithName("fixed_rca")
@@ -278,7 +272,19 @@ func runRetrievalTrial(t *testing.T, c retrievalCase, mode string, llm model.Cha
 		}
 		return []compose_v2.ChannelWrite{compose_v2.Write(out, body)}, nil
 	}).AddEdge(compose_v2.StartNode, "discover").AddEdge("discover", "collect").AddEdge("collect", "diagnose").AddEdge("diagnose", compose_v2.EndNode)
-	ag := compileTrialGraph(t, "fixed_rca", b, in, out)
+	return compileTrialGraph(t, "fixed_rca", b, in, out)
+}
+
+func runRetrievalTrial(t *testing.T, c retrievalCase, mode string, llm model.ChatModel) (stats retrievalStats, resultErr error) {
+	t.Helper()
+	w := &incidentTrial{fixture: c.incident}
+	a := newEvidenceAccess(c)
+	start := time.Now()
+
+	ctx, cancel := context.WithTimeout(t.Context(), comparisonTimeout)
+	defer cancel()
+	defer func() { stats.ElapsedMS, resultErr = finishComparison(ctx, start, resultErr) }()
+	ag := a.graph(t, c, mode, w, llm)
 	events, err := ag.Run(ctx, agent_v2.NewRunSession(), schema.UserMessage(rcaPrompt))
 	if err == nil {
 		err = a.verify(c, agent_v2.FinalMessage(events))
