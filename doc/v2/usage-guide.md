@@ -383,7 +383,7 @@ if ie, ok := compose_v2.IsInterrupt(err); ok {
 |---|---|
 | `approve` | 本次放行 |
 | `approve_always` | **这件事**不再询问——这个 agent 的同一工具 + 同一参数指纹（指纹算法可用 `WithApprovalScope` 换）|
-| `approve_always_tool` | 这个 agent 的**这个工具**的任何调用都不再询问（工具级通配）|
+| `approve_always_tool` | 同一个 agent、同一份工具声明和作用域内，对其他参数也不再询问|
 | `deny`（或空 / 未识别）| 拒绝执行，返工具级 `[tool_denied]` 给 LLM 继续 ReAct（**不 abort 整 Run**）|
 
 **关键**：
@@ -396,11 +396,32 @@ if ie, ok := compose_v2.IsInterrupt(err); ok {
 - **业务工具与 skill action 受审批**。`run_skill_action` 按当前审批模式处理，工具级长期放行只覆盖同一个 skill/action。框架的 `ask_user`、`activate_skill`、`tool_search`、`transfer_to_agent`、`route_to` 和结构化输出的 `final_output` 按实例豁免。业务注册的同名工具照常审批。框架工具的中间件、超时、截断和工具账规则继续按实例判定。
 - fanout 多工具同需审批 → `MergeInterrupts` 一次问完；`ApprovalAuto`（默认）且没配启发式时，还没形成结论的调用直接放行、零开销。
 
+#### 工具声明和参数
+
+一次 `BasicAgent.Run` 或 `Resume` 使用同一份工具实例列表。`Toolkit.Register` 替换同名工具后，下次进入才会看到新实例。工具注册后应保持名称、说明和输入 schema 不变。模型和工具目录的调用方可修改拿到的 schema 副本。
+
+模型参数按一个 JSON 对象解码，`schema.FunctionCall.ParseArguments`、审批策略、中间件和工具看到的数字类型为 `json.Number`，嵌套数组和对象也适用。已有 `v.(float64)` 断言需要更新。用 `n.String()` 取得原始十进制表示，用 `n.Int64()` 读取范围内的整数字面量。直接调用 `Toolkit.Call` 仍由调用方决定参数类型。
+
+审批拒绝和已完成的 Skill action 按调用实例重放。已批准的实时便签读取在恢复时重新检查数据。已落档的同步端点结果可交回中间件完成确认，端点不再执行。声明换版、旧档和钩子改名的处理见[恢复身份](checkpoint.md)。
+
 ### 工具执行并发
 
 `agent_v2.WithMaxConcurrentTools(n)` 控制一个 BasicAgent 工具批次同时派发的调用数。默认 `0` 表示并发派发整批。
 排队时响应调用方取消，工具超时从执行时开始计算。开始和结束钩子仍各自串行，工具结果保持模型声明的顺序。
 子 agent 的图与工具批次各自调度。已经转入后台的工具任务由 `BackgroundTaskManager` 管理。
+
+跨分支、跨 Run 共享一个上游时，可给该资源创建一个进程内的 [`iolimit.Limiter`](../../iolimit/limit.go)。下例每个网关最多 12 个在途请求，每个已认证 Owner 最多 4 个，每个 Owner 下同一 Run 最多 2 个。
+
+```go
+limit, err := iolimit.New(iolimit.Limits{Total: 12, PerOwner: 4, PerRun: 2})
+if err != nil {
+    return err
+}
+client := &http.Client{Transport: limit.Transport(http.DefaultTransport)}
+// 将 client 交给 openai.WithHTTPClient 或使用同一资源的其他 HTTP 客户端。
+```
+
+数据库调用可在实际访问前执行 `release, err := limit.Acquire(ctx)`，成功后立即 `defer release()`。同一请求只在一处申请名额。HTTP 流占用到响应体读完、读取失败或关闭，双向升级连接占用到关闭。不要在等待人工审批或子任务时持有名额。未设置 Owner 或会话的请求归入对应的空值组。进程间配额和业务账单由应用处理。
 
 ### 包装工具调用（观测 / 短路 / 挂起）
 
@@ -432,7 +453,8 @@ memo 命中 → 渐进披露 gate → 审批 → [ 中间件链 ] → 工具
 | **`next` 至多调一次** | 调两次 = 同一个提问换两个身份（中断身份含一维「本次调用里第几次问」，读一次 tick 一次）。实测重试一轮后同一个问题拿到新 ID，用户答过的那条永远配不上。要重试在**工具体内**做 |
 | **框架自带工具不过链** | 它们的真产出不在 tool_result 里（`transfer_to_agent` 的决定是交给上层 HandoffAgent 的上行信号、`tool_search` 写的是揭示集），短路掉是静默失败：`err=nil`、tool_result 齐全，只是转交没发生 |
 | **持状态要 thread-safe** | 一轮 N≥2 个工具时，同一条链在 N 个 goroutine 里并发跑 |
-| **里面调 `Ask` 要么恒调要么恒不调** | 条件调会移动工具体的中断身份（同一维计数器），两次续跑之间条件一变，工具体的 ID 就漂、答案静默错配 |
+| **里面调 `Ask` 要么恒调要么恒不调** | 链内提问和子调用按位置恢复，条件变化会移动链内后续位置。工具体单独计数，重放跳过工具体不会改变中间件的位置 |
+| **`next` 必须沿用工具名** | 改名用审批前的 `OnToolStart`，中间件传入其他名字会得到 `invalid_arguments`，原工具和新工具都不执行 |
 | **改 args 不重新触发审批** | 审批排在中间件外面。要改参数用 `hook.Hooks.OnToolStart`，那里是消费档且在审批之前 |
 
 **吞掉中断会被框架挡住**——业务写 `if err != nil { return fallback, nil }` 这一句就能让 HITL 静默死掉，框架检测到会把原信号顶回去并报错。
@@ -531,6 +553,10 @@ ctx = agent_v2.WithHistoryCtx(ctx, hs, "tenant-a")
 ```
 
 历史后端要实现 `agent_v2.HistoryTailAppender`，例如 SQL `HistoryStore`。生产使用可跨进程读取的 Store，分区名标识实际历史库。续跑和接手进程使用同一个逻辑历史库、待写库和分区名。历史写入先在待写库保存完整批次。历史库拒写、提交确认丢失或待写记录删除失败时，下次读写该会话会继续处理。批次回执处理同一批的重复投递，不合并不同调用产生的相同消息。应用也可调用 `hs.Recover(ctx, key)` 主动补写。
+
+待写库的 `Search` 必须能看到已经发布的批次。新批次按可见前驱递增编号，无需各进程时钟同步。读取前驱失败会在入队前返回错误。只有收到 `ErrHistoryWritePending` 才能据此判断该批已入队并需要补写。入队之前观测到的历史尾游标只用于缩小回执查找范围，最终追加仍须核对实际尾游标。
+
+同一历史库只配置一个恢复层。直接重复包装相同、可比较的待写库实例和分区会返回原实例，直接叠加不同配置会 panic。透明装饰器要原样转交调用上下文、查询、批次和后端能力声明。
 
 已绑定 `HistoryStore` 的模型历史只使用能确认提交的记录。可重做子调用的原始产出留在审计历史，父图节点接纳后才进入送模视图。在嵌套图内，已提交的前驱可供同一执行范围内的后续节点使用。跨任务使用时须确认外层调用也已接纳。历史读取失败时仍使用当前输入及调用方明确提供的前文。
 

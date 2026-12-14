@@ -21,6 +21,9 @@ type toolCallMemo struct {
 
 // toolCallRecord 属于一次节点执行中的一个工具调用，审批与产出随这一格进入存档。
 type toolCallRecord struct {
+	// 预检时已读出的端点记录只供本次执行使用。存档的唯一来源是 endpointRecordStep。
+	endpoint *endpointRecord
+	Contract string            `json:"contract,omitempty"`
 	Result   *toolMemoEntry    `json:"result,omitempty"`
 	Approved bool              `json:"approved,omitempty"`
 	Decision *ApprovalDecision `json:"decision,omitempty"`
@@ -55,7 +58,26 @@ type toolMemoEntry struct {
 	Delivery *toolresult.Delivery `json:"delivery,omitempty"`
 }
 
-// shouldMemoize 判断这次 tool_call 的产出能不能进重放记账。
+// replayableToolResult 按实际产出的语义判断重放。拒绝本身是本次调用的终态，
+// 不包含实时读取的数据，也没有需要重做的框架副作用。显式拒绝不能在下次恢复时被长期放行覆盖。
+func replayableToolResult(target tool.Tool, msg *schema.Message, minted bool, signals compose_v2.Signals) bool {
+	if _, denied := msg.Annotations[toolDeniedAnnotation]; denied {
+		return true
+	}
+	switch target.(type) {
+	case *skillActionTool:
+		// 包装器由框架提供，实际执行的是业务 action。中断中的调用没有产出，不会走到这里。
+		return true
+	case *conversationTool:
+		// 已批准的读取仍需按当前权限、原文和保留期限重新求值。
+		if tool.IsReadOnly(target) {
+			return false
+		}
+	}
+	return shouldMemoize(minted, signals)
+}
+
+// shouldMemoize 判断普通工具和其余框架工具的产出能不能进重放记账。
 //
 // **判据是「这次调用的副作用能不能重放」，不是「工具叫什么名字」。**
 //

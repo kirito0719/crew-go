@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,6 +27,151 @@ func (f *historyRecoveryFault) AppendAfter(ctx context.Context, key HistoryKey, 
 		return "", false, io.ErrUnexpectedEOF
 	}
 	return f.HistoryTailAppender.AppendAfter(ctx, key, after, msgs, boundary)
+}
+
+func TestHistoryRecoveryOrdersPendingBatchesAcrossClients(t *testing.T) {
+	ctx := t.Context()
+	key := HistoryKey{Owner: "tenant", ConvID: "clock"}
+	base := &historyRecoveryFault{HistoryTailAppender: NewInMemoryHistoryStore()}
+	journal := store.NewInMemoryStore()
+	base.fail.Store(true)
+	want := []string{"question", "first reply", "follow-up"}
+	for i, body := range want {
+		// 让每个后发客户端的本地时钟都更早，且接手时只能从待写库知道已有前驱。
+		writer := NewRecoverableHistoryStore(base, journal, "history")
+		writer.clock.Store(time.Now().Add(time.Duration(len(want)-i) * time.Hour).UnixNano())
+		err := writer.Append(ctx, key, []*schema.Message{schema.UserMessage(body)})
+		if !errors.Is(err, ErrHistoryWritePending) {
+			t.Fatalf("batch %d: %v", i, err)
+		}
+	}
+	base.fail.Store(false)
+	cold := NewRecoverableHistoryStore(base, journal, "history")
+	if err := cold.Append(ctx, key, []*schema.Message{schema.AssistantMessage("answer")}); err != nil {
+		t.Fatal(err)
+	}
+	// 不用包装器读，核对最后一次 Append 返回前确实已经依序补齐了所有前驱。
+	want = append(want, "answer")
+	page, err := base.Load(ctx, key, HistoryQuery{})
+	if err != nil || len(page.Messages) != len(want) {
+		t.Fatalf("delivered %d messages, want %d, err=%v", len(page.Messages), len(want), err)
+	}
+	for i, m := range page.Messages {
+		if m.Content != want[i] {
+			t.Fatalf("message %d: got %q, want %q", i, m.Content, want[i])
+		}
+	}
+}
+
+func TestHistoryRecoveryWrapOnce(t *testing.T) {
+	ctx := t.Context()
+	key := HistoryKey{Owner: "tenant", ConvID: "wrap"}
+	base, journal := NewInMemoryHistoryStore(), store.NewInMemoryStore()
+	inner := NewRecoverableHistoryStore(base, journal, "history")
+	outer := NewRecoverableHistoryStore(inner, journal, "history")
+	if err := outer.Append(ctx, key, []*schema.Message{schema.UserMessage("only once")}); err != nil {
+		t.Fatal(err)
+	}
+	page, err := outer.Load(ctx, key, HistoryQuery{})
+	if err != nil || len(page.Messages) != 1 || page.Messages[0].Content != "only once" || outer != inner {
+		t.Fatalf("wrapped store: rows=%d same=%t err=%v", len(page.Messages), outer == inner, err)
+	}
+	for _, tc := range []struct {
+		name      string
+		journal   store.Store
+		partition string
+	}{
+		{"journal", store.NewInMemoryStore(), "history"},
+		{"partition", journal, "other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("accepted conflicting recovery configuration")
+				}
+			}()
+			NewRecoverableHistoryStore(inner, tc.journal, tc.partition)
+		})
+	}
+}
+
+type historyRecoveryOffline struct {
+	HistoryTailAppender
+	panicOnRead bool
+}
+
+func (s *historyRecoveryOffline) HistoryAppendOwner() HistoryStore { return s }
+
+func (s *historyRecoveryOffline) Load(context.Context, HistoryKey, HistoryQuery) (HistoryPage, error) {
+	if s.panicOnRead {
+		panic("history offline")
+	}
+	return HistoryPage{}, io.ErrClosedPipe
+}
+
+func TestHistoryRecoveryQueuesWhenTailUnavailable(t *testing.T) {
+	for _, mode := range []string{"read_error", "panic"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			key := HistoryKey{Owner: "tenant", ConvID: "offline"}
+			base, journal := NewInMemoryHistoryStore(), store.NewInMemoryStore()
+			origin := NewRecoverableHistoryStore(&historyRecoveryOffline{HistoryTailAppender: base, panicOnRead: mode == "panic"}, journal, "history")
+			err := origin.Append(ctx, key, []*schema.Message{schema.UserMessage("offline")})
+			if !errors.Is(err, ErrHistoryWritePending) || mode == "read_error" && !errors.Is(err, io.ErrClosedPipe) {
+				t.Fatalf("expected staged history with read error, got %v", err)
+			}
+			before, err := base.Load(ctx, key, HistoryQuery{})
+			if err != nil || len(before.Messages) != 0 {
+				t.Fatalf("unexpected write without tail: %+v err=%v", before, err)
+			}
+			cold := NewRecoverableHistoryStore(base, journal, "history")
+			all, err := LoadCommittedHistory(ctx, cold, key)
+			if err != nil || len(all) != 1 || all[0].Content != "offline" {
+				t.Fatalf("cold recovery: %+v err=%v", all, err)
+			}
+		})
+	}
+}
+
+type historyRecoveryReads struct {
+	HistoryTailAppender
+	reads int
+}
+
+func (s *historyRecoveryReads) HistoryAppendOwner() HistoryStore { return s }
+
+func (s *historyRecoveryReads) Load(ctx context.Context, key HistoryKey, q HistoryQuery) (HistoryPage, error) {
+	s.reads++
+	return s.HistoryTailAppender.Load(ctx, key, q)
+}
+
+func TestHistoryRecoveryReceiptSearchDoesNotRescanOldDuplicates(t *testing.T) {
+	const n = 64
+	ctx := t.Context()
+	key := HistoryKey{Owner: "tenant", ConvID: "receipt"}
+	base := &historyRecoveryReads{HistoryTailAppender: NewInMemoryHistoryStore()}
+	journal := store.NewInMemoryStore()
+	for i := range n {
+		// 每次都用新客户端，不能靠进程内的上次写入缓存避免全表回查。
+		writer := NewRecoverableHistoryStore(base, journal, "history")
+		msg := schema.UserMessage(fmt.Sprintf("row-%d", i))
+		msg.ID = "reused"
+		if err := writer.Append(ctx, key, []*schema.Message{msg}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if base.reads > 3*n {
+		t.Fatalf("%d history reads for %d sequential appends", base.reads, n)
+	}
+	all, err := LoadCommittedHistory(ctx, NewRecoverableHistoryStore(base, journal, "history"), key)
+	if err != nil || len(all) != n {
+		t.Fatalf("rows=%d, err=%v", len(all), err)
+	}
+	for i, msg := range all {
+		if msg.Content != fmt.Sprintf("row-%d", i) || msg.ID != "reused" || msg.Annotations[historyWriteReceipt] != nil {
+			t.Fatalf("row %d: %+v", i, msg)
+		}
+	}
 }
 
 func TestHistoryRecoveryKeepsMessagesWhenCompactionTailChanged(t *testing.T) {
@@ -107,6 +254,67 @@ func (s *stagedHistoryJournal) Put(ctx context.Context, ns store.Namespace, key 
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+func TestHistoryRecoveryConcurrentOwnersAfterColdDelivery(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	key := HistoryKey{Owner: "tenant", ConvID: "handover"}
+	base, journal := NewInMemoryHistoryStore(), store.NewInMemoryStore()
+	message := func(body string) *schema.Message {
+		m := schema.UserMessage(body)
+		m.ID = "same"
+		return m
+	}
+	if err := base.Append(ctx, key, []*schema.Message{message("prefix")}); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	// 先后入队的两个原写入方都停在 Put 返回之前。由第三个客户端冷恢复，并追加同 ID 的新内容。
+	result := make(chan error, 2)
+	var writers sync.WaitGroup
+	defer func() {
+		cancel()
+		writers.Wait()
+	}()
+	release := make(chan struct{})
+	for i, body := range []string{"first", "second"} {
+		j := &stagedHistoryJournal{Store: journal, staged: make(chan struct{}), release: release}
+		hs := NewRecoverableHistoryStore(base, j, "history")
+		if i == 0 {
+			hs.clock.Store(time.Now().Add(time.Hour).UnixNano())
+		}
+		writers.Go(func() {
+			result <- hs.Append(ctx, key, []*schema.Message{message(body)})
+		})
+		select {
+		case <-j.staged:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	cold := NewRecoverableHistoryStore(base, journal, "history")
+	if err := cold.Append(ctx, key, []*schema.Message{message("third")}); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	for range 2 {
+		if err := <-result; err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []string{"prefix", "first", "second", "third"}
+	page, err := base.Load(ctx, key, HistoryQuery{})
+	if err != nil || len(page.Messages) != len(want) {
+		t.Fatalf("rows=%d err=%v", len(page.Messages), err)
+	}
+	for i, m := range page.Messages {
+		if m.Content != want[i] || m.ID != "same" {
+			t.Fatalf("row %d: %+v", i, m)
+		}
+	}
+	if left, err := journal.Search(ctx, cold.namespace(key)); err != nil || len(left) != 0 {
+		t.Fatalf("pending=%d err=%v", len(left), err)
 	}
 }
 
@@ -263,5 +471,133 @@ func TestHistoryRecoveryLegacyOrdinaryRowWithCommitAnnotations(t *testing.T) {
 				t.Fatalf("旧待写批次不能用普通记录充当提交证明，得到 %+v，错误 %v", all, err)
 			}
 		})
+	}
+}
+
+func TestHistoryRecovery_WrappedPassThrough(t *testing.T) {
+	key := HistoryKey{Owner: "t", ConvID: "c"}
+	base, journal := NewInMemoryHistoryStore(), store.NewInMemoryStore()
+	inner := NewRecoverableHistoryStore(base, journal, "history")
+	middle := &historyRecoveryReads{HistoryTailAppender: inner}
+	outer := NewRecoverableHistoryStore(middle, journal, "history")
+	if err := outer.Append(t.Context(), key, []*schema.Message{schema.UserMessage("only once")}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := base.Load(t.Context(), key, HistoryQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := outer.Recover(t.Context(), key); err != nil {
+		t.Fatal(err)
+	}
+	public, err := outer.Load(t.Context(), key, HistoryQuery{})
+	if err != nil || len(public.Messages) != 1 || public.Messages[0].Annotations[historyWriteReceipt] != nil {
+		t.Fatalf("leaked or duplicated receipt: %v %v", public.Messages, err)
+	}
+	if len(rows.Messages) != 1 {
+		t.Errorf("found %d physical rows for one append", len(rows.Messages))
+	}
+}
+
+type concurrentCommitReads struct {
+	HistoryTailAppender
+	both  sync.WaitGroup
+	count atomic.Int32
+}
+
+func (b *concurrentCommitReads) HistoryAppendOwner() HistoryStore { return b }
+
+func (b *concurrentCommitReads) Load(ctx context.Context, key HistoryKey, q HistoryQuery) (HistoryPage, error) {
+	page, err := b.HistoryTailAppender.Load(ctx, key, q)
+	if q.Task != "" && q.MessageID != "" && b.count.Add(1) <= 2 {
+		b.both.Done()
+		b.both.Wait()
+	}
+	return page, err
+}
+
+func TestHistoryRecovery_Commit(t *testing.T) {
+	for _, recoverable := range []bool{false, true} {
+		key := HistoryKey{Owner: "t", ConvID: "c"}
+		base, journal := NewInMemoryHistoryStore(), store.NewInMemoryStore()
+		barrier := &concurrentCommitReads{HistoryTailAppender: base}
+		barrier.both.Add(2)
+		attempt := historyAttemptPrefix("T") + "a"
+		marker := schema.SystemMessage("")
+		marker.ID = historyCommitID(attempt)
+		marker.Annotations = map[string]any{historyCommitAnnotation: attempt, HistoryTaskAnnotation: "T"}
+		errs := make(chan error, 2)
+		for range 2 {
+			var hs HistoryStore = barrier
+			if recoverable {
+				hs = NewRecoverableHistoryStore(hs, journal, "history")
+			}
+			go func() {
+				errs <- appendHistoryCommit(t.Context(), historyCommitTarget{key: key, store: hs}, marker, "T")
+			}()
+		}
+		for range 2 {
+			if err := <-errs; err != nil {
+				t.Fatal(err)
+			}
+		}
+		page, err := base.Load(t.Context(), key, HistoryQuery{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Messages) != 1 {
+			t.Errorf("recoverable=%t: %d commit markers", recoverable, len(page.Messages))
+		}
+	}
+}
+
+func TestHistoryRecovery_WrappedCAS(t *testing.T) {
+	key := HistoryKey{Owner: "t", ConvID: "c"}
+	base, journal := NewInMemoryHistoryStore(), store.NewInMemoryStore()
+	inner := NewRecoverableHistoryStore(base, journal, "history")
+	middle := &historyRecoveryReads{HistoryTailAppender: inner}
+	outer := NewRecoverableHistoryStore(middle, journal, "history")
+	at, ok, err := outer.AppendAfter(t.Context(), key, "", []*schema.Message{schema.UserMessage("only once")}, 0)
+	rows, loadErr := base.Load(t.Context(), key, HistoryQuery{})
+	if loadErr != nil {
+		t.Fatal(loadErr)
+	}
+	if err != nil || !ok || at == "" || len(rows.Messages) != 1 || rows.VerifiedBoundaries[0] != at {
+		t.Errorf("returned %q ok=%t err=%v, actual rows=%d proof=%v", at, ok, err, len(rows.Messages), rows.VerifiedBoundaries)
+	}
+}
+
+type historyAuxiliaryReader struct {
+	HistoryTailAppender
+	aux   HistoryStore
+	other HistoryKey
+}
+
+func (h *historyAuxiliaryReader) HistoryAppendOwner() HistoryStore { return h }
+
+func (h *historyAuxiliaryReader) Load(ctx context.Context, key HistoryKey, q HistoryQuery) (HistoryPage, error) {
+	page, err := h.aux.Load(ctx, h.other, HistoryQuery{})
+	if err != nil {
+		return HistoryPage{}, err
+	}
+	if len(page.Messages) != 1 || page.Messages[0].Content != "auxiliary" {
+		panic("missed auxiliary")
+	}
+	return h.HistoryTailAppender.Load(ctx, key, q)
+}
+
+func TestHistoryRecovery_AuxiliaryQuery(t *testing.T) {
+	key := HistoryKey{"tenant", "conv"}
+	for _, other := range []HistoryKey{{"tenant", "other"}, key} {
+		j := store.NewInMemoryStore()
+		aux := NewRecoverableHistoryStore(NewInMemoryHistoryStore(), j, "auxiliary")
+		if err := aux.Append(t.Context(), other, []*schema.Message{schema.UserMessage("auxiliary")}); err != nil {
+			t.Fatal(err)
+		}
+		main := NewInMemoryHistoryStore()
+		hs := NewRecoverableHistoryStore(&historyAuxiliaryReader{main, aux, other}, j, "main")
+		if _, err := hs.Load(t.Context(), key, HistoryQuery{}); err != nil {
+			t.Errorf("different history partitions; key=%v auxkey=%v err=%v", key, other, err)
+		}
 	}
 }

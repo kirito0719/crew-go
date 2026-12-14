@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -250,7 +251,7 @@ func (c *Client) Stream(ctx context.Context, messages []*schema.Message, opts ..
 		body = newIdleReader(body, c.streamIdleTimeout)
 	}
 	sr, send := schema.NewStreamReaderWithCancel[*schema.Message](8, cancel)
-	go c.consumeStream(ctx, cancel, body, sr, send)
+	go c.consumeStream(streamCtx, cancel, body, sr, send)
 	return sr, nil
 }
 
@@ -540,7 +541,11 @@ type streamState struct {
 // 没收到结束原因。只闭流不报错的话，消费方读到 io.EOF，会把半截内容当成完整答复。
 func (c *Client) consumeStream(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, sr *schema.StreamReader[*schema.Message], send func(*schema.Message)) {
 	defer cancel()
-	defer body.Close()
+	// 自定义传输可能只响应 Close。主动关闭、超时和正常退出共用一次关闭。
+	closeBody := sync.OnceFunc(func() { _ = body.Close() }) // 读错由解码器报告，关闭时不覆盖流的结论。
+	stopClose := context.AfterFunc(ctx, closeBody)
+	defer closeBody()
+	defer stopClose()
 	defer schema.CloseSend(sr)
 	// review-v6 M-23 fix: SSE 流处理某 chunk 字段类型变更 / send 闭包路径 panic 时
 	// goroutine 无 recover 让整进程 crash. defer recover 转 SendError 让 caller
@@ -578,8 +583,14 @@ func (c *Client) consumeStream(ctx context.Context, cancel context.CancelFunc, b
 			c.endStream(ctx, sr, &st, err)
 			return
 		}
+		previousUsage := st.usage
 		done, err := c.handleStreamEvent(ctx, ev, &st, indexMap, send)
 		if err != nil {
+			// 中途估计和失败帧里的不完整用量都不能替代随后到达的完整回执。
+			st.usage = previousUsage
+			if !st.takeFailureUsage(ev.data) {
+				st.readFailureUsage(ctx, cancel, dec)
+			}
 			schema.SendError(sr, model.WithFailureUsage(err, st.usage, c.system, st.model))
 			return
 		}
@@ -588,6 +599,60 @@ func (c *Client) consumeStream(ctx context.Context, cancel context.CancelFunc, b
 			return
 		}
 	}
+}
+
+// readFailureUsage 只从失败后的 SSE 中读取用量，不再交付正文或改写首错。
+// 限制整个补读窗口，避免持续心跳或未关闭的连接拖住候选切换。取消只作用于
+// 本次 HTTP 请求，消费方 Close、调用方的期限和已有的空闲超时仍可提前结束读取。
+func (st *streamState) readFailureUsage(ctx context.Context, cancel context.CancelFunc, dec *sseDecoder) {
+	grace := 250 * time.Millisecond
+	if deadline, ok := ctx.Deadline(); ok {
+		// 还要留时间把首错交给调用方、切换候选。
+		grace = min(grace, time.Until(deadline)/4)
+	}
+	if grace <= 0 {
+		return
+	}
+	timer := time.AfterFunc(grace, cancel)
+	defer timer.Stop()
+	for ctx.Err() == nil {
+		ev, err := dec.next()
+		if err != nil || strings.TrimSpace(ev.data) == "[DONE]" {
+			return
+		}
+		if st.takeFailureUsage(ev.data) {
+			return
+		}
+	}
+}
+
+// takeFailureUsage 只在失败路径检查字段是否存在。显式的零也是计数，
+// 缺字段的暂存回执留作兜底，完整快照直接替换，绝不累加同一次尝试。
+func (st *streamState) takeFailureUsage(data string) bool {
+	var receipt struct {
+		Usage json.RawMessage `json:"usage"`
+		Model string          `json:"model"`
+	}
+	if json.Unmarshal([]byte(data), &receipt) != nil || len(receipt.Usage) == 0 {
+		return false
+	}
+	var counts struct {
+		Input  *int `json:"prompt_tokens"`
+		Output *int `json:"completion_tokens"`
+		Total  *int `json:"total_tokens"`
+	}
+	if json.Unmarshal(receipt.Usage, &counts) != nil || counts.Input == nil && counts.Output == nil && counts.Total == nil {
+		return false
+	}
+	var usage openaiUsage
+	if json.Unmarshal(receipt.Usage, &usage) != nil {
+		return false
+	}
+	st.usage = usage.toSchema()
+	if receipt.Model != "" {
+		st.model = receipt.Model
+	}
+	return counts.Input != nil && counts.Output != nil
 }
 
 // endStream 在流结束时给出结论。readErr 为 nil 表示收到了 [DONE]，io.EOF 表示连接正常关闭，
@@ -661,7 +726,9 @@ func (c *Client) handleStreamEvent(ctx context.Context, ev sseEvent, st *streamS
 	var streamUsage *schema.MessageUsage
 	if chunk.Usage != nil {
 		streamUsage = chunk.Usage.toSchema()
-		st.usage = streamUsage
+		// 交给消费方的消息可以被改写，失败回执保留独立副本。
+		snapshot := *streamUsage
+		st.usage = &snapshot
 	}
 	if chunk.Model != "" {
 		st.model = chunk.Model

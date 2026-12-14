@@ -43,7 +43,6 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
-	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -51,6 +50,7 @@ import (
 
 	"crew-go/compose_v2"
 	"crew-go/internal/panicerr"
+	"crew-go/internal/snapshot"
 	"crew-go/schema"
 	"crew-go/tool"
 )
@@ -330,7 +330,7 @@ func (t *bgTask) snapshotLocked() BackgroundTask {
 // withCopiedResult 在锁外复制已结算的结果供业务查询或回调。
 func (s BackgroundTask) withCopiedResult() BackgroundTask {
 	if s.Result != nil {
-		s.Result = cloneValue(reflect.ValueOf(s.Result), &cloneMemo{copyPointers: true}).Interface().(*tool.Result)
+		s.Result = snapshot.Data(s.Result)
 	}
 	return s
 }

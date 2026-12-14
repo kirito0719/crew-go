@@ -882,11 +882,11 @@ func closeTaskHistory(ctx context.Context, destination TaskHistoryDestination, t
 		if call.ID == "" {
 			continue
 		}
-		m := call.declaration
-		owner, _ := m.Annotations[HistoryAgentAnnotation].(string)
-		display, _ := m.Annotations[HistoryAgentDisplayAnnotation].(string)
-		closer := schema.ToolResultMessage(call.ID, missingResult)
-		closers = append(closers, stampHistoryAgent(closer, owner, display, task))
+		closer := historyMissingResult(call.declaration, call.ID, call.instance, missingResult)
+		if closer.ID == "" {
+			closer.ID = newUUID()
+		}
+		closers = append(closers, closer)
 	}
 	if len(closers) == 0 {
 		return nil

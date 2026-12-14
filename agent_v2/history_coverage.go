@@ -10,12 +10,13 @@ import (
 // historyCoverage 仅属于一次实际读取 prior 的 BasicAgent 调用。初值在输入入队前设定，之后只由写入器的单个 worker 推进。
 // 每批普通记录与自己的历史视图同时增长；其他调用写入同一 key 会导致下一次条件追加失配。
 type historyCoverage struct {
-	writer *historyWriter
-	owner  string
-	mode   HandoffHistoryMode
-	store  HistoryTailAppender
-	tail   HistoryCursor
-	valid  bool
+	writer   *historyWriter
+	owner    string
+	mode     HandoffHistoryMode
+	store    HistoryTailAppender
+	tail     HistoryCursor
+	valid    bool
+	excluded excludedAttempts
 }
 
 // HistoryTailAppenderFor 返回当前实例明确承接的条件追加能力。普通后端、nil 或仅嵌入底层能力的包装器返回 nil。
@@ -58,6 +59,9 @@ type historyWrite struct {
 func (b historyWrite) append(ctx context.Context, store HistoryStore, key HistoryKey) error {
 	c := b.coverage
 	if c != nil && c.valid {
+		if b.boundary >= 0 {
+			c.excluded.stamp(b.msgs[b.boundary])
+		}
 		if recoverable, ok := c.store.(*RecoverableHistoryStore); ok {
 			tail, matched, err := recoverable.write(ctx, key, pendingHistoryWrite{
 				Messages: b.msgs, After: &c.tail, Boundary: b.boundary, Fallback: true, ReceiptOnly: true,

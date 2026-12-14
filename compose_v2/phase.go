@@ -47,6 +47,17 @@ func EnterPhase(ctx context.Context, scope string) context.Context {
 	return enterPhase(ctx, scope, false)
 }
 
+// EnterToolPhase 为工具调用中的一个阶段隔离提问、子调用计数和节点私有态。
+// 与 [EnterPhase] 相同，但保留当前 [InToolCall] 及调用身份。在工具外不会凭空获得工具身份。
+func EnterToolPhase(ctx context.Context, scope string) context.Context {
+	inside := InToolCall(ctx)
+	ctx = EnterPhase(ctx, scope)
+	if inside {
+		ctx = context.WithValue(ctx, inToolCallKey{}, true)
+	}
+	return ctx
+}
+
 // HandOver 同 [EnterPhase]，给「把一次执行连同调用方给的输入交给另一个 agent」的边界用：嵌套
 // 调用的被调方、编排的成员与内部决策 LLM、转交候选。被调方在自己的图之外（agent 级钩子里）
 // 跑的代码处在这个相位里。

@@ -2,6 +2,7 @@ package agent_v2_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -322,6 +323,15 @@ func TestApprovalHeuristic_FanoutEachCallReplaysOwnDecision(t *testing.T) {
 	}
 }
 
+// 测试金额都是可精确表示的小整数，参数类型错误时直接让测试失败。
+func testApprovalAmount(args map[string]any) float64 {
+	n, err := args["amount"].(json.Number).Float64()
+	if err != nil {
+		panic(err)
+	}
+	return n
+}
+
 // amountHeuristic 按金额判：<=500 放行，否则拒绝。记下每次看到的金额。
 type amountHeuristic struct {
 	mu   sync.Mutex
@@ -329,7 +339,7 @@ type amountHeuristic struct {
 }
 
 func (h *amountHeuristic) fn(_ context.Context, _ string, args map[string]any) agent_v2.ApprovalDecision {
-	amt, _ := args["amount"].(float64) // 测试输入恒为数字，取不到即 0、走放行，下面的断言会暴露
+	amt := testApprovalAmount(args)
 	h.mu.Lock()
 	h.seen = append(h.seen, amt)
 	h.mu.Unlock()
@@ -372,7 +382,7 @@ func (t *amountTool) Call(ctx context.Context, args map[string]any) (*tool.Resul
 			return nil, err
 		}
 	}
-	amt, _ := args["amount"].(float64) // 同上
+	amt := testApprovalAmount(args)
 	t.mu.Lock()
 	t.executed = append(t.executed, amt)
 	t.mu.Unlock()
@@ -1002,7 +1012,7 @@ func (t *confirmAmountTool) Name() string                { return "refund" }
 func (t *confirmAmountTool) Description() string         { return "refund" }
 func (t *confirmAmountTool) InputSchema() map[string]any { return map[string]any{} }
 func (t *confirmAmountTool) Call(ctx context.Context, args map[string]any) (*tool.Result, error) {
-	amt, _ := args["amount"].(float64) // 测试里参数恒是数字
+	amt := testApprovalAmount(args)
 	if _, err := compose_v2.Ask(ctx, &compose_v2.AskQuery{Question: fmt.Sprintf("确认退款 %v?", amt)}); err != nil {
 		return nil, err
 	}
@@ -1017,7 +1027,7 @@ func (t *confirmAmountTool) Call(ctx context.Context, args map[string]any) (*too
 func TestApprovalHeuristic_MutatingArgsDoesNotReachTool(t *testing.T) {
 	tl := &confirmAmountTool{}
 	clamp := func(_ context.Context, _ string, args map[string]any) agent_v2.ApprovalDecision {
-		if a, _ := args["amount"].(float64); a > 500 {
+		if testApprovalAmount(args) > 500 {
 			args["amount"] = 500.0
 		}
 		return agent_v2.ApprovalDecisionAllow

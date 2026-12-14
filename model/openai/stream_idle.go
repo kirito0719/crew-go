@@ -3,6 +3,7 @@ package openai
 import (
 	"fmt"
 	"io"
+	"sync"
 	"time"
 
 	"crew-go/model"
@@ -36,14 +37,15 @@ func WithStreamIdleTimeout(d time.Duration) ClientOption {
 // idleReader 包住响应体：每次 Read 等数据的时间超过 timeout 就关掉响应体，阻塞着的 Read 随之返回，
 // 这次 Read 报 [ErrStreamIdleTimeout]。计时器只在 Read 里走：两次 Read 之间（流在等消费方）不计。
 type idleReader struct {
-	body    io.ReadCloser
-	timeout time.Duration
-	timer   *time.Timer
+	body      io.Reader
+	closeBody func() error
+	timeout   time.Duration
+	timer     *time.Timer
 }
 
 func newIdleReader(body io.ReadCloser, timeout time.Duration) *idleReader {
-	r := &idleReader{body: body, timeout: timeout}
-	r.timer = time.AfterFunc(timeout, func() { _ = body.Close() }) // 关闭失败也没有别的办法让 Read 返回，错误由 Read 交出
+	r := &idleReader{body: body, timeout: timeout, closeBody: sync.OnceValue(body.Close)}
+	r.timer = time.AfterFunc(timeout, func() { _ = r.closeBody() }) // 关闭失败也没有别的办法让 Read 返回，错误由 Read 交出
 	r.timer.Stop()
 	return r
 }
@@ -60,5 +62,5 @@ func (r *idleReader) Read(p []byte) (int, error) {
 
 func (r *idleReader) Close() error {
 	r.timer.Stop()
-	return r.body.Close()
+	return r.closeBody()
 }

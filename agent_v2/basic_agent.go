@@ -543,6 +543,7 @@ func (a *BasicAgent) Resume(ctx context.Context, sessionID string, opts ...Resum
 		runOpts = append(runOpts, compose_v2.WithEmitCpEvent(true))
 	}
 
+	ctx, runOpts = withToolRestore(ctx, runOpts)
 	// 这次续跑取走的插话记一本账，续不了时还回收件箱（见 Inbox「取走之后」）
 	ctx, ledger := withInterjectionLedger(ctx)
 	runErr := compose_v2.Run(ctx, g, cm, append(runOpts, slotClaimOpt(ctx))...)
@@ -699,6 +700,7 @@ func (a *BasicAgent) runGraph(ctx context.Context, runCfg *runConfig, session *R
 		runOpts = append(runOpts, compose_v2.WithFreshRun())
 	}
 	// 这次 Run 取走的插话记一本账，续不了时（没配存档、终局失败）还回收件箱（见 Inbox「取走之后」）
+	ctx, runOpts = withToolRestore(ctx, runOpts)
 	ctx, ledger := withInterjectionLedger(ctx)
 	runErr := compose_v2.Run(ctx, g, cm, append(runOpts, slotClaimOpt(ctx))...)
 	settleInterjections(ctx, ledger, cper, runErr)
@@ -952,11 +954,8 @@ func (a *BasicAgent) buildInitialMessages(ctx context.Context, session *RunSessi
 	if a.config.HistoryCompactor == nil && a.config.MaxHistoryPairs > 0 {
 		need = a.config.MaxHistoryPairs * 2
 	}
-	prior, fromHistory := historyPrior(ctx, a.historyCfgFor(ctx), historyOwner(ctx, a.config.Name), mode, need)
+	prior, fromHistory := coverage.historyPrior(ctx, a.historyCfgFor(ctx), historyOwner(ctx, a.config.Name), mode, need)
 	w := historyWriterFrom(ctx)
-	if coverage != nil && w != nil && w.sawUncommittedHistory.Load() {
-		coverage.valid = false
-	}
 	if !fromHistory {
 		if coverage != nil {
 			coverage.valid = false
@@ -1073,8 +1072,12 @@ func truncatePriorPreservingMarkers(prior []*schema.Message, limit int) []*schem
 	if len(prior) <= limit {
 		return prior
 	}
+	return truncatePairedPrior(prior, limit, pairToolResults(prior))
+}
+
+func truncatePairedPrior(prior []*schema.Message, limit int, pairs []historyToolPair) []*schema.Message {
 	links := make([][]int, len(prior))
-	for _, p := range pairToolResults(prior) {
+	for _, p := range pairs {
 		if p.result != nil {
 			links[p.declaredAt] = append(links[p.declaredAt], p.resultAt)
 			links[p.resultAt] = append(links[p.resultAt], p.declaredAt)
@@ -1321,6 +1324,8 @@ func splitToolResultBlocks(m *schema.Message) []*schema.Message {
 			cp.ContentBlocks = []*schema.ContentBlock{cb}
 			cp.Content = cb.Toolresult.Content
 			cp.Annotations = maps.Clone(m.Annotations)
+			// 消息级实例只属于第一块，后续块没有独立实例，仍按旧记录规则配对。
+			delete(cp.Annotations, ToolCallInstanceIDExtraKey)
 			if m.ID != "" {
 				cp.ID = m.ID + "/" + cb.Toolresult.ToolCallId
 			}
@@ -1336,7 +1341,7 @@ type historyToolCallKey struct {
 	id    string
 }
 
-// historyToolKey 用存档时写入的任务章和流归属隔开复用的 ID。无任务章的前文、事件和旧记录仍按 ID 配对。
+// historyToolKey 用存档时写入的任务章和流归属隔开复用的 ID。实例另由 pairToolResults 核对。
 func historyToolKey(m *schema.Message, id string) historyToolCallKey {
 	key := historyToolCallKey{id: id}
 	if key.task, _ = m.Annotations[HistoryTaskAnnotation].(string); key.task != "" {
@@ -1347,13 +1352,14 @@ func historyToolKey(m *schema.Message, id string) historyToolCallKey {
 
 type historyToolPair struct {
 	call       schema.ToolCall
+	instance   string
 	declaredAt int
 	resultAt   int
 	resultPart int
 	result     *schema.Message
 }
 
-// pairToolResults 按声明顺序返回 tool_call 及其结果。每个身份键下，结果由还未配对的最早声明认领。
+// pairToolResults 按声明顺序返回 tool_call 及其结果。先匹配同一实例，再按出现顺序处理缺少实例的旧记录。
 //
 // **判据是「结果排在声明之后」，不要求紧跟**。这一条是刻意的，别改严：会话历史是
 // append-only 的，补出来的合成结果只能追加到流末尾、跟它的声明之间可能隔着任意多条
@@ -1366,42 +1372,94 @@ type historyToolPair struct {
 // 一条结果只有在**已经有一个还没配上结果的声明排在它前面**时才算数：排在所有声明
 // 前面的是错位（不是应答），声明数用完之后多出来的也不算。
 //
-// ⚠️ **全仓已有 6 份独立的配对实现**（重建、截断守卫、切点调整、三层压缩各一）。
-// 这是给视图重建、历史截断和放弃收尾共用的那一份。两套规则一旦
-// 分叉，视图层会自愈（重建时多余的被丢），而历史层不会（append-only 删不掉）。
+// 视图重建、历史截断、压缩和放弃收尾必须共用这一份配对。视图层多余的结果可丢弃，
+// 历史层一旦补写便无法撤回。
 //
 // 一条 tool 消息带多个结果块（业务照 Anthropic 的样子合并了结果）时逐块配对，配上的是拆开之后的单块消息（见
 // splitToolResultBlocks）——只认第一块的话其余的调用被判成没有结果、多补一条占位，发出去同一个调用两条结果。
 func pairToolResults(msgs []*schema.Message) []historyToolPair {
+	type instanceKey struct {
+		historyToolCallKey
+		instance string
+	}
+	type unmatchedResult struct {
+		key      instanceKey
+		at, part int
+		piece    *schema.Message
+	}
 	var pairs []historyToolPair
-	waiting := make(map[historyToolCallKey][]int)
+	var unmatched []unmatchedResult
+	waiting := make(map[instanceKey][]int)
 	for i, m := range msgs {
 		if m == nil {
 			continue
 		}
 		if m.Role == schema.RoleTool {
 			for part, piece := range splitToolResultBlocks(m) {
-				key := historyToolKey(piece, schema.GetToolResultID(piece))
-				if queue := waiting[key]; len(queue) > 0 {
-					pairs[queue[0]].result = piece
-					pairs[queue[0]].resultAt = i
-					pairs[queue[0]].resultPart = part
+				instance, _ := piece.Annotations[ToolCallInstanceIDExtraKey].(string)
+				key := instanceKey{historyToolKey(piece, schema.GetToolResultID(piece)), instance}
+				queue, known := waiting[key]
+				if !known {
+					unmatched = append(unmatched, unmatchedResult{key, i, part, piece})
+					continue
+				}
+				if len(queue) != 0 {
+					p := &pairs[queue[0]]
+					p.result, p.resultAt, p.resultPart = piece, i, part
 					waiting[key] = queue[1:]
 				}
 			}
 			continue
 		}
-		for _, tc := range schema.GetToolCalls(m) {
-			key := historyToolKey(m, tc.ID)
-			waiting[key] = append(waiting[key], len(pairs))
-			pairs = append(pairs, historyToolPair{call: tc, declaredAt: i})
+		batch := historyToolBatch(m)
+		for j, tc := range schema.GetToolCalls(m) {
+			instance := batch.callInstanceID(j)
+			if instance != "" {
+				key := instanceKey{historyToolKey(m, tc.ID), instance}
+				waiting[key] = append(waiting[key], len(pairs))
+			}
+			pairs = append(pairs, historyToolPair{call: tc, instance: instance, declaredAt: i})
 		}
+	}
+	if len(unmatched) == 0 {
+		return pairs
+	}
+	// 未标实例的结果（包括当前轮的 channel 消息）不能抢走后面已有精确回执的声明。
+	// 有实例的结果只能回落到未标实例的声明，两个明确不同的实例永不互配。
+	all, legacy := make(map[historyToolCallKey][]int), make(map[historyToolCallKey][]int)
+	for i, p := range pairs {
+		if p.result != nil {
+			continue
+		}
+		key := historyToolKey(msgs[p.declaredAt], p.call.ID)
+		all[key] = append(all[key], i)
+		if p.instance == "" {
+			legacy[key] = append(legacy[key], i)
+		}
+	}
+	for _, r := range unmatched {
+		candidates := all
+		if r.key.instance != "" {
+			candidates = legacy
+		}
+		key := r.key.historyToolCallKey
+		queue := candidates[key]
+		for len(queue) > 0 && pairs[queue[0]].result != nil {
+			queue = queue[1:]
+		}
+		if len(queue) > 0 && pairs[queue[0]].declaredAt < r.at {
+			p := &pairs[queue[0]]
+			p.result, p.resultAt, p.resultPart = r.piece, r.at, r.part
+			queue = queue[1:]
+		}
+		candidates[key] = queue
 	}
 	return pairs
 }
 
 type unansweredHistoryCall struct {
 	ID          string
+	instance    string
 	declaration *schema.Message
 }
 
@@ -1436,7 +1494,7 @@ func danglingToolCalls(msgs []*schema.Message) []unansweredHistoryCall {
 	var out []unansweredHistoryCall
 	for _, p := range pairToolResults(msgs) {
 		if p.result == nil {
-			out = append(out, unansweredHistoryCall{ID: p.call.ID, declaration: msgs[p.declaredAt]})
+			out = append(out, unansweredHistoryCall{ID: p.call.ID, instance: p.instance, declaration: msgs[p.declaredAt]})
 		}
 	}
 	return out
@@ -1482,18 +1540,7 @@ func danglingToolCalls(msgs []*schema.Message) []unansweredHistoryCall {
 // prompt-too-long，第 3 层 ReactiveCompact 的 retry 根本不进入，且历史只增不减、下一轮切点
 // 更靠后 → 会话永久卡死。所以修在这个"msgs 最终汇合处"——无论上游怎么打散，出口保证合法。
 func dropDanglingToolCalls(msgs []*schema.Message) []*schema.Message {
-	// 一遍扫描建索引，一遍重建——**不做「两个 map 各判各的」**，那样两边对「谁被应答了」
-	// 的多重性理解会分歧（同 id 复用、同 id 被两条 assistant 声明时各自给出不同答案）。
-	//
-	// 每个任务、流里的 tool_call ID 对应按出现顺序排列的结果队列。
-	//
-	// **为什么是队列不是单条**：id 会跨轮复用——业务 stub 和固定 id 的 mock 天然如此，
-	// 真实模型也不保证换。只记第一条的话，第二轮的声明认领不到自己的结果，于是那条
-	// assistant「一个真结果都没有」，它那条真结果被当成无人认领的影子丢掉，整轮退化成
-	// 一句「没有结果」的文本记录——静默、合法、无报错。
-	//
-	// 顺序敏感：一条结果只有在**已经有一个还没配上结果的声明排在它前面**时才算数。
-	// 排在所有声明前面的是错位（不是应答），声明数用完之后多出来的也不算。
+	// 先统一按实例和声明位置配对，再按声明顺序重建，避免与历史补写对复用 ID 作出不同判定。
 	pairs := pairToolResults(msgs)
 
 	out := make([]*schema.Message, 0, len(msgs))
@@ -1533,11 +1580,7 @@ func dropDanglingToolCalls(msgs []*schema.Message) []*schema.Message {
 				continue
 			}
 			// 这个 id 的结果用完了（或压根没有）→ 补占位，保证这一块自洽
-			placeholder := schema.ToolResultMessage(p.call.ID, unfinishedToolResultText)
-			key := historyToolKey(m, p.call.ID)
-			if key.task != "" {
-				placeholder.Annotations = map[string]any{HistoryTaskAnnotation: key.task, HistoryAgentAnnotation: key.agent}
-			}
+			placeholder := historyMissingResult(m, p.call.ID, p.instance, unfinishedToolResultText)
 			block = append(block, placeholder)
 		}
 		pairs = pairs[len(tcs):]
@@ -2323,6 +2366,12 @@ func (a *BasicAgent) buildComposeGraph(ctx context.Context, grants memberGrants)
 	}
 	// 同一次执行的预匹配、模型工具表和实际派发使用同一份目录版本。
 	cfg := a.config
+	if cfg.Toolkit != nil {
+		// 在同一次读锁下取得有序实例集合。后续框架工具、筛选和模型绑定都从此集合派生。
+		view := tool.NewToolkit()
+		view.RegisterAll(cfg.Toolkit.List()...)
+		cfg.Toolkit = view
+	}
 	var checkpointRevision string
 	if cfg.Skill != nil {
 		if box, ok := cfg.Skill.SkillBox.(*skill.DefaultSkillBox); ok {
@@ -2339,7 +2388,7 @@ func (a *BasicAgent) buildComposeGraph(ctx context.Context, grants memberGrants)
 	}
 	checkpointRevision += conversationRevision
 	dispatchToolkit := a.composeDispatchToolkit(cfg, grants, backgroundScopeFrom(ctx) != nil, conversationTools)
-	modelFn := a.makeModelFn(cfg, grants, conversationTools)
+	modelFn := a.makeModelFn(cfg, grants, conversationTools, dispatchToolkit)
 	toolsFn := a.makeToolsFn(cfg, grants, dispatchToolkit)
 	bld := NewBasicAgentBuilder(modelFn, toolsFn).
 		WithName(a.config.Name).
@@ -2780,7 +2829,7 @@ func isFinalRound(ctx context.Context) bool {
 //
 // ReactiveCompact 循环最多 MaxAttempts 次，每次 compact 后重试，仍 prompt-too-long
 // 继续 compact 直到成功 / attempts 耗尽。
-func (a *BasicAgent) makeModelFn(cfg Config, grants memberGrants, conversationTools []tool.Tool) BasicAgentModelFn {
+func (a *BasicAgent) makeModelFn(cfg Config, grants memberGrants, conversationTools []tool.Tool, dispatchToolkit *tool.Toolkit) BasicAgentModelFn {
 	// 业务自带同名工具 warn 在构造期一次而非每轮——
 	// 避免 modelFn 每轮 LLM 调用都打同样 warn → N 轮会话产生 N 条噪声
 	if cfg.Skill != nil && cfg.Skill.SkillBox != nil &&
@@ -2789,6 +2838,7 @@ func (a *BasicAgent) makeModelFn(cfg Config, grants memberGrants, conversationTo
 		slog.Warn("framework activate_skill tool overrides user-registered tool with same name",
 			"agent", cfg.Name, "mode", "toolCall")
 	}
+	catalog := lazyToolCatalog(dispatchToolkit)
 	return func(ctx context.Context, preamble, msgs []*schema.Message) (*schema.Message, error) {
 		// AGENTS.md harness 指令层——本轮加载一次（transient：每次 model 调用时在 callLLM 内
 		// prepend 进 in，不进 msgs / 压缩路径）。空串则不注入。
@@ -2973,6 +3023,9 @@ func (a *BasicAgent) makeModelFn(cfg Config, grants memberGrants, conversationTo
 
 		finalRound := isFinalRound(ctx)
 		toolsBound := false
+		if sink := toolBindingSink(ctx); sink != nil {
+			sink.catalog = catalog
+		}
 		if toolkit != nil {
 			tools := toolkit.ToolInfos()
 			// 这一轮有没有裁剪（ToolFilter 返回了名单、或软降落）：有的话交给模型的那些就是 tools 节点只执行的那些（见 toolBinding）
@@ -3391,6 +3444,13 @@ func (a *BasicAgent) makeToolsFn(cfg Config, grants memberGrants, dispatchToolki
 			}
 		}
 
+		eligible := func(name string) bool {
+			return (!finalRound || isFrameworkFinalOutput(dispatchToolkit, name)) &&
+				(!dispatchDeferred[name] || revealedAtEntry[name]) && toolBindingFrom(ctx).allows(name)
+		}
+		if err := validateToolContracts(ctx, dispatchToolkit, toolCalls, records, eligible, len(cfg.ToolMiddlewares) > 0); err != nil {
+			return nil, err
+		}
 		runOne := func(callCtx context.Context, tc schema.ToolCall, idx int, record *toolCallRecord, save func() bool) (oc outcome) {
 			if hit := record.Result; hit != nil && hit.ToolMsg != nil {
 				msg := hit.ToolMsg
@@ -3442,19 +3502,12 @@ func (a *BasicAgent) makeToolsFn(cfg Config, grants memberGrants, dispatchToolki
 			minted := isFrameworkMintedIn(dispatchToolkit, tc.Function.Name)
 			args := map[string]any{}
 			if tc.Function.Arguments != "" {
-				// review-v6 M-09 fix: JSON 解析失败不能 silent 吞 — 返 tool_result 含
-				// 错误反馈让 LLM 看到 + 重试 (LLM emit 坏 JSON 罕见但真触发时 tool 拿空
-				// args 静默执行错误 input).
-				if jerr := json.Unmarshal([]byte(tc.Function.Arguments), &args); jerr != nil {
-					// finding 3: 框架级拒绝也是**失败的 tool call**（工具压根没跑起来）→
-					// 同样标记让 observability 把工具 span 记成失败。对比 approval 的 tool_denied
-					// **不标**——那是用户的主动决定、不是错误，计进错误率会污染告警。
-					msg := fmt.Sprintf("tool_call.Arguments JSON 解析失败: %v", jerr)
-					return outcome{toolMsg: failedToolResult(tc.ID, "invalid_arguments", msg)}
+				parsed, err := tc.Function.ParseArguments()
+				if err != nil {
+					return outcome{toolMsg: failedToolResult(tc.ID, "invalid_arguments",
+						fmt.Sprintf("tool_call.Arguments JSON 解析失败: %v", err))}
 				}
-				if args == nil {
-					return outcome{toolMsg: failedToolResult(tc.ID, "invalid_arguments", "工具参数应为 JSON 对象，收到 null")}
-				}
+				args = parsed
 			}
 			// fail-closed：LLM 调了未揭示的 deferred 工具（不在它的 bind list 却硬调=幻觉）→
 			// 拒执行、返反馈让它先 tool_search 解锁。判的是派发侧那份延迟名单（见上面 dispatchDeferred）——
@@ -3516,7 +3569,7 @@ func (a *BasicAgent) makeToolsFn(cfg Config, grants memberGrants, dispatchToolki
 				skillName, actionName := skillActionNames(args)
 				approvalScope = identityString(skillName, actionName)
 			}
-			if ar := checkToolApproval(callCtx, &cfg, tc, args, approvalScope, minted && approvalScope == "", readOnly); ar.err != nil {
+			if ar := checkToolApproval(callCtx, &cfg, tc, args, approvalScope, record.Contract, minted && approvalScope == "", readOnly); ar.err != nil {
 				return outcome{err: ar.err}
 			} else if !ar.proceed {
 				return outcome{toolMsg: ar.denyMsg}
@@ -3537,6 +3590,7 @@ func (a *BasicAgent) makeToolsFn(cfg Config, grants memberGrants, dispatchToolki
 			// 拿回它、工具不再执行。后台执行不记：后台任务的生命周期不跟这次节点执行走，结果另有自己的去处。拿回的那次
 			// 当时超过了工具期限（迟到的成功）时 recalledTimeout 置真，下面照样按超时收尾。
 			recalledTimeout := false
+			replayEndpoint := record.endpoint
 			invokeWith := func(record bool) func(c, guard context.Context) (*tool.Result, error) {
 				return func(c, guard context.Context) (*tool.Result, error) {
 					callTool := ToolEndpoint(func(ctx context.Context, name string, a map[string]any) (*tool.Result, error) {
@@ -3545,14 +3599,6 @@ func (a *BasicAgent) makeToolsFn(cfg Config, grants memberGrants, dispatchToolki
 						}
 						if !record && compose_v2.GetOwner(ctx) != compose_v2.GetOwner(c) {
 							return tool.Failure(tool.ErrCodeInvalidArguments, "可后台调用须沿用当前调用的主体"), nil
-						}
-						if name != tc.Function.Name {
-							if !record {
-								return tool.Failure(tool.ErrCodeInvalidArguments, "可后台调用须沿用通过审批和后台准入的工具名"), nil
-							}
-							if _, rewritten := dispatchToolkit.Get(name).(*conversationTool); conversation || rewritten {
-								return tool.Failure(tool.ErrCodeInvalidArguments, "会话工具须以通过审批的名称执行"), nil
-							}
 						}
 						return dispatchToolkit.Call(ctx, name, a)
 					})
@@ -3563,16 +3609,22 @@ func (a *BasicAgent) makeToolsFn(cfg Config, grants memberGrants, dispatchToolki
 					// 交过来的是存下来的 ctx 时，工具体照样在这次调用的位置上跑。曾经原样交给工具体：中间件为了
 					// 挂 span 沿用第一次存下的 ctx，工具里的提问每次续跑都换一个 ID、永远答不完（实测）。
 					mwCtx, adopt := compose_v2.EnterHook(c)
+					// next 的端点记录和工具体沿用调用原位置。中间件独立计数，重放跳过工具体
+					// 也不改变结果确认的提问或子调用身份。adopt 只将业务值带回原位置。
+					mwCtx = compose_v2.EnterToolPhase(mwCtx, phaseOf("tool_middleware"))
 					if record && !liveRead {
-						callTool = recordedEndpoint(callTool,
+						callTool = recordedEndpoint(callTool, replayEndpoint,
 							func() bool { return toolDeadlineExceeded(guard, c, cfg.ToolTimeout, nil) },
 							func() { recalledTimeout = true })
 					}
 					adopting := ToolEndpoint(func(ctx context.Context, name string, a map[string]any) (*tool.Result, error) {
+						if name != tc.Function.Name {
+							return tool.Failure(tool.ErrCodeInvalidArguments, "工具中间件须沿用通过审批的工具名，改名请使用 OnToolStart"), nil
+						}
 						return callTool(adopt(ctx), name, a)
 					})
 					guarded, check := guardControlFlow(guard, adopting)
-					return check(chainToolMiddlewares(cfg.ToolMiddlewares, guarded)(mwCtx, tc.Function.Name, args))
+					return tool.NormalizeResult(check(chainToolMiddlewares(cfg.ToolMiddlewares, guarded)(mwCtx, tc.Function.Name, args)))
 				}
 			}
 			var res *tool.Result
@@ -3580,7 +3632,7 @@ func (a *BasicAgent) makeToolsFn(cfg Config, grants memberGrants, dispatchToolki
 			ran := false
 			// **可后台的调用**（见 background_task.go）：在后台 goroutine 里跑，YieldAfter 之内返回就跟同步执行一样往下走；
 			// 到点了还没返回就转入后台，这次的 tool_result 换成任务 id。
-			if sc := backgroundScopeFrom(callCtx); !conversation && backgroundEligible(sc, minted, target) {
+			if sc := backgroundScopeFrom(callCtx); replayEndpoint == nil && !conversation && backgroundEligible(sc, minted, target) {
 				renderCfg := cfg
 				if sc.invocation != "" && cfg.ToolResultSpill != nil {
 					// 普通转存按会话授权，嵌套后台结果只能交给发起它的子调用。
@@ -3786,10 +3838,9 @@ func (a *BasicAgent) makeToolsFn(cfg Config, grants memberGrants, dispatchToolki
 			if _, ok := target.(*toolSearchTool); ok {
 				search = turn.recorded(idx)
 			}
-			_, conversation := target.(*conversationTool)
 			minted := isFrameworkMintedIn(dispatchToolkit, tc.Function.Name)
-			if oc.err == nil && oc.toolMsg != nil && !oc.replayed && !(conversation && tool.IsReadOnly(target)) &&
-				(referenceRead || search != nil || shouldMemoize(minted, oc.signals)) {
+			if oc.err == nil && oc.toolMsg != nil && !oc.replayed &&
+				(referenceRead || search != nil || replayableToolResult(target, oc.toolMsg, minted, oc.signals)) {
 				record.Result = &toolMemoEntry{ToolMsg: oc.toolMsg, BodyMsg: oc.bodyMsg, Signals: oc.signals, Search: search}
 				if save() && !minted && len(cfg.ToolMiddlewares) > 0 {
 					// 工具账已接管重放。清除中间件端点的原值，免得被裁剪的附件随存档保留第二份。

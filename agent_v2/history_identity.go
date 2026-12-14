@@ -35,13 +35,39 @@ func HistoryToolReferences(msg *schema.Message) []HistoryToolReference {
 	if len(calls) == 0 {
 		return nil
 	}
-	batchID, _ := msg.Annotations[toolCallBatchIDAnnotation].(string)
-	batch := toolBatch{batchID: batchID}
+	batch := historyToolBatch(msg)
 	out := make([]HistoryToolReference, len(calls))
 	for i, call := range calls {
 		out[i] = HistoryToolReference{CallID: call.ID, InstanceID: batch.callInstanceID(i)}
 	}
 	return out
+}
+
+func historyToolBatch(msg *schema.Message) *toolBatch {
+	id, _ := msg.Annotations[toolCallBatchIDAnnotation].(string)
+	if id == "" {
+		return nil
+	}
+	return &toolBatch{batchID: id}
+}
+
+// historyMissingResult 只继承原声明的身份和归属。补写与送模占位都不能把未提交的尝试变成公开结果。
+func historyMissingResult(declaration *schema.Message, id, instance, body string) *schema.Message {
+	result := schema.ToolResultMessage(id, body)
+	attrs := make(map[string]any)
+	for _, k := range []string{HistoryTaskAnnotation, HistoryAgentAnnotation, HistoryAgentDisplayAnnotation,
+		historyScopeAnnotation, historyOriginAnnotation, hostedHistoryTaskAnnotation} {
+		if v, ok := declaration.Annotations[k]; ok {
+			attrs[k] = v
+		}
+	}
+	if instance != "" {
+		attrs[ToolCallInstanceIDExtraKey] = instance
+	}
+	if len(attrs) > 0 {
+		result.Annotations = attrs
+	}
+	return result
 }
 
 // HistoryTurnAt 根据历史中的一个消息位置找到该轮最早的记录和用户输入。

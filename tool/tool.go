@@ -10,10 +10,12 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	"crew-go/internal/snapshot"
 	"crew-go/schema"
 )
 
-// Tool 是可由代理调用的可调用工具。
+// Tool 是可由代理调用的工具。BasicAgent 从模型参数解码出的数字是 json.Number，
+// 直接调用 Call 时参数类型由调用方提供。注册后须保持名称、描述与 schema 稳定。
 //
 // **并发协议（reentrant 约定 — ISSUE-81）**：`Call` 必须 reentrant 安全——
 // agent_v2/compose_v2 框架内 BasicAgent 同 LLM 轮 emit 多 tool_call (N>=2) 时
@@ -261,12 +263,41 @@ func Failure(code, message string) *Result {
 	return &Result{Success: false, Error: &Error{Code: code, Message: message}}
 }
 
+// NormalizeResult 在调用或中间件返回后统一判定完整结果。执行错误保留原错误链，
+// 无回执时向模型报告未确认，避免把可能已经执行的操作当作可自动重试的错误。
+// 显式成功允许空正文，失败以 Error 为准，绝不原地改写工具持有的对象。
+func NormalizeResult(r *Result, err error) (*Result, error) {
+	if err != nil {
+		return r, err
+	}
+	if r == nil {
+		return Failure(ErrCodeInternal, "工具没有返回结果，执行状态未确认，请核对原操作后再决定是否重试"), nil
+	}
+	if r.Error != nil && r.Success {
+		copy := *r
+		copy.Success = false
+		return &copy, nil
+	}
+	if !r.Success && r.Error == nil {
+		message := "工具报告失败，但未提供错误信息"
+		if r.Output != nil {
+			if detail := OutputText(r.Output); detail != "" {
+				message = detail
+			}
+		}
+		copy := *r
+		copy.Error = &Error{Code: ErrCodeInternal, Message: message}
+		return &copy, nil
+	}
+	return r, nil
+}
+
 // ToolInfo 从工具提取 schema.ToolInfo（用于传递给 LLM）。
 func ToolInfo(t Tool) *schema.ToolInfo {
 	return &schema.ToolInfo{
 		Name:   t.Name(),
 		Desc:   t.Description(),
-		Params: t.InputSchema(),
+		Params: snapshot.Data(t.InputSchema()),
 	}
 }
 
@@ -338,7 +369,7 @@ func (tk *Toolkit) ToolInfos() []*schema.ToolInfo {
 	return infos
 }
 
-// Call 按名称调用工具。
+// Call 按名称调用工具，按 [NormalizeResult] 区分业务结果和执行错误。
 func (tk *Toolkit) Call(ctx context.Context, name string, arguments map[string]any) (*Result, error) {
 	t := tk.Get(name)
 	if t == nil {
@@ -347,7 +378,7 @@ func (tk *Toolkit) Call(ctx context.Context, name string, arguments map[string]a
 			Error:   &Error{Code: ErrCodeNotFound, Message: fmt.Sprintf("工具 %q 未找到", name)},
 		}, nil
 	}
-	return t.Call(ctx, arguments)
+	return NormalizeResult(t.Call(ctx, arguments))
 }
 
 // StreamCall 按名称以流式方式调用工具。
@@ -371,6 +402,10 @@ func (tk *Toolkit) StreamCall(ctx context.Context, name string, arguments map[st
 	}
 	if result == nil {
 		return nil, fmt.Errorf("toolkit: tool %q returned a nil result", name)
+	}
+	result, err = NormalizeResult(result, nil)
+	if err != nil {
+		return nil, err
 	}
 	return schema.NewSingleChunkReader(result), nil
 }
@@ -404,7 +439,7 @@ func NewFuncTool(name, description string, inputSchema map[string]any, fn func(c
 	t := &FuncTool{
 		name:        name,
 		description: description,
-		inputSchema: inputSchema,
+		inputSchema: snapshot.Data(inputSchema),
 		fn:          fn,
 	}
 	for _, o := range opts {
@@ -417,7 +452,7 @@ func NewFuncTool(name, description string, inputSchema map[string]any, fn func(c
 
 func (t *FuncTool) Name() string                { return t.name }
 func (t *FuncTool) Description() string         { return t.description }
-func (t *FuncTool) InputSchema() map[string]any { return t.inputSchema }
+func (t *FuncTool) InputSchema() map[string]any { return snapshot.Data(t.inputSchema) }
 
 // ReadOnly 实现 [ReadOnlyDeclarer]：构造时给了 [WithReadOnly] 才返回 true。
 func (t *FuncTool) ReadOnly() bool { return t.readOnly }

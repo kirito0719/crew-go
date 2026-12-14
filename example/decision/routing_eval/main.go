@@ -214,6 +214,11 @@ func run(opt options) error {
 		return fmt.Errorf("create output dir: %w", err)
 	}
 
+	// 先查固定文件名，避免评测完成后才发现报告无法发布。
+	path := filepath.Join(opt.outDir, "report.md")
+	if _, err := artifactMode(path, opt.casePath, opt.scenarioPath); err != nil {
+		return err
+	}
 	runs := make([]runResult, 0, len(jobs))
 	for _, jb := range jobs {
 		res, err := runJob(ctx, jb, cases, opt)
@@ -227,13 +232,12 @@ func run(opt options) error {
 	if err != nil {
 		return err
 	}
-	if err := writeAtomic(filepath.Join(opt.outDir, trialFilename(rows)), rows); err != nil {
+	if err := writeAtomic(filepath.Join(opt.outDir, trialFilename(rows)), rows, opt.casePath, opt.scenarioPath); err != nil {
 		return err
 	}
 	report := common + renderReport(cases, runs, rl, opt.review, reportPreface(jobs, opt), thresholds)
 	fmt.Println(report)
-	path := filepath.Join(opt.outDir, "report.md")
-	if err := writeAtomic(path, []byte(report)); err != nil {
+	if err := writeAtomic(path, []byte(report), opt.casePath, opt.scenarioPath); err != nil {
 		return fmt.Errorf("write report: %w", err)
 	}
 	fmt.Fprintln(os.Stderr, "report written to", path)
@@ -479,7 +483,7 @@ func runJob(ctx context.Context, jb job, cases []evalCase, opt options) (runResu
 	// 仅发布本次执行的预测。并发回放命中的旧记录无需再次写回。
 	for _, c := range todo {
 		if rec, ok := current[c.ID]; ok {
-			if err := savePrediction(opt.outDir, jb, rec); err != nil {
+			if err := savePrediction(opt.outDir, jb, rec, opt.casePath, opt.scenarioPath); err != nil {
 				return runResult{}, err
 			}
 		}

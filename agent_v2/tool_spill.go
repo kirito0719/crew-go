@@ -35,6 +35,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"regexp"
@@ -45,6 +46,7 @@ import (
 	"unicode/utf8"
 
 	"crew-go/compose_v2"
+	"crew-go/internal/jsonnum"
 	"crew-go/schema"
 	"crew-go/store"
 	"crew-go/tool"
@@ -435,9 +437,13 @@ func foldLines(s string, width int) []string {
 	return out
 }
 
-// intArg 取一个整数参数（JSON 解出来是 float64；模型偶尔把数字写成字符串，也认）；没给或类型不对时返回 def。
+// intArg 取一个整数参数（模型参数用 json.Number；模型偶尔把数字写成字符串，也认）；没给或类型不对时返回 def。
 func intArg(args map[string]any, key string, def int) int {
 	switch v := args[key].(type) {
+	case json.Number:
+		if n, ok := jsonnum.Int(v); ok {
+			return n
+		}
 	case float64:
 		return int(v)
 	case int:

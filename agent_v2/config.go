@@ -433,7 +433,8 @@ func WithToolkit(tk *tool.Toolkit) Option {
 //	    return next(ctx, name, args)
 //	}
 //
-// **工具在一个 tool_call 里只执行一次**：同步执行的工具成功返回之后，结果记在这个 tool_call 里。中间件在 next 之后
+// next 必须沿用本次工具名。名称和需要审批的参数在 OnToolStart 改写。已落档的结果解码失败会报错，避免重做写操作。
+// 同步执行的工具成功返回之后，结果记在这个 tool_call 里。中间件在 next 之后
 // 挂起（问人确认结果）、或在 next 之后返回 error，续跑 / 重试时 next 交回记下的那一份、工具不再执行——跟这次传给
 // next 的参数无关。交回的 Output：类型用 `compose_v2.RegisterValueType` 注册过的是原类型；字符串原样；别的是交给
 // 模型的那段文本（`%v`），类型变成 string——模型看到的跟没停过时一样，中间件要做类型断言就注册那个类型。超过

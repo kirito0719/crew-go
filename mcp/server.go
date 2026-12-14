@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"crew-go/internal/panicerr"
+	"crew-go/internal/snapshot"
 	"crew-go/tool"
 )
 
@@ -670,29 +671,5 @@ func cloneSpecs(specs []ToolSpec) []ToolSpec {
 }
 
 func cloneMap(m map[string]any) map[string]any {
-	if m == nil {
-		return nil
-	}
-	out := make(map[string]any, len(m))
-	for k, v := range m {
-		out[k] = cloneValue(v)
-	}
-	return out
-}
-
-func cloneValue(v any) any {
-	switch x := v.(type) {
-	case map[string]any:
-		return cloneMap(x)
-	case []any:
-		out := make([]any, len(x))
-		for i, e := range x {
-			out[i] = cloneValue(e)
-		}
-		return out
-	case []string:
-		return append([]string(nil), x...)
-	default:
-		return v
-	}
+	return snapshot.Data(m)
 }

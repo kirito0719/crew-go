@@ -59,3 +59,9 @@
 ### 2026-11-24 共享目录的授权和配额
 
 本地 ADK 快照在返回 MCP 缓存目录前重新应用本次上下文的工具筛选。crew-go 的 Handoff 授予决定可转交目标，成员的 `WithToolFilter` 决定当轮能发现和调用的业务工具，审批按成员归属记录。两个同名成员共用 MCP Hub 的回归覆盖了互斥候选、共享工具、常准后另一成员仍独立请批，以及显式信任只读提示后的行为。[ADK MCP 工具集](https://github.com/google/adk-python/blob/2b90353cd2f1ee0a8a52262a7843333b6f7d2c8d/src/google/adk/tools/mcp_tool/mcp_toolset.py) · [共享目录回归](../../../agent_v2/tool_search_member_policy_test.go)
+
+## 2026-12-14 工具目录、审批和重放
+
+沿用按轮次保存实际可见集合的决定。`BasicAgent` 对同一次调用入口下的模型和派发使用同一批工具实例。工具声明核对放在整批派发之前，避免一个兄弟已经写入、另一个才报告换版。新一轮仍可重新筛选。原工具没有返回回执时，审批和工具执行继续使用原始身份。已经有端点回执时，中间件只完成后处理。
+
+对照见[换版与恢复](../../../agent_v2/tool_binding_snapshot_test.go)、[跨阶段提问](../../../agent_v2/tool_middleware_phase_test.go)和[审批重放](../../../agent_v2/approval_replay_regression_test.go)。升级处理见[存档文档](../../v2/checkpoint.md)。

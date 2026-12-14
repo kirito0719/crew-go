@@ -69,7 +69,7 @@ const (
 //   - 审批配置在两次执行之间变了（滚动发布时加上或去掉启发式、换 ApprovalMode）也一样：已经形成结论的调用
 //     沿用它，新配置只管还没形成结论的调用。
 //
-// args 是这次调用参数的一份拷贝，只供判断：就地改它不影响执行（要改参数用 OnToolStart）。
+// args 是这次调用参数的一份拷贝，数字为 json.Number，只供判断：就地改它不影响执行（要改参数用 OnToolStart）。
 //
 // 判断本身失败（模型超时、返回非法值）时返回 ApprovalDecisionAsk 交给人，别返回 Allow；panic 不形成结论（报成审批启发式
 // 自己的错，不算到工具头上），续跑时会再调一次。结论不会过期：额度用完、开关关掉，这次调用先前的 Allow 在续跑时照样作数——它是对
@@ -132,7 +132,7 @@ func NormalizeApprovalAnswer(text string) (option string, ok bool) {
 // approvedToolsKey 是 don't-ask-again 规则集在 RunSession KV 里的 key 前缀（不走 cp）。规则只在
 // 一个任务里有效，实际的 key 带上任务的身份，见 [approvalRulesKey]。
 //
-// 规则的 key 是 **`agent 实例身份 + "\x00" + 工具名 + "\x00" + 参数指纹`**，不是裸工具名。
+// 规则按 agent 实例、工具名、业务工具声明或框架工具作用域和参数指纹隔离。
 //
 // **为什么带 agent 实例身份**：工具名只在一个 agent 的工具表里唯一，别的 agent 同名的可能是另一个工具（沙箱里的
 // delete 与生产的 delete）。规则集按任务存、而嵌套调用的被调方与编排成员跟父共用一个任务——不带身份时，用户在
@@ -456,7 +456,7 @@ type approvalResult struct {
 }
 
 // checkToolApproval 在工具执行前查审批决策链。框架自身的控制工具直接放行，业务 skill action
-// 按普通工具审批。scope 可把长期规则限定在指定的 skill action 或便签写入分区。
+// 按普通工具审批。业务工具按声明隔离长期规则，框架工具可限定在指定的 skill action 或便签写入分区。
 //
 //	这次调用记下的结论 / ApprovalMode 默认 → 启发式覆盖（每次调用只形成一次，见 approvalDecisionOf）
 //	→（若 Ask）这次调用已准入过 → 本次 Resume 答案 → don't-ask-again 规则 fast-path → 首次抛中断
@@ -473,7 +473,7 @@ type approvalResult struct {
 // `approve_always` / `approve_always_tool` 的**规则集**存 RunSession KV、按任务（RunID）分
 // （不走 cp），规则只对答应它的那个 agent 实例生效（键带构造时铸的身份，见 approvedToolsKey），跨 Resume 持久需
 // caller 传 `WithResumeSession` 复用同一 session（默认 Resume 新建空 session，规则丢失会重新询问）。
-func checkToolApproval(ctx context.Context, cfg *Config, tc schema.ToolCall, args map[string]any, scope string, exempt, readOnly bool) approvalResult {
+func checkToolApproval(ctx context.Context, cfg *Config, tc schema.ToolCall, args map[string]any, scope, contract string, exempt, readOnly bool) approvalResult {
 	if exempt {
 		return approvalResult{proceed: true}
 	}
@@ -497,6 +497,11 @@ func checkToolApproval(ctx context.Context, cfg *Config, tc schema.ToolCall, arg
 	}
 
 	// decision == Ask
+	// 业务声明变化后两种长期授权都失效。框架工具用更细的 action 或写入分区。
+	ruleScope := scope
+	if ruleScope == "" {
+		ruleScope = contract
+	}
 	session := GetSession(ctx)
 	// 审批问题在自己的相位里占提问序号，不占这次工具调用的：工具自己的提问从它自己的 0 号数起，审批问不问都不挪位。
 	// 共用一个计数时，审批问不问（结论是不是 Ask）决定工具自己的问题落在第几号——这次调用在续跑之间改走审批或不再
@@ -522,12 +527,12 @@ func checkToolApproval(ctx context.Context, cfg *Config, tc schema.ToolCall, arg
 			return approvalResult{proceed: true}
 		case ApprovalOptionApproveAlways:
 			// 「这件事」——同工具同参数下次不再问，换了参数照样问
-			markToolApproved(session, cfg, tc, scope, false)
+			markToolApproved(session, cfg, tc, ruleScope, false)
 			markCallApproved(ctx)
 			return approvalResult{proceed: true}
 		case ApprovalOptionApproveAlwaysTool:
 			// 「这个工具」——它的任何调用都不再问。用户得显式选这一档才拿得到。
-			markToolApproved(session, cfg, tc, scope, true)
+			markToolApproved(session, cfg, tc, ruleScope, true)
 			markCallApproved(ctx)
 			return approvalResult{proceed: true}
 		default: // deny / 空 / 未识别 → 拒绝（保守 fail-closed）
@@ -540,7 +545,7 @@ func checkToolApproval(ctx context.Context, cfg *Config, tc schema.ToolCall, arg
 	//    caller 传 WithResumeSession 复用同一 session 对象**（默认 Resume 新建空 session，规则会丢、重新询问）。
 	//    经规则放行同样记下「这次调用已准入」：工具之后自己中断、续跑没带原 session 时规则跟着丢了，不记的话这次调用
 	//    被再问一次审批，用户答 deny 就只执行了一半（审计实测）。
-	if isToolApproved(session, cfg, tc, scope) {
+	if isToolApproved(session, cfg, tc, ruleScope) {
 		markCallApproved(ctx)
 		return approvalResult{proceed: true}
 	}

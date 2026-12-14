@@ -91,7 +91,7 @@ func (t *RemoteTool) Annotations() *ToolAnnotations { return t.annotations.clone
 
 func (t *RemoteTool) Name() string                { return t.canonical }
 func (t *RemoteTool) Description() string         { return t.description }
-func (t *RemoteTool) InputSchema() map[string]any { return t.schema }
+func (t *RemoteTool) InputSchema() map[string]any { return cloneMap(t.schema) }
 
 // SourceName 返回服务端原始工具名（用于调试/日志）。
 func (t *RemoteTool) SourceName() string { return t.sourceName }

@@ -39,7 +39,7 @@ type StreamReader[T any] struct {
 	prefetchedEnd error
 }
 
-// ErrStreamCanceled 表示消费者主动调 Close 中止了流（Recv 应返此错给生产者）。
+// ErrStreamCanceled 表示消费者主动调 Close 中止了流（Recv 返回此错给消费方）。
 var ErrStreamCanceled = errors.New("stream canceled by consumer")
 
 // NewStreamReader 创建 StreamReader 和发送函数。
@@ -76,6 +76,12 @@ func NewStreamReaderWithCancel[T any](bufSize int, cancel context.CancelFunc) (*
 		cancel: cancel,
 	}
 	send := func(item T) {
+		// 关闭之后不再排入新片段。若已阻塞在发送上，下面的 done 分支负责唤醒。
+		select {
+		case <-sr.done:
+			return
+		default:
+		}
 		select {
 		case sr.ch <- item:
 		case <-sr.done:
@@ -86,7 +92,7 @@ func NewStreamReaderWithCancel[T any](bufSize int, cancel context.CancelFunc) (*
 
 // Recv 返回下一个项。
 //
-// 返回 error 四态：
+// 返回值的含义：
 //   - nil：成功取到项，T 是有效值
 //   - io.EOF：流正常结束（生产者调 CloseSend 且无 pending err）
 //   - ErrStreamCanceled：消费者主动 Close 中止
@@ -99,8 +105,9 @@ func NewStreamReaderWithCancel[T any](bufSize int, cancel context.CancelFunc) (*
 // ctx cancel 完全无效，Recv 永久阻塞。改为强制 ctx 参数让 caller 必显式传 ctx，
 // select 加 ctx.Done 分支保证 cancel 即时生效。
 //
-// 实现优先排空 ch（避免 ch 和 done/errCh 同时就绪时 select 随机选中导致消息
-// 丢失）。ch 关闭后再检查 errCh 让"buffered chunks + 末尾 error"先消费 chunks。
+// 已交付的片段先于错误和取消。第一次 Recv 读到生产方的结论之前 Close，
+// 即使生产方已经退出或 ReadAhead 已预读到队尾，流也按消费方提前关闭结算。
+// 已通过 Recv 交付的业务错或正常 EOF 不受后续 Close 影响。
 //
 // **错误排在它之前发出的项后面**：生产方「send → SendError」时，项一定先进了 ch。可消费方
 // 若恰在两次 select 之间被抢占，醒来时 ch 与 errCh 同时就绪、select 随机选，先拿到错误就
@@ -123,11 +130,11 @@ func (sr *StreamReader[T]) Recv(ctx context.Context) (T, error) {
 	sr.prefetchedEnd = nil
 	sr.mu.Unlock()
 	if end != nil {
-		return zero, sr.observeTerminal(end)
+		return zero, sr.resolveTerminal(end, true)
 	}
 	item, err, terminal := sr.receive(ctx)
 	if terminal {
-		err = sr.observeTerminal(err)
+		err = sr.resolveTerminal(err, true)
 	}
 	return item, err
 }
@@ -141,7 +148,7 @@ func (sr *StreamReader[T]) ReadAhead(ctx context.Context, ready func(T) bool) (i
 		}
 	}
 	if sr.prefetchedEnd != nil {
-		return len(sr.prefetched), sr.prefetchedEnd
+		return len(sr.prefetched), sr.resolveTerminal(sr.prefetchedEnd, false)
 	}
 	for {
 		if err := ctx.Err(); err != nil {
@@ -150,6 +157,7 @@ func (sr *StreamReader[T]) ReadAhead(ctx context.Context, ready func(T) bool) (i
 		item, err, terminal := sr.receive(ctx)
 		if err != nil {
 			if terminal {
+				err = sr.resolveTerminal(err, false)
 				sr.prefetchedEnd = err
 			}
 			return len(sr.prefetched), err
@@ -185,7 +193,9 @@ func (sr *StreamReader[T]) receive(ctx context.Context) (T, error, bool) {
 		item, err := sr.deliverErr(err)
 		return item, err, err != nil
 	case <-sr.done:
-		return zero, ErrStreamCanceled, false
+		// 两次 select 之间可能刚好收到片段再被关闭，仍要先交出已到达的项。
+		item, err := sr.deliverErr(ErrStreamCanceled)
+		return item, err, err != nil
 	case <-ctx.Done():
 		return zero, ctx.Err(), false
 	}
@@ -241,24 +251,35 @@ func (sr *StreamReader[T]) ObserveEnd(observe func(error)) {
 	}
 }
 
-func (sr *StreamReader[T]) observeTerminal(err error) error {
+// resolveTerminal 为预读、实际读取和关闭统一判定队尾。预读不结算，只有 Recv
+// 和 Close 可以确认结果并通知观察者。回调在锁外执行，允许回调中再次关闭流。
+func (sr *StreamReader[T]) resolveTerminal(err error, commit bool) error {
 	sr.mu.Lock()
 	if sr.terminal != nil {
+		// 已读出的生产者错误只交付一次。主动关闭则始终是取消，不能因生产者
+		// 随后关闭了 ch 而把残缺的输出重新认作完整。
+		terminal := sr.terminal
+		sr.mu.Unlock()
+		if terminal == ErrStreamCanceled {
+			return terminal
+		}
+		return io.EOF
+	}
+	select {
+	case <-sr.done:
+		err = ErrStreamCanceled
+	default:
+	}
+	if !commit {
 		sr.mu.Unlock()
 		return err
 	}
-	terminal := err
-	select {
-	case <-sr.done:
-		terminal = ErrStreamCanceled
-	default:
-	}
-	sr.terminal = terminal
+	sr.terminal = err
 	observers := sr.observers
 	sr.observers = nil
 	sr.mu.Unlock()
 	for _, observe := range observers {
-		observe(terminal)
+		observe(err)
 	}
 	return err
 }
@@ -289,7 +310,7 @@ func (sr *StreamReader[T]) Close() {
 			sr.cancel()
 		}
 	})
-	sr.observeTerminal(ErrStreamCanceled)
+	sr.resolveTerminal(ErrStreamCanceled, true)
 }
 
 // Done 返回一个 channel，消费者调用 Close() 后该 channel 被关闭。

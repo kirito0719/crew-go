@@ -2,6 +2,8 @@ package schema
 
 import (
 	"encoding/json"
+	"fmt"
+	"strings"
 
 	"crew-go/modules/common"
 )
@@ -22,11 +24,23 @@ type FunctionCall struct {
 	Arguments string `json:"arguments"` // JSON 字符串
 }
 
-// ParseArguments 将 JSON 参数解码为映射。
+// ParseArguments 解码单个 JSON 对象。数字原样保留为 json.Number，
+// 包括嵌套对象和数组中的数值，避免审批和执行看到不同的订单号。
 func (fc *FunctionCall) ParseArguments() (map[string]any, error) {
+	if fc == nil {
+		return nil, fmt.Errorf("missing function call")
+	}
+	dec := json.NewDecoder(strings.NewReader(fc.Arguments))
+	dec.UseNumber()
 	var args map[string]any
-	if err := json.Unmarshal([]byte(fc.Arguments), &args); err != nil {
+	if err := dec.Decode(&args); err != nil {
 		return nil, err
+	}
+	if args == nil {
+		return nil, fmt.Errorf("工具参数应为 JSON 对象，收到 null")
+	}
+	if strings.Trim(fc.Arguments[dec.InputOffset():], " \r\n\t") != "" {
+		return nil, fmt.Errorf("unexpected data after tool arguments")
 	}
 	return args, nil
 }

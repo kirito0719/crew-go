@@ -2,11 +2,13 @@ package scenarios
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 
 	"crew-go/agent_v2"
 	"crew-go/hook"
+	"crew-go/internal/jsonnum"
 	"crew-go/model"
 	"crew-go/tool"
 )
@@ -57,8 +59,10 @@ func buildBudgetScenario(m model.ChatModel, hooks hook.Hooks, extraOpts ...agent
 		func(_ context.Context, args map[string]any) (*tool.Result, error) {
 			level, _ := args["level"].(string)
 			days := 3
-			if d, ok := args["days"].(float64); ok && d > 0 {
-				days = int(d)
+			if value, ok := args["days"].(json.Number); ok {
+				if d, ok := jsonnum.Int(value); ok && d > 0 {
+					days = d
+				}
 			}
 			switch strings.ToLower(level) {
 			case "luxury":

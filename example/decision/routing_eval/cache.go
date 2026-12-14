@@ -38,7 +38,7 @@ func readPrediction(path, id, hash string) (record, bool, error) {
 	return rec, true, nil
 }
 
-func savePrediction(dir string, jb job, rec record) error {
+func savePrediction(dir string, jb job, rec record, inputs ...string) error {
 	path := predictionPath(dir, jb, rec.ID, rec.InputHash)
 	raw, err := json.Marshal(rec)
 	if err != nil {
@@ -47,16 +47,38 @@ func savePrediction(dir string, jb job, rec record) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return fmt.Errorf("create prediction directory: %w", err)
 	}
-	return writeAtomic(path, append(raw, '\n'))
+	return writeAtomic(path, append(raw, '\n'), inputs...)
+}
+
+// artifactMode 按实际文件身份检查。输入可能通过多层软链接或硬链接指向产物。
+func artifactMode(path string, inputs ...string) (os.FileMode, error) {
+	dst, err := os.Stat(path)
+	if os.IsNotExist(err) {
+		return 0o644, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("stat %s: %w", path, err)
+	}
+	for _, input := range inputs {
+		if input == "" {
+			continue
+		}
+		src, err := os.Stat(input)
+		if err != nil {
+			return 0, fmt.Errorf("stat input %s: %w", input, err)
+		}
+		if os.SameFile(src, dst) {
+			return 0, fmt.Errorf("output %s conflicts with input %s", path, input)
+		}
+	}
+	return dst.Mode().Perm(), nil
 }
 
 // writeAtomic 让并发读者只看到写完的文件，临时文件由本次写入独占。
-func writeAtomic(path string, data []byte) error {
-	mode := os.FileMode(0o644)
-	if info, err := os.Stat(path); err == nil {
-		mode = info.Mode().Perm()
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("stat %s: %w", path, err)
+func writeAtomic(path string, data []byte, inputs ...string) error {
+	mode, err := artifactMode(path, inputs...)
+	if err != nil {
+		return err
 	}
 	tmp := filepath.Join(filepath.Dir(path), ".routing-eval-"+rand.Text())
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)

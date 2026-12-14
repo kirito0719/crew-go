@@ -141,14 +141,14 @@ func (c *StdioClient) ListTools(ctx context.Context) ([]ToolSpec, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.cachedTools != nil {
-		return append([]ToolSpec{}, c.cachedTools...), nil
+		return cloneSpecs(c.cachedTools), nil
 	}
 	tools, err := listAllTools(ctx, c.rpc, c.allowTools)
 	if err != nil {
 		return nil, err
 	}
 	c.cachedTools = append([]ToolSpec{}, tools...)
-	return append([]ToolSpec{}, c.cachedTools...), nil
+	return cloneSpecs(c.cachedTools), nil
 }
 
 func (c *StdioClient) CallTool(ctx context.Context, name string, args map[string]any) (*CallResult, error) {

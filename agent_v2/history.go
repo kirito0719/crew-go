@@ -485,8 +485,7 @@ type historyWriter struct {
 	// 来源章，见 encodeHistoryOrigin）：经 DetachTask 开的独立任务写下的记录盖上它（historyOriginAnnotation），
 	// 「这条产出是不是已经在别的归属下记过」据此认得出独立任务写的那份（见 historyOutputRecorded）。不是脱离
 	// 出来的写入器为空。
-	origin                string
-	sawUncommittedHistory atomic.Bool
+	origin string
 
 	// clientPrior 报调用方提供了前文、这次运行的读却要以它为准、不读历史层（见 caller_history.go）：写入器是嵌套的
 	// （建它时已经在一个正在执行的任务里，它只记自己那段子对话），或者建它时读历史层失败、前文没写进去。在写入器交

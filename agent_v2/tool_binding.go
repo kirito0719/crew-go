@@ -56,6 +56,8 @@ func (b *toolBinding) allows(name string) bool {
 
 // toolSelection 把同一轮的执行名单和候选名单配在一起。候选名单随模型答复保存，工具绑定通道的类型保持不变。
 type toolSelection struct {
+	contracts   map[string]any
+	catalog     func() (*toolCatalog, error) // 只在本次执行内使用。
 	binding     *toolBinding
 	searchNames *[]string
 }

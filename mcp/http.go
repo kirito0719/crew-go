@@ -273,7 +273,7 @@ func (c *StreamableHTTPClient) ListTools(ctx context.Context) ([]ToolSpec, error
 		return nil, err
 	}
 	if session.cachedTools != nil {
-		return append([]ToolSpec{}, session.cachedTools...), nil
+		return cloneSpecs(session.cachedTools), nil
 	}
 	tools, err := listAllTools(ctx, func(ctx context.Context, method string, params map[string]any) (json.RawMessage, error) {
 		result, _, err := c.rpc(ctx, session, method, params)
@@ -284,7 +284,7 @@ func (c *StreamableHTTPClient) ListTools(ctx context.Context) ([]ToolSpec, error
 		return nil, err
 	}
 	session.cachedTools = append([]ToolSpec{}, tools...)
-	return append([]ToolSpec{}, session.cachedTools...), nil
+	return cloneSpecs(session.cachedTools), nil
 }
 
 func (c *StreamableHTTPClient) CallTool(ctx context.Context, name string, args map[string]any) (*CallResult, error) {

@@ -62,15 +62,14 @@ func init() {
 	compose_v2.RegisterValueType[*endpointRecord]("*agent_v2.endpointRecord")
 }
 
-// recordedEndpoint 包住工具端点：先找这个 tool_call 的记录，有就交回记下的结果，没有就执行、成功返回后记下。
-// ctx 必须是这次调用的位置（采纳过中间件交来的 ctx 之后的那个）：记录按它的 tool_call 分域找。
+// recordedEndpoint 包住工具端点：预检时已找到本次记录就交回原结果，没有就执行、成功返回后记下。
+// ctx 必须是这次调用的位置（采纳过中间件交来的 ctx 之后的那个）：记录按它的 tool_call 分域保存。
 //
 // timedOut 在工具返回时问「框架给这次调用设的期限到了没有」，记进记录；拿回的记录带着这个标记时调 onRecalledTimeout，
 // 由调用方按超时收尾。
-func recordedEndpoint(next ToolEndpoint, timedOut func() bool, onRecalledTimeout func()) ToolEndpoint {
+func recordedEndpoint(next ToolEndpoint, rec *endpointRecord, timedOut func() bool, onRecalledTimeout func()) ToolEndpoint {
 	return func(ctx context.Context, name string, args map[string]any) (*tool.Result, error) {
-		rec, ok := compose_v2.GetStepResult[*endpointRecord](ctx, endpointRecordStep)
-		if !ok || rec == nil || rec.Result == nil {
+		if rec == nil || rec.Result == nil {
 			return runAndRecord(ctx, next, timedOut, name, args)
 		}
 		var out any
@@ -80,10 +79,8 @@ func recordedEndpoint(next ToolEndpoint, timedOut func() bool, onRecalledTimeout
 		if len(rec.Result.OutputTagged) > 0 {
 			v, err := compose_v2.UnmarshalTagged(rec.Result.OutputTagged)
 			if err != nil {
-				// 类型在存档之后被取消注册：照常执行，比交回一个形状不对的结果安全
-				slog.WarnContext(ctx, "agent_v2: 工具记下的结果读不回来，这次续跑会再执行一次工具",
-					"tool", name, "err", err)
-				return runAndRecord(ctx, next, timedOut, name, args)
+				// 已落档的写操作不能因解码失败再次派发。
+				return nil, fmt.Errorf("decode stored result for tool %q: %w", name, err)
 			}
 			out = v
 		}

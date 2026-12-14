@@ -13,7 +13,7 @@ package agent_v2
 //
 // 从会话末尾往前一页一页翻（[HistoryQuery] 的 Before + Limit），凑够这次要用的就停：
 //
-//   - prompt 的 prior（[historyPrior]）：凑够 MaxHistoryPairs*2 条视图消息，再多读一页——
+//   - prompt 的 prior（[historyCoverage.historyPrior]）：凑够 MaxHistoryPairs*2 条视图消息，再多读一页——
 //     切点要往前拉到声明 tool_call 的那条 assistant（见 compose_v2.AdjustIndexToPreserveAPIInvariants），
 //     多读的那页是给它留的余量。「只看自己」的视图按归属过滤（[HistoryQuery.Agent]），只读自己的记录——
 //     自己发言少的 agent 进一个长会话时不用把别人的话一页页翻过去。
@@ -65,6 +65,8 @@ type HistoryQuery struct {
 	// Agent 非空时只返归属（Annotations[HistoryAgentAnnotation]）等于它的记录。
 	Agent string
 	ids   *historyIDBatch
+	// 与调用上下文成对传递。装饰器另外发起的查询不继承当前回执的可见性。
+	delivery *historyDelivery
 }
 
 // historyIDBatch 由框架按页大小构造，查询和翻页共享同一份只读快照。
@@ -314,6 +316,7 @@ func warnUnfilteredHistoryBackend(ctx context.Context, hs HistoryStore) {
 
 // historyPrior 从历史层取出本 agent 该看到的跨 Run 历史（按写入顺序），投影成三种 handoff 视图之一。
 // 第二个返回值报历史层是否成功提供视图。调用方按已绑定的历史源选择读失败后的行为。
+// coverage 为 nil 时只读，存在时随本次读取记录持久摘要要核验的未提交尝试。
 //
 // need > 0 时只读**最近一段**：读到第 0 层截断（[truncatePriorPreservingMarkers]）在这一段上的切点
 // 落在段内为止——凑够 need 条不带 skill 正文标记的视图消息，并且切点往前对齐 tool_call 配对之后
@@ -330,7 +333,7 @@ func warnUnfilteredHistoryBackend(ctx context.Context, hs HistoryStore) {
 // 区分谁说的。每个 agent 该看到什么，规则跟 session events 那套完全一样——自己的原样看，别人的按
 // handoff 模式决定隐藏 / 改写 / 保留。这里复用的正是同一组改写函数，只是把「事件的 AgentName」
 // 换成了「消息上的归属标注」。
-func historyPrior(ctx context.Context, hc *historyConfig, ownerAgentName string, mode HandoffHistoryMode, need int) ([]*schema.Message, bool) {
+func (coverage *historyCoverage) historyPrior(ctx context.Context, hc *historyConfig, ownerAgentName string, mode HandoffHistoryMode, need int) ([]*schema.Message, bool) {
 	// 调用方提供了前文、这次运行却没有能以服务端为准的写入器：以客户端为准，历史层这次不读（见 caller_history.go）。
 	// 报 false 让调用方使用明确提供的前文。
 	if _, declared := callerPrior(ctx); declared {
@@ -343,7 +346,7 @@ func historyPrior(ctx context.Context, hc *historyConfig, ownerAgentName string,
 		return nil, false
 	}
 	var rev []*schema.Message // 新 → 旧
-	commits := historyCommitView{source: src}
+	commits := historyCommitView{source: src, coverage: coverage}
 	local := historyScopeTrail(ctx)
 	trustBoundaries := HistoryTailAppenderFor(src.store) != nil
 	var baseCursor HistoryCursor
@@ -373,7 +376,7 @@ func historyPrior(ctx context.Context, hc *historyConfig, ownerAgentName string,
 		if isCompactionBoundary(m) {
 			// 位置证明、归属、视图与内容都成立才可停止。所有边界记录都从普通对话中过滤。
 			if owner, _ := m.Annotations[HistoryAgentAnnotation].(string); trustBoundaries && boundaryCursor != "" && owner == ownerAgentName {
-				if r, ok := decodeCompactionBoundary(m, mode); ok {
+				if r, ok := decodeCompactionBoundary(m, mode); ok && commits.boundaryCurrent(ctx, m, boundaryCursor) {
 					base, baseCursor = r, boundaryCursor
 					return true
 				}
@@ -442,11 +445,6 @@ func historyPrior(ctx context.Context, hc *historyConfig, ownerAgentName string,
 		satisfied = len(inputAnchors) == 0
 		return satisfied
 	})
-	if commits.hasDraft {
-		if w := historyWriterFrom(ctx); w != nil {
-			w.sawUncommittedHistory.Store(true)
-		}
-	}
 	if err != nil {
 		slog.WarnContext(ctx, "agent_v2: 读会话历史失败，本轮缺少已提交历史",
 			"key", src.key.String(), "err", err)
@@ -599,35 +597,31 @@ func dedupCallers(callers []*schema.Message) []*schema.Message {
 //   - win 里每条带 skill 正文标记的 tool_result 都在 win 里找得到声明者：第 0 层截断把这样的一对
 //     成对保下（不论多早），win 的开头若恰好切在这一对中间，在 win 上截会把那条正文当孤儿截掉。
 func priorWindowSatisfied(win []*schema.Message, need int) bool {
-	inWin := make(map[historyToolCallKey]bool)
-	for _, m := range win {
-		for _, tc := range schema.GetToolCalls(m) {
-			inWin[historyToolKey(m, tc.ID)] = true
-		}
-	}
-	for _, m := range win {
-		if m.Role == schema.RoleTool && hasSkillMarker(m) && !inWin[historyToolKey(m, schema.GetToolResultID(m))] {
-			return false
-		}
-	}
 	// （下面「最早那条不受保护的」与第 0 层截断用同一个保护判据 isPriorProtected。）
-	kept := truncatePriorPreservingMarkers(win, need)
+	pairs := pairToolResults(win)
+	kept := truncatePairedPrior(win, need, pairs)
 	in := make(map[*schema.Message]bool, len(kept))
-	declared := make(map[historyToolCallKey]bool)
 	for _, m := range kept {
 		in[m] = true
-		for _, tc := range schema.GetToolCalls(m) {
-			declared[historyToolKey(m, tc.ID)] = true
+	}
+	// 已取到同一供应商 ID 的另一条声明不代表读到了当前实例。计数按原消息位置，包含多结果块。
+	matched := make([]int, len(win))
+	for _, p := range pairs {
+		if p.result != nil && p.call.ID != "" && in[win[p.declaredAt]] {
+			matched[p.resultAt]++
 		}
 	}
-	for _, m := range kept {
-		if m.Role != schema.RoleTool {
+	for i, m := range win {
+		if m == nil || m.Role != schema.RoleTool || (!in[m] && !hasSkillMarker(m)) {
 			continue
 		}
-		for _, id := range toolResultIDs(m) { // 每个结果块都要有声明它的调用
-			if id != "" && !declared[historyToolKey(m, id)] {
-				return false
+		for _, id := range toolResultIDs(m) {
+			if id != "" {
+				matched[i]--
 			}
+		}
+		if matched[i] < 0 {
+			return false
 		}
 	}
 	for _, m := range win {

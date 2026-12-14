@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math"
 
+	"crew-go/internal/jsonnum"
 	"crew-go/model"
 	"crew-go/schema"
 	"crew-go/tool"
@@ -247,17 +248,22 @@ func schemaTypes(s map[string]any) []string {
 	return nil
 }
 
-// jsonTypeMatches 判定 JSON 值（json.Unmarshal 产物）是否匹配 JSON Schema 类型。数字统一
-// 是 float64；integer 要求整数值。未知类型不阻拦（宽松放行）。
+// jsonTypeMatches 校验解析后的工具参数及直接调用传入的 Go 值。未知类型不阻拦。
 func jsonTypeMatches(val any, jsonType string) bool {
 	switch jsonType {
 	case "string":
 		_, ok := val.(string)
 		return ok
 	case "number":
+		if _, ok := val.(json.Number); ok {
+			return true
+		}
 		_, ok := val.(float64)
 		return ok
 	case "integer":
+		if n, ok := val.(json.Number); ok {
+			return jsonnum.IsInteger(n)
+		}
 		f, ok := val.(float64)
 		return ok && f == math.Trunc(f)
 	case "boolean":

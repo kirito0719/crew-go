@@ -1088,6 +1088,7 @@ func (b *BasicAgentBuilder) Compile() (*compose_v2.Graph, error) {
 		var out, boundary *schema.Message
 		var binding *toolBinding // 这一轮交给模型的工具，没有裁剪时为 nil（见 toolBinding）
 		var searchNames *[]string
+		var contracts map[string]any
 		// 处理这次模型调用时做出的上行信号收在一起（钩子与模型里做出的，多数为空）：定下时连同产出记下，续跑重放定下的
 		// 那一轮时交出当时那份（那时钩子不再触发）。
 		sigs, err := compose_v2.CaptureSignals(ctx, func(segCtx context.Context) error {
@@ -1140,6 +1141,7 @@ func (b *BasicAgentBuilder) Compile() (*compose_v2.Graph, error) {
 			if hasRec {
 				// 上一次模型调用成功之后、OnModelEnd 处理完之前停下了（中断、取消）：沿用那次的答复，不再调模型——钩子
 				// 问过人的话，用户答的就是这一份（见 modelCallRecord）
+				contracts = rec.Contracts
 				out, memo.out, boundary, binding, searchNames = rec.Out, rec.Compaction, rec.Boundary, rec.Binding, rec.SearchNames
 			} else {
 				var err error
@@ -1148,6 +1150,9 @@ func (b *BasicAgentBuilder) Compile() (*compose_v2.Graph, error) {
 				out, err = model(withToolBindingSink(callCtx, sink), modelIn.Preamble, msgs)
 				if err == nil && out != nil {
 					err = validateToolCallIDs(out)
+					if err == nil {
+						err = sink.bindCalls(out)
+					}
 					if err != nil {
 						retractModelAnswer(callCtx, out, name)
 						if out.Metadata != nil {
@@ -1156,6 +1161,7 @@ func (b *BasicAgentBuilder) Compile() (*compose_v2.Graph, error) {
 					}
 				}
 				err = providerModel.ReportFailedUsage(callCtx, err)
+				contracts = sink.contracts
 				if sink.restricted() {
 					binding = sink.binding
 					searchNames = sink.searchNames
@@ -1178,7 +1184,7 @@ func (b *BasicAgentBuilder) Compile() (*compose_v2.Graph, error) {
 				}
 				// 模型调用成功那一刻记下原样：OnModelEnd 因为要等人或被叫停停下时，续跑沿用这一份（见 modelCallRecord）。
 				// 记在交给 OnModelEnd 之前——存下的字节是钩子改写之前当场序列化的。
-				saveModelCall(ctx, &modelCallRecord{Notes: notes, Inter: inter, Out: out, Compaction: memo.out, Boundary: boundary, Binding: binding, SearchNames: searchNames, FinalRound: finalRound})
+				saveModelCall(ctx, &modelCallRecord{Notes: notes, Inter: inter, Out: out, Compaction: memo.out, Boundary: boundary, Binding: binding, SearchNames: searchNames, Contracts: contracts, FinalRound: finalRound})
 				keepRecord = false
 			}
 
@@ -1294,6 +1300,11 @@ func (b *BasicAgentBuilder) Compile() (*compose_v2.Graph, error) {
 			maps.Copy(stamped.Annotations, out.Annotations)
 			stamped.Annotations[toolCallBatchIDAnnotation] = newUUID()
 			stampToolSearchScope(&stamped, searchNames)
+			// 与候选名单一样，声明随批次进入工具节点。模型和钩子不能提供这个标注。
+			delete(stamped.Annotations, toolContractsAnnotation)
+			if len(contracts) != 0 {
+				stamped.Annotations[toolContractsAnnotation] = contracts
+			}
 			out = &stamped
 		} else if !finalRound {
 			all, err := takeInterjections(ctx)
@@ -1356,7 +1367,8 @@ func (b *BasicAgentBuilder) Compile() (*compose_v2.Graph, error) {
 			return nil, fmt.Errorf("tools: no messages in history")
 		}
 		last := msgs[len(msgs)-1]
-		ctx = withToolBinding(ctx, toolSelection{binding: binding, searchNames: readToolSearchScope(last)})
+		contracts, _ := last.Annotations[toolContractsAnnotation].(map[string]any)
+		ctx = withToolBinding(ctx, toolSelection{binding: binding, contracts: contracts, searchNames: readToolSearchScope(last)})
 		toolCalls := schema.GetToolCalls(last)
 		if len(toolCalls) == 0 {
 			return nil, fmt.Errorf("tools: last message has no tool_calls")

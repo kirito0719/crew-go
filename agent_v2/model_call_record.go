@@ -62,6 +62,8 @@ type modelCallRecord struct {
 	Boundary *schema.Message `json:"boundary,omitempty"`
 	// Binding 是这一轮交给模型的工具（见 toolBinding）：沿用这份答复时，执行它的 tool_call 照这一份判。
 	Binding *toolBinding `json:"binding,omitempty"`
+	// Contracts 保存原始答复选中的工具声明，供 OnModelEnd 提问后恢复。
+	Contracts map[string]any `json:"contracts,omitempty"`
 	// SearchNames 供原样答复重放。定稿后这份名单随答复进入工具节点。
 	SearchNames *[]string `json:"search_names,omitempty"`
 	// Final 报这一轮已经处理完、定下了。

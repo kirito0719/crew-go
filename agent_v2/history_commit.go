@@ -237,26 +237,51 @@ func commitHistoryAttempt(ctx context.Context, signal compose_v2.Signal) error {
 
 func appendHistoryCommit(ctx context.Context, target historyCommitTarget, marker *schema.Message, task string) error {
 	query := HistoryQuery{MessageID: marker.ID, Task: task}
-	reader := target.store
-	recoverable, canRecover := target.store.(*RecoverableHistoryStore)
-	if canRecover {
-		// 让待写库接住提交记录，即使历史库暂时无法查证。
-		reader = recoverable.history
+	contains := func(page HistoryPage) bool {
+		return slices.ContainsFunc(page.Messages, func(m *schema.Message) bool {
+			return sameHistoryCommitRecord(m, marker)
+		})
 	}
-	page, err := reader.Load(ctx, target.key, query)
-	if err == nil && slices.ContainsFunc(page.Messages, func(m *schema.Message) bool {
-		return sameHistoryCommitRecord(m, marker)
-	}) {
-		return nil
-	}
-	if canRecover {
-		_, _, err := recoverable.write(ctx, target.key, pendingHistoryWrite{Messages: []*schema.Message{marker}, Boundary: -1})
+	if h, ok := target.store.(*RecoverableHistoryStore); ok {
+		// 让待写库接住提交记录，即使历史库暂时无法查证。实际交付时再次按尝试去重。
+		page, err := h.loadRaw(ctx, target.key, query)
+		if errors.Is(err, errRecoveryConflict) || err == nil && contains(page) {
+			return err
+		}
+		_, _, err = h.write(ctx, target.key, pendingHistoryWrite{Messages: []*schema.Message{marker}, Boundary: -1})
 		return err
 	}
-	if err != nil {
-		return err
+	// 先固定未过滤的尾游标，再查该次尝试。两个提交者都查不到时只有一个能追加成功。
+	atomicStore := HistoryTailAppenderFor(target.store)
+	var last *HistoryCursor
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var tail HistoryCursor
+		if atomicStore != nil {
+			end, err := atomicStore.Load(ctx, target.key, HistoryQuery{Limit: 1})
+			if err != nil {
+				return err
+			}
+			tail = end.Start
+			if last != nil && *last == tail {
+				return errHistoryCursorStuck
+			}
+		}
+		page, err := target.store.Load(ctx, target.key, query)
+		if err != nil || contains(page) {
+			return err
+		}
+		if atomicStore == nil {
+			return target.store.Append(ctx, target.key, []*schema.Message{marker})
+		}
+		_, ok, err := appendHistoryAt(ctx, atomicStore, target.key, tail, []*schema.Message{marker}, -1, true)
+		if err != nil || ok {
+			return err
+		}
+		last = &tail
 	}
-	return target.store.Append(ctx, target.key, []*schema.Message{marker})
 }
 
 func historyAttempts(task, trail string) []string {
@@ -314,7 +339,7 @@ func LoadCommittedHistory(ctx context.Context, hs HistoryStore, key HistoryKey) 
 type historyCommitView struct {
 	source   historySource
 	checked  map[string]bool
-	hasDraft bool
+	coverage *historyCoverage
 }
 
 // includes 在生成模型历史时检查整条祖先链的提交证明。原始查询仍能读取所有尝试。
@@ -341,6 +366,9 @@ func (v *historyCommitView) includes(ctx context.Context, m *schema.Message, loc
 			if err != nil {
 				slog.WarnContext(ctx, "agent_v2: 核对历史尝试提交失败", "key", v.source.key.String(), "err", err)
 				committed = false
+				if v.coverage != nil {
+					v.coverage.valid = false
+				}
 			}
 			if v.checked == nil {
 				v.checked = make(map[string]bool)
@@ -350,18 +378,23 @@ func (v *historyCommitView) includes(ctx context.Context, m *schema.Message, loc
 		if committed {
 			continue
 		}
+		if v.coverage != nil {
+			if task == v.source.task {
+				// 本任务可能有局部接纳的后代，不能以这个瞬时视图覆盖持久历史。
+				v.coverage.valid = false
+			} else {
+				v.coverage.excluded.add(attempt)
+			}
+		}
 		if local != "" && task == v.source.task {
 			if signal, ok := compose_v2.CommittedRootNodeSignal(ctx, historyCommitSignal, attempt); ok {
 				var keys []HistoryKey
 				if json.Unmarshal([]byte(signal.Value), &keys) == nil && slices.Contains(keys, v.source.key) {
 					acceptedDescendant = true
-					// 局部证明不能作为跨轮持久摘要的覆盖依据。
-					v.hasDraft = true
 					continue
 				}
 			}
 		}
-		v.hasDraft = true
 		return false
 	}
 	return true

@@ -205,9 +205,14 @@ func parseCallResult(raw json.RawMessage) (*CallResult, error) {
 		IsError           bool              `json:"isError"`
 		Content           []json.RawMessage `json:"content"`
 		StructuredContent json.RawMessage   `json:"structuredContent"`
+		Task              json.RawMessage   `json:"task"`
 	}
 	if err := json.Unmarshal(raw, &body); err != nil {
 		return nil, fmt.Errorf("decode tools/call: %w", err)
+	}
+	// 当前 HTTP 和 stdio 都发同步 tools/call。不能把任务句柄解释成已完成的调用。
+	if len(body.Task) != 0 {
+		return nil, fmt.Errorf("decode tools/call: unexpected task response")
 	}
 	var structured any
 	if len(body.StructuredContent) > 0 {
@@ -217,11 +222,23 @@ func parseCallResult(raw json.RawMessage) (*CallResult, error) {
 			return nil, fmt.Errorf("decode tools/call structuredContent: %w", err)
 		}
 	}
+	// 空数组是明确的空结果。保留仅提供结构化正文的服务，拒绝缺少两种正文的零值响应。
+	if structured != nil {
+		if _, ok := structured.(map[string]any); !ok {
+			return nil, fmt.Errorf("decode tools/call: structuredContent must be an object")
+		}
+	}
+	if body.Content == nil && structured == nil {
+		return nil, fmt.Errorf("decode tools/call: missing result content")
+	}
 	blocks := make([]Block, 0, len(body.Content))
 	for _, item := range body.Content {
 		b, err := decodeBlock(item)
 		if err != nil {
 			return nil, err
+		}
+		if strings.TrimSpace(b.Type) == "" {
+			return nil, fmt.Errorf("decode tools/call: missing content block type")
 		}
 		blocks = append(blocks, b)
 	}
@@ -237,7 +254,7 @@ func parseCallResult(raw json.RawMessage) (*CallResult, error) {
 func decodeBlock(raw json.RawMessage) (Block, error) {
 	var b struct {
 		Type        string          `json:"type"`
-		Text        string          `json:"text"`
+		Text        *string         `json:"text"`
 		Data        string          `json:"data"` // base64
 		MimeType    string          `json:"mimeType"`
 		URI         string          `json:"uri"`
@@ -253,17 +270,24 @@ func decodeBlock(raw json.RawMessage) (Block, error) {
 	if err := json.Unmarshal(raw, &b); err != nil {
 		return Block{}, fmt.Errorf("decode content block: %w", err)
 	}
+	if b.Type == "text" && b.Text == nil {
+		return Block{}, fmt.Errorf("decode content block: missing text")
+	}
+	var text string
+	if b.Text != nil {
+		text = *b.Text
+	}
 	textResource := false
 	if r := b.Resource; r != nil {
 		b.URI, b.Data = r.URI, r.Blob
 		if r.Text != nil {
-			b.Text, textResource = *r.Text, true
+			text, textResource = *r.Text, true
 		}
 		if r.MimeType != "" {
 			b.MimeType = r.MimeType
 		}
 	}
-	block := Block{Type: b.Type, Text: b.Text, Mime: b.MimeType, URI: b.URI, Name: b.Name, textResource: textResource}
+	block := Block{Type: b.Type, Text: text, Mime: b.MimeType, URI: b.URI, Name: b.Name, textResource: textResource}
 	if len(b.Annotations) > 0 && (b.Type == "image" || b.Type == "audio") {
 		var annotations struct {
 			Audience []string `json:"audience"`
