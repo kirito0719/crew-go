@@ -85,19 +85,13 @@ type ApprovalHeuristic func(ctx context.Context, toolName string, args map[strin
 const (
 	// ApprovalOptionApprove 本次放行。
 	ApprovalOptionApprove = "approve"
-	// ApprovalOptionApproveAlways 本任务（RunID）内**这个 agent 的同一个工具、同样的参数**不再询问
-	// （don't-ask-again；跨 Resume 持久需 WithResumeSession）。规则按 RunID 分：NextTask 换了 RunID 就是新的一套；
-	// 复用同一个 RunID 开新任务时由编排入口清掉。**只对答应它的那个 agent 实例生效**：别的 agent（编排的其他成员、
-	// 嵌套调用的被调方或调用方）同名的工具是另一个工具，照样要问；agent 被重建（每个请求经工厂重建的接入）就再问一次
-	// （见 approvedToolsKey）。整个工具都不再问用 ApprovalOptionApproveAlwaysTool。
+	// ApprovalOptionApproveAlways 在本任务内对同一 agent 实例、同一工具作用域、声明和读写权限下
+	// 参数指纹相同的调用免询问。默认按参数原文匹配，可用 [WithApprovalScope] 自定义指纹。
+	// 规则按 RunID 隔离。跨 Resume 复用需通过 [WithResumeSession] 传入原会话。
+	// 换任务、重建 agent 或由其他 agent 调用同名工具时，都要重新审批。
 	ApprovalOptionApproveAlways = "approve_always"
-	// ApprovalOptionApproveAlwaysTool 是**工具级**的 don't-ask-again：这个工具的**任何**
-	// 调用都不再问。
-	//
-	// 跟 ApprovalOptionApproveAlways 分成两个答案而不是一个，是因为用户心里的「一直允许」
-	// 通常指**这件事**（"读这个项目的文件"），而不是**这个能力**（"读任何文件，永远"）。
-	// 两者混成一个答案时，框架只能猜——而猜宽了就是把用户没打算给的权限给出去。
-	// 拆开之后「我批的是这件事」和「我批的是这个工具」在协议层就分开了。
+	// ApprovalOptionApproveAlwaysTool 将 [ApprovalOptionApproveAlways] 的范围扩展到同一工具的
+	// 所有参数。任务、agent 实例、作用域、声明和读写权限的限制仍然生效。
 	ApprovalOptionApproveAlwaysTool = "approve_always_tool"
 	// ApprovalOptionDeny 拒绝执行（返工具级 error 给 LLM，不 abort 整 Run）。
 	ApprovalOptionDeny = "deny"
@@ -162,36 +156,29 @@ const approvedToolsKey = "crew.approved_tools"
 // approve_always 的任务一小份，整任务结算或放弃时回收。
 func approvalRulesKey(runID string) string { return approvedToolsKey + "\x00" + runID }
 
-// approvalRuleKey 把「工具 + 这次的参数」拼成规则 key。
-//
-// 参数指纹默认是**参数原文精确匹配**。「哪些参数算同一件事」是**业务策略**不是框架能定的
-// ——`bash` 可能只该比前几个词、文件工具可能只该比目录前缀、而转账必须整串都比。所以
-// 框架只给机制（`WithApprovalScope` 让业务插自己的归一化），默认取最保守的那档。
-// 这跟本文件开头写的分工一致：框架给机制，安全策略业务自负。
-func approvalRuleKey(cfg *Config, tc schema.ToolCall, scope string) string {
-	fp := tc.Function.Arguments
-	if cfg != nil && cfg.ApprovalScope != nil {
-		fp = cfg.ApprovalScope(tc)
-	}
-	return approvalToolKey(cfg, tc.Function.Name, scope) + "\x00" + fp
+// approvalRuleKey 用独立字段区分两档授权。业务指纹可包含任意字节，不能用某个指纹值代表工具级授权。
+type approvalRuleKey struct {
+	owner       string
+	tool        string
+	scope       string
+	toolWide    bool
+	fingerprint string
 }
 
-// approvalToolKey 是「这个 agent 的这个工具」：规则 key 的前半，工具级规则在它后面接通配（见 approvedToolsKey）。
-func approvalToolKey(cfg *Config, name, scope string) string {
-	owner := ""
+func newApprovalRuleKey(cfg *Config, tc schema.ToolCall, scope string, toolWide bool) approvalRuleKey {
+	key := approvalRuleKey{tool: tc.Function.Name, scope: scope, toolWide: toolWide}
 	if cfg != nil {
-		owner = cfg.approvalOwner
+		key.owner = cfg.approvalOwner
 	}
-	if scope != "" {
-		return "\x01" + identityString(owner, name, scope)
+	if toolWide {
+		return key
 	}
-	return owner + "\x00" + name
+	key.fingerprint = tc.Function.Arguments
+	if cfg != nil && cfg.ApprovalScope != nil {
+		key.fingerprint = cfg.ApprovalScope(tc)
+	}
+	return key
 }
-
-// approvalToolWildcard 是工具级规则的指纹占位——`approvalToolKey(这个 agent, 工具名) + "\x00" + 这个` 表示「这个 agent 的
-// 该工具全放行」。
-// 用控制字符是为了不可能跟真实参数指纹相撞（合法 JSON 参数里不会出现裸 \x01）。
-const approvalToolWildcard = "\x01*"
 
 // approvalMu 守护 approve_always 规则集的 read-modify-write——fanout 下多 goroutine 可能并发
 // 提交规则（同 Resume 多工具 approve_always），SetValue/GetValue 各自线程安全但
@@ -199,7 +186,7 @@ const approvalToolWildcard = "\x01*"
 var approvalMu sync.Mutex
 
 type taskApprovalState struct {
-	rules     map[string]bool
+	rules     map[approvalRuleKey]bool
 	cleared   uint64 // 清除长期规则时一并撤销准备中、尚未发布的规则。
 	partition compose_v2.Checkpointer
 	rootNS    string
@@ -207,7 +194,7 @@ type taskApprovalState struct {
 
 // isToolApproved 查这次调用有没有被 don't-ask-again 规则覆盖。
 //
-// 两档都查：**这件事**（工具+参数指纹）和**这个工具**（通配）。
+// 在同一工具作用域内分别查参数指纹授权和显式的工具级授权。
 func isToolApproved(s *RunSession, cfg *Config, tc schema.ToolCall, scope string) bool {
 	if s == nil {
 		return false
@@ -222,12 +209,13 @@ func isToolApproved(s *RunSession, cfg *Config, tc schema.ToolCall, scope string
 		return false
 	}
 	// 业务指纹回调可能主动清除规则，在锁外调用，随后重新读取当前任务的规则。
-	rule := approvalRuleKey(cfg, tc, scope)
+	rule := newApprovalRuleKey(cfg, tc, scope, false)
+	wide := newApprovalRuleKey(cfg, tc, scope, true)
 	approvalMu.Lock()
 	defer approvalMu.Unlock()
 	v, _ = s.GetValue(key)
 	state, _ = v.(*taskApprovalState)
-	return state != nil && (state.rules[rule] || state.rules[approvalToolKey(cfg, tc.Function.Name, scope)+"\x00"+approvalToolWildcard])
+	return state != nil && (state.rules[rule] || state.rules[wide])
 }
 
 // prepareApprovalRule 在派发前算好授权范围。业务提供的指纹函数可能失败，不能在工具执行后再调。
@@ -240,12 +228,7 @@ func prepareApprovalRule(s *RunSession, cfg *Config, tc schema.ToolCall, scope s
 	state := ensureTaskApprovalState(s, key)
 	cleared := state.cleared
 	approvalMu.Unlock()
-	var rule string
-	if toolWide {
-		rule = approvalToolKey(cfg, tc.Function.Name, scope) + "\x00" + approvalToolWildcard
-	} else {
-		rule = approvalRuleKey(cfg, tc, scope)
-	}
+	rule := newApprovalRuleKey(cfg, tc, scope, toolWide)
 	return func() {
 		approvalMu.Lock()
 		defer approvalMu.Unlock()
@@ -253,7 +236,7 @@ func prepareApprovalRule(s *RunSession, cfg *Config, tc schema.ToolCall, scope s
 			return
 		}
 		if state.rules == nil {
-			state.rules = make(map[string]bool)
+			state.rules = make(map[approvalRuleKey]bool)
 		}
 		state.rules[rule] = true
 	}
@@ -662,19 +645,22 @@ func approvalPrompt(cfg *Config) string {
 //
 // 默认（不设）= 参数原文精确匹配，最保守的那档。
 //
-// 返回空串会让所有调用归成同一件事——等于退回工具级，慎用。
+// 任意字符串都按原值匹配，包括空串和控制字符。若回调对不同参数返回相同的指纹，
+// 这些参数会共享授权。只有明确选择 [ApprovalOptionApproveAlwaysTool] 才跨指纹放行。
 type ApprovalScope func(tc schema.ToolCall) string
 
-// WithApprovalScope 设参数指纹归一化函数。nil 忽略（保持默认精确匹配）。
+// WithApprovalScope 设置参数指纹函数。传入 nil 保留现有配置。
 //
-//	// bash 只按命令的前两个词判「同一件事」
+//	// 查询同一资源时忽略请求号，缺少有效资源名时按参数原文匹配。
 //	agent_v2.WithApprovalScope(func(tc schema.ToolCall) string {
-//	    if tc.Function.Name != "bash" { return tc.Function.Arguments }
-//	    var a struct{ Cmd string `json:"command"` }
-//	    _ = json.Unmarshal([]byte(tc.Function.Arguments), &a)
-//	    f := strings.Fields(a.Cmd)
-//	    if len(f) > 2 { f = f[:2] }
-//	    return strings.Join(f, " ")
+//	    if tc.Function.Name == "lookup" {
+//	        args, err := tc.Function.ParseArguments()
+//	        name, _ := args["resource"].(string)
+//	        if err == nil && name != "" {
+//	            return "resource:" + name
+//	        }
+//	    }
+//	    return "raw:" + tc.Function.Arguments
 //	})
 func WithApprovalScope(fn ApprovalScope) Option {
 	return func(c *Config) {

@@ -256,7 +256,7 @@ type Config struct {
 	// 由框架每次 Run 注入，不写进 Toolkit（见 withFrameworkTools）。见 structured_output.go。
 	OutputSchema *outputConfig
 
-	// ApprovalMode 工具执行审批模式（默认 ApprovalAuto 全放行、零开销）。见 WithApprovalMode + approval.go。
+	// ApprovalMode 设置工具执行审批模式。默认 [ApprovalAuto] 在没有启发式时放行新调用，续跑仍核对未完成工具的身份。
 	ApprovalMode ApprovalMode
 	// ApprovalHeuristic 业务审批启发式 seam（可选，nil = 仅按 ApprovalMode）。见 WithApprovalHeuristic。
 	ApprovalHeuristic ApprovalHeuristic

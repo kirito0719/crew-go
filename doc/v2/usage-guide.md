@@ -382,9 +382,13 @@ if ie, ok := compose_v2.IsInterrupt(err); ok {
 | Resume 答案 | 行为 |
 |---|---|
 | `approve` | 本次放行 |
-| `approve_always` | **这件事**不再询问——这个 agent 的同一工具 + 同一参数指纹（指纹算法可用 `WithApprovalScope` 换）|
-| `approve_always_tool` | 同一个 agent、同一份工具声明和作用域内，对其他参数也不再询问|
+| `approve_always` | 同一工具作用域、声明和读写权限下，只对参数指纹相同的调用免询问 |
+| `approve_always_tool` | 同一工具作用域、声明和读写权限下，对其他参数也免询问 |
 | `deny`（或空 / 未识别）| 拒绝执行，返工具级 `[tool_denied]` 给 LLM 继续 ReAct（**不 abort 整 Run**）|
+
+默认按参数原文精确匹配。设置 `WithApprovalScope` 后，框架按回调返回的字符串精确匹配，空串和控制字符也按原值比较。
+
+例如，按资源名授权时可返回 `"resource:" + name`。缺少有效资源名时，返回 `"raw:" + tc.Function.Arguments`，避免所有缺少资源名的请求共用一个空指纹。两个前缀也能把资源名为 `{}` 的请求和参数为空对象 `{}` 的请求区分开。见 [WithApprovalScope 示例](../../agent_v2/approval.go)。
 
 **关键**：
 - **三样状态、两个载体**：`approve` 的「这次调用已批过」与这次调用的审批结论记在 tools 节点的**私有中断态**里（每个调用自己的工具账项，随 cp 保存）——跨 Resume 自动带着，不需要额外配置。`approve_always` / `approve_always_tool` 的**规则集**存 RunSession KV（不走 cp），跨 Resume 持久**需 caller 传 `WithResumeSession(sess)` 复用同一 session**——默认 Resume 新建空 session，规则会丢、重新询问。规则集**按任务（RunID）分**：`sess.NextTask()` 换了 RunID 就是新的一套，复用同一个 RunID 开新任务时由编排入口清掉。规则**只对答应它的那个 agent 实例生效**：编排的其他成员、嵌套调用的被调方或调用方同名的工具是另一个工具，照样要问（沙箱子 agent 里答的「一直允许」曾放行父 agent 的同名生产工具，实测）；agent 被重建（每个请求经工厂重建的接入如 agui、每次 fork 都新建实例的 skill resolver）就是新的身份，再问一次。

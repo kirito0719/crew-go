@@ -73,7 +73,7 @@ func TestApprovalRule_ClearWhileDispatching(t *testing.T) {
 // TestToolApprovedRule don't-ask-again 规则的两档语义：**这件事** vs **这个工具**。
 //
 // 核心是空间维度：一条授权的有效期不该长于「用户还能预期到这个动作会发生」的范围。
-// 我们的时间维度是「整个 session 且永不失效」，所以空间维度必须收到「这次要做的这件事」
+// 长期规则可随同一任务跨 Resume 复用，因此默认只应覆盖用户批准的参数
 // ——否则一次 `transfer_money(张三, 5000)` 的放行会顺带批准**任意金额转给任意人**。
 func TestToolApprovedRule(t *testing.T) {
 	call := func(name, args string) schema.ToolCall {

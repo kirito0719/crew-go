@@ -220,7 +220,7 @@ MCP 工具：tools/list 里的 `annotations` 会解析进 `ToolSpec.Annotations`
 
 节点交出后台任务句柄时提交批准。此后的错误由后台任务报告。`ClearApprovalRules` 也会撤销清除时尚未发布的长期授权。
 
-`approve_always` 和 `approve_always_tool` 只覆盖声明和读写权限相同的后续调用。审批档位决定默认行为，启发式可以改判。
+在同一任务和 agent 实例内，两档长期授权都要求工具名、作用域、声明和读写权限相同。`approve_always` 还要求参数指纹完全相同，包括 `WithApprovalScope` 返回的空串或含控制字符的字符串。只有显式选择 `approve_always_tool` 的长期授权才可跨指纹生效。审批档位决定默认行为，启发式可以改判。
 
 ### 3.3 审批方式写进系统提示
 
