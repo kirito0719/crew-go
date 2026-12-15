@@ -134,8 +134,10 @@ func (t *skillActionTool) Call(ctx context.Context, args map[string]any) (*tool.
 	}
 	if t.current().contracts[id] != declared {
 		// 审批启发式也可能间接导致自定义目录换版。即便整批已通过预检也不能交付给新版。
-		saved, _ := ctx.Value(toolRestoreKey{}).(*compose_v2.Checkpoint)
-		return nil, compose_v2.RejectCheckpointIdentity(saved, fmt.Sprintf("skill action %q/%q changed after approval", skillName, actionName))
+		return nil, toolDispatchConflict{
+			instance: toolBatchFrom(ctx).callInstanceID(compose_v2.GetCurrentToolCallIndex(ctx)),
+			reason:   fmt.Sprintf("skill action %q/%q changed after approval", skillName, actionName),
+		}
 	}
 	res, err := t.box.RunSkillAction(ctx, skillName, actionName, actionArgs)
 	if err != nil {

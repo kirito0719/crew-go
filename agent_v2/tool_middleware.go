@@ -2,6 +2,7 @@ package agent_v2
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"crew-go/compose_v2"
@@ -84,7 +85,7 @@ func chainToolMiddlewares(mws []ToolMiddleware, final ToolEndpoint) ToolEndpoint
 // 派生 ctx 之死 ≠ 调用方之死——同一族错误第三次出现，前两次在谓词内部
 // （[compose_v2.IsRetryFutile] / [compose_v2.MustPropagate] 的 ctx 档），这次是喂给
 // 谓词的**实参**拿错了归属。
-func guardControlFlow(callerCtx context.Context, inner ToolEndpoint) (ToolEndpoint, func(*tool.Result, error) (*tool.Result, error)) {
+func guardControlFlow(callerCtx context.Context, inner ToolEndpoint, instance string) (ToolEndpoint, func(*tool.Result, error) (*tool.Result, error)) {
 	var swallowed error
 	var calls int
 	wrapped := func(ctx context.Context, name string, args map[string]any) (*tool.Result, error) {
@@ -111,6 +112,17 @@ func guardControlFlow(callerCtx context.Context, inner ToolEndpoint) (ToolEndpoi
 	check := func(res *tool.Result, err error) (*tool.Result, error) {
 		if swallowed == nil {
 			return res, err
+		}
+		// 端点根本没有接手时，中间件不能用另一个提问替换原审批。终局和诊断错误仍按原链上报。
+		var conflict toolDispatchConflict
+		if errors.As(swallowed, &conflict) && conflict.instance == instance {
+			if _, ask := compose_v2.IsInterrupt(err); ask && !errors.Is(err, compose_v2.ErrRunAborted) {
+				return nil, swallowed
+			}
+			if !errors.Is(err, conflict) {
+				return nil, errors.Join(swallowed, err)
+			}
+			return nil, err
 		}
 		if err != nil && compose_v2.MustPropagate(callerCtx, err) {
 			return res, err // 原样传出去了，正常

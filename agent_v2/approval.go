@@ -26,8 +26,8 @@ import (
 type ApprovalMode int
 
 const (
-	// ApprovalAuto 默认——还没形成审批结论的工具调用直接放行（零开销）；先前形成过结论的调用续跑时照样按结论走
-	// （见 approvalDecisionOf）。
+	// ApprovalAuto 默认放行还没形成审批结论的调用（启发式仍可改判）。续跑先核对未完成工具的身份，
+	// 对同一目标沿用已形成的审批结论。
 	ApprovalAuto ApprovalMode = iota
 	// ApprovalAsk 每个业务工具执行前需用户审批（除非启发式放行或已 approve_always）。
 	ApprovalAsk
@@ -60,7 +60,8 @@ const (
 //
 // # 每次工具调用只判一次，判的就是执行的
 //
-// 一次工具调用的内容（`OnToolStart` 改写之后的工具名与参数）在这一批第一次交给工具执行时定下，之后的每次
+// 续跑时框架先核对未完成工具的声明和读写权限。目标变化时返回 compose_v2.ErrGraphIDConflict，
+// 保留原待答问题。一次调用的内容（`OnToolStart` 改写之后的工具名与参数）在这一批第一次交给工具执行时定下，之后的每次
 // 执行都按这份内容（见 saveToolCallContent）；审批结论在第一次形成时随这次调用的审批记录进存档，中断续跑、
 // 失败续跑时原样沿用、不再调启发式（需要配 checkpointer；没配时重试是从头跑的新调用）。所以：
 //   - 启发式判过的、用户在审批问题里看到并批过的，就是实际执行的那一份——续跑时 `OnToolStart` 再改写
@@ -193,12 +194,13 @@ func approvalToolKey(cfg *Config, name, scope string) string {
 const approvalToolWildcard = "\x01*"
 
 // approvalMu 守护 approve_always 规则集的 read-modify-write——fanout 下多 goroutine 可能并发
-// markToolApproved（同 Resume 多工具 approve_always），SetValue/GetValue 各自线程安全但
+// 提交规则（同 Resume 多工具 approve_always），SetValue/GetValue 各自线程安全但
 // get-modify-put 序列需整体串行。
 var approvalMu sync.Mutex
 
 type taskApprovalState struct {
 	rules     map[string]bool
+	cleared   uint64 // 清除长期规则时一并撤销准备中、尚未发布的规则。
 	partition compose_v2.Checkpointer
 	rootNS    string
 }
@@ -210,38 +212,62 @@ func isToolApproved(s *RunSession, cfg *Config, tc schema.ToolCall, scope string
 	if s == nil {
 		return false
 	}
+	key := approvalRulesKey(s.RunID)
 	approvalMu.Lock()
-	defer approvalMu.Unlock()
-	v, _ := s.GetValue(approvalRulesKey(s.RunID))
+	v, _ := s.GetValue(key)
 	state, _ := v.(*taskApprovalState)
-	if state == nil || len(state.rules) == 0 {
+	hasRules := state != nil && len(state.rules) > 0
+	approvalMu.Unlock()
+	if !hasRules {
 		return false
 	}
-	return state.rules[approvalRuleKey(cfg, tc, scope)] || state.rules[approvalToolKey(cfg, tc.Function.Name, scope)+"\x00"+approvalToolWildcard]
-}
-
-// markToolApproved 记一条 don't-ask-again 规则。toolWide=true 时覆盖该工具全部调用。
-func markToolApproved(s *RunSession, cfg *Config, tc schema.ToolCall, scope string, toolWide bool) {
-	if s == nil {
-		return
-	}
+	// 业务指纹回调可能主动清除规则，在锁外调用，随后重新读取当前任务的规则。
+	rule := approvalRuleKey(cfg, tc, scope)
 	approvalMu.Lock()
 	defer approvalMu.Unlock()
+	v, _ = s.GetValue(key)
+	state, _ = v.(*taskApprovalState)
+	return state != nil && (state.rules[rule] || state.rules[approvalToolKey(cfg, tc.Function.Name, scope)+"\x00"+approvalToolWildcard])
+}
+
+// prepareApprovalRule 在派发前算好授权范围。业务提供的指纹函数可能失败，不能在工具执行后再调。
+func prepareApprovalRule(s *RunSession, cfg *Config, tc schema.ToolCall, scope string, toolWide bool) func() {
+	if s == nil {
+		return nil
+	}
 	key := approvalRulesKey(s.RunID)
+	approvalMu.Lock()
+	state := ensureTaskApprovalState(s, key)
+	cleared := state.cleared
+	approvalMu.Unlock()
+	var rule string
+	if toolWide {
+		rule = approvalToolKey(cfg, tc.Function.Name, scope) + "\x00" + approvalToolWildcard
+	} else {
+		rule = approvalRuleKey(cfg, tc, scope)
+	}
+	return func() {
+		approvalMu.Lock()
+		defer approvalMu.Unlock()
+		if state.cleared != cleared {
+			return
+		}
+		if state.rules == nil {
+			state.rules = make(map[string]bool)
+		}
+		state.rules[rule] = true
+	}
+}
+
+// ensureTaskApprovalState 由持有 approvalMu 的调用方使用。根任务回收后的旧引用不会写回新任务。
+func ensureTaskApprovalState(s *RunSession, key string) *taskApprovalState {
 	v, _ := s.GetValue(key)
 	state, _ := v.(*taskApprovalState)
 	if state == nil {
 		state = &taskApprovalState{}
 		s.SetValue(key, state)
 	}
-	if state.rules == nil {
-		state.rules = make(map[string]bool)
-	}
-	if toolWide {
-		state.rules[approvalToolKey(cfg, tc.Function.Name, scope)+"\x00"+approvalToolWildcard] = true
-	} else {
-		state.rules[approvalRuleKey(cfg, tc, scope)] = true
-	}
+	return state
 }
 
 // ClearApprovalRules 丢弃当前任务的长期审批规则。单次工具调用的批准
@@ -255,6 +281,7 @@ func ClearApprovalRules(s *RunSession) {
 	v, _ := s.GetValue(approvalRulesKey(s.RunID))
 	if state, ok := v.(*taskApprovalState); ok {
 		state.rules = nil
+		state.cleared++
 	}
 }
 
@@ -276,13 +303,7 @@ func clearTaskApprovalRules(s *RunSession, runID string) {
 func rememberTaskApprovalRoot(s *RunSession, runID string, partition compose_v2.Checkpointer, ns string) {
 	approvalMu.Lock()
 	defer approvalMu.Unlock()
-	key := approvalRulesKey(runID)
-	v, _ := s.GetValue(key)
-	state, _ := v.(*taskApprovalState)
-	if state == nil {
-		state = &taskApprovalState{}
-		s.SetValue(key, state)
-	}
+	state := ensureTaskApprovalState(s, approvalRulesKey(runID))
 	state.partition, state.rootNS = partition, ns
 }
 
@@ -387,8 +408,8 @@ func markCallApproved(ctx context.Context) {
 // 续跑时被改写成 1000 的参数沿用了启发式对 100 的放行；按内容重判，钩子每次注入新值时每次续跑都重判，
 // 启发式一改口，用户的拒绝就被推翻。
 //
-// readOnly 是这次派发的那件工具有没有声明只读（tool.IsReadOnly），只在 ApprovalAskWrites 档下用到；它跟
-// 结论一起只判一次。仍在等待授权时，派发前另由 bindApprovalAccess 核对出题时的权限。
+// readOnly 是整批预检确认的工具权限。ApprovalAskWrites 据此决定是否提问。
+// 同一次调用只形成一次结论。续跑复用结论前，validateToolContracts 会核对未完成调用的身份。
 func approvalDecisionOf(ctx context.Context, cfg *Config, name string, args map[string]any, readOnly bool) (ApprovalDecision, bool, error) {
 	fns, _ := ctx.Value(callApprovalKey{}).(callApprovalFns)
 	if fns.decided != nil {
@@ -451,6 +472,8 @@ func runHeuristic(ctx context.Context, h ApprovalHeuristic, name string, args ma
 type approvalResult struct {
 	proceed bool            // true → 继续执行工具
 	denyMsg *schema.Message // proceed=false 且 err=nil → 拒绝的 tool_result（回 LLM）
+	// commit 由本次派发的调用方执行。最后一次身份复核拒绝时，不能发布单次批准或长期规则。
+	commit func()
 	// err 非 nil → 这次调用停在审批这一步：*InterruptError（需 caller / 用户审批），或审批启发式 panic。
 	err error
 }
@@ -524,19 +547,17 @@ func checkToolApproval(ctx context.Context, cfg *Config, tc schema.ToolCall, arg
 	if hasAns && ansMsg != nil {
 		option, _ := NormalizeApprovalAnswer(ansMsg.Content) // 认不出时 option 为空，落进下面的拒绝
 		switch option {
-		case ApprovalOptionApprove:
-			markCallApproved(ctx) // 记本调用已批：工具自身再抛中断时重跑不重复要审批
-			return approvalResult{proceed: true}
-		case ApprovalOptionApproveAlways:
-			// 「这件事」——同工具同参数下次不再问，换了参数照样问
-			markToolApproved(session, cfg, tc, ruleScope, false)
-			markCallApproved(ctx)
-			return approvalResult{proceed: true}
-		case ApprovalOptionApproveAlwaysTool:
-			// 「这个工具」——它的任何调用都不再问。用户得显式选这一档才拿得到。
-			markToolApproved(session, cfg, tc, ruleScope, true)
-			markCallApproved(ctx)
-			return approvalResult{proceed: true}
+		case ApprovalOptionApprove, ApprovalOptionApproveAlways, ApprovalOptionApproveAlwaysTool:
+			var publish func()
+			if option != ApprovalOptionApprove {
+				publish = prepareApprovalRule(session, cfg, tc, ruleScope, option == ApprovalOptionApproveAlwaysTool)
+			}
+			return approvalResult{proceed: true, commit: func() {
+				if publish != nil {
+					publish()
+				}
+				markCallApproved(ctx)
+			}}
 		default: // deny / 空 / 未识别 → 拒绝（保守 fail-closed）
 			return approvalResult{denyMsg: markToolDenied(schema.ToolResultMessage(tc.ID,
 				fmt.Sprintf("[tool_denied] 用户拒绝执行工具 %q。不要用同样的参数再试；换一个更稳妥的做法，"+
@@ -548,8 +569,7 @@ func checkToolApproval(ctx context.Context, cfg *Config, tc schema.ToolCall, arg
 	//    经规则放行同样记下「这次调用已准入」：工具之后自己中断、续跑没带原 session 时规则跟着丢了，不记的话这次调用
 	//    被再问一次审批，用户答 deny 就只执行了一半（审计实测）。
 	if isToolApproved(session, cfg, tc, ruleScope) {
-		markCallApproved(ctx)
-		return approvalResult{proceed: true}
+		return approvalResult{proceed: true, commit: func() { markCallApproved(ctx) }}
 	}
 	// 3) 首次 → 抛 InterruptError（Query.InterruptID 填稳定 ID 让 caller 配对答案）
 	question := fmt.Sprintf("是否允许执行工具 %q？参数：%s", name, tc.Function.Arguments)
@@ -582,14 +602,14 @@ func checkToolApproval(ctx context.Context, cfg *Config, tc schema.ToolCall, arg
 
 // WithApprovalMode 设置工具执行审批模式。三档：
 //
-//   - ApprovalAuto（默认）——全放行、零开销
+//   - ApprovalAuto（默认）——未配置启发式时直接放行新调用，仍校验未完成的工具身份
 //   - ApprovalAsk——每个业务工具执行前抛 InterruptError 等调用方审批（骑 HITL Resume 机制，用
 //     WithResumeUserInputs 回注 approve / approve_always / approve_always_tool / deny）
 //   - ApprovalAskWrites——只读放行：声明只读的工具直接执行，其余同 ApprovalAsk
 //
-// 框架工具（ask_user / activate_skill / final_output 等，按实例认）三档下都豁免。审批生效时（非 Auto，或配了
-// 启发式）框架还会在这个 agent 的系统提示里写一段当前审批方式（见 [WithApprovalPrompt]），让模型事先知道
-// 哪些调用会停下来等人、被拒了该怎么办，而不是靠试错。
+// 框架控制工具（ask_user / activate_skill / final_output 等）按实例豁免。run_skill_action 的业务
+// action 仍须经过审批判断。审批生效时（非 Auto，或配了启发式）框架会将当前审批方式写入系统提示
+// （见 [WithApprovalPrompt]），让模型知道哪些调用会等待批准、被拒后该怎么办。
 //
 // **只对设置它的这个 BasicAgent 生效**：编排里的每个 BasicAgent 各自设置；PlanAgent 现造的执行体
 // （TmpSubAgent）经 [WithPlanTmpSubAgentOptions] 设置。

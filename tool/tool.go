@@ -73,7 +73,8 @@ type Categorizer interface {
 // ReadOnlyDeclarer 是可选接口：工具实现它、ReadOnly 返回 true，即声明「本工具不产生副作用」——不写文件、
 // 不改远端状态、不发消息，只读取。
 //
-// 用途是审批：`agent_v2.ApprovalAskWrites` 档下声明只读的工具直接执行，其余的执行前问人。
+// `agent_v2.ApprovalAskWrites` 据此决定是否询问。所有审批模式下，`agent_v2.BasicAgent` 都会核对尚未完成的
+// 业务工具的原始读写权限。注册后请保持声明稳定，ReadOnly 应支持并发读取且没有副作用。
 //
 // **没声明就按有副作用处理**（[IsReadOnly] 返回 false）：拿不准就问，而不是拿不准就放行。反过来的话，
 // 业务加了一个危险工具、忘了声明，就静默绕过了审批。

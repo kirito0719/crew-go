@@ -3407,11 +3407,6 @@ func (a *BasicAgent) makeToolsFn(cfg Config, grants memberGrants, dispatchToolki
 		// Phase 2 Sub-5f: fire fanout event (N>=2 时, EmitFanoutEvent 内部判).
 		// observability 的 OnNodeEvent 识别 → 记 crew.fanout.branches 直方图.
 		EmitFanoutEvent(ctx, FanoutKindToolCalls, len(toolCalls))
-		// 执行闸认的已解锁集：这一批开始前已提交的那份（tools 节点从 channel 读出来放进 ctx），并发分支之前取一次。
-		var revealedAtEntry revealedNames
-		if dispatchDeferred != nil {
-			revealedAtEntry = newRevealedNames(revealedFromChannelCtx(ctx))
-		}
 		// 这一批是不是软降落轮的模型调用产出的（tools 节点从 channel 读出来放进 ctx，见 [withFinalRound]）。从节点交进来的
 		// ctx 读，不从每个调用的 ctx 读——那份经过 OnToolStart 钩子采纳。
 		finalRound := isFinalRound(ctx)
@@ -3446,11 +3441,7 @@ func (a *BasicAgent) makeToolsFn(cfg Config, grants memberGrants, dispatchToolki
 			}
 		}
 
-		eligible := func(name string) bool {
-			return (!finalRound || isFrameworkFinalOutput(dispatchToolkit, name)) &&
-				(!dispatchDeferred[name] || revealedAtEntry[name]) && toolBindingFrom(ctx).allows(name)
-		}
-		if err := validateToolContracts(ctx, dispatchToolkit, toolCalls, records, eligible, len(cfg.ToolMiddlewares) > 0); err != nil {
+		if err := validateToolContracts(ctx, dispatchToolkit, toolCalls, records, dispatchDeferred, len(cfg.ToolMiddlewares) > 0); err != nil {
 			return nil, err
 		}
 		runOne := func(callCtx context.Context, tc schema.ToolCall, idx int, record *toolCallRecord, save func() bool) (oc outcome) {
@@ -3516,10 +3507,10 @@ func (a *BasicAgent) makeToolsFn(cfg Config, grants memberGrants, dispatchToolki
 			// 框架铸的工具不在名单里（collectDeferred 跳过它们），防宽 Deferred 谓词误配置下框架工具进了
 			// bind list 却在 dispatch 侧被拒执行。
 			//
-			// 闸认的是这一批开始前已提交的解锁集（revealedAtEntry），不认同一批里检索正在记的：同一批里
+			// 预检认的是这一批开始前已提交的解锁集，不认同一批里检索正在记的：同一批里
 			// 检索并直调刚解锁的工具一律被拒，从下一批起可调（模型在这一批里本来就看不到它）。曾经认的是
 			// 同一批里检索正在往里加的那份，放不放行取决于并发调度。
-			if dispatchDeferred[tc.Function.Name] && !revealedAtEntry[tc.Function.Name] {
+			if record.notRevealed {
 				// finding 3: 同 invalid_arguments——LLM 硬调未解锁工具是失败的 tool call
 				msg := fmt.Sprintf("工具 %q 未解锁——请先调 tool_search(query) 检索解锁后再调用。", tc.Function.Name)
 				return outcome{toolMsg: failedToolResult(tc.ID, "tool_not_revealed", msg)}
@@ -3533,7 +3524,7 @@ func (a *BasicAgent) makeToolsFn(cfg Config, grants memberGrants, dispatchToolki
 				return outcome{toolMsg: failedToolResult(tc.ID, ToolNotAvailableErrCode, msg)}
 			}
 			// **工具审批 gate（harness P1）**：业务工具执行前查审批决策链（ApprovalMode!=Auto
-			// 或有 heuristic 时才有实际开销，默认 Auto 路径零开销）。Ask 未 resume → InterruptError
+			// 或有 heuristic 时才对新调用做审批决策）。Ask 未 resume → InterruptError
 			// （下方 fanout 收集 + MergeInterrupts 多工具一次问完）；拒绝 → 工具级 error 回 LLM
 			// （复用 tool_denied 范式，不 abort 整 Run）。
 			// 审批结论与批准状态也随单次调用保存。审批之后工具仍可能挂起。
@@ -3561,9 +3552,10 @@ func (a *BasicAgent) makeToolsFn(cfg Config, grants memberGrants, dispatchToolki
 			})
 			// 本次的权限和声明已在整批派发前核对过，审批不再重新读取可变的声明。
 			target := dispatchToolkit.Get(tc.Function.Name)
-			readOnly := record.ApprovalReadOnly != nil && *record.ApprovalReadOnly
+			readOnly := strings.HasPrefix(record.Contract, readContractPrefix)
+			checkAccess := readOnly || strings.HasPrefix(record.Contract, writeContractPrefix)
 			scopedTool, conversation := target.(*conversationTool)
-			liveRead := conversation && readOnly
+			liveRead := conversation && readOnly && record.endpoint == nil
 			var approvalScope string
 			if conversation {
 				approvalScope = scopedTool.approvalScope
@@ -3572,11 +3564,31 @@ func (a *BasicAgent) makeToolsFn(cfg Config, grants memberGrants, dispatchToolki
 				approvalScope = identityString(skillName, actionName)
 			}
 			exempt := record.endpoint != nil || minted && approvalScope == ""
-			if ar := checkToolApproval(callCtx, &cfg, tc, args, approvalScope, record.Contract, exempt, readOnly); ar.err != nil {
+			ar := checkToolApproval(callCtx, &cfg, tc, args, approvalScope, record.Contract, exempt, readOnly)
+			if ar.err != nil {
 				return outcome{err: ar.err}
 			} else if !ar.proceed {
 				return outcome{toolMsg: ar.denyMsg}
 			}
+			// 只有派发前明确发现目标变更，才保留本调用原来的问题并丢弃新批准。
+			// 工具或中间件已经接手后再挂起、失败，仍须沿用本次批准。后台任务不写节点账项。
+			instance := batch.callInstanceID(idx)
+			defer func() {
+				var conflict toolDispatchConflict
+				if oc.err != nil && errors.As(oc.err, &conflict) && conflict.instance == instance {
+					rejection := conflict.reject(ctx, record)
+					if oc.err == conflict {
+						oc.err = rejection
+					} else {
+						// 中间件可能同时报告终局，交给整批错误仲裁保留其优先级。
+						oc.err = errors.Join(rejection, oc.err)
+					}
+					return
+				}
+				if ar.commit != nil {
+					ar.commit()
+				}
+			}()
 			// 工具体的私有态按工具名再分一层（tool_call 的分域只有 (tc.ID, 批内下标)）：工具名在这一批
 			// 第一次执行时定下、续跑不变（见 saveToolCallContent），这一层让「新工具不读旧工具的记录」
 			// 不依赖那份记录，跟工具账（toolMemoContext 带名字）同一个理由。改写曾经在续跑时生效，那时新工具
@@ -3595,13 +3607,17 @@ func (a *BasicAgent) makeToolsFn(cfg Config, grants memberGrants, dispatchToolki
 			recalledTimeout := false
 			replayEndpoint := record.endpoint
 			invokeWith := func(record bool) func(c, guard context.Context) (*tool.Result, error) {
-				return func(c, guard context.Context) (*tool.Result, error) {
+				return func(c, guard context.Context) (result *tool.Result, invokeErr error) {
 					callTool := ToolEndpoint(func(ctx context.Context, name string, a map[string]any) (*tool.Result, error) {
 						if err := compose_v2.CheckCheckpointTaskLease(ctx); err != nil {
 							return nil, err
 						}
 						if !record && compose_v2.GetOwner(ctx) != compose_v2.GetOwner(c) {
 							return tool.Failure(tool.ErrCodeInvalidArguments, "可后台调用须沿用当前调用的主体"), nil
+						}
+						// 预检后启发式和中间件仍可能改变同一实例的声明。只在真正调用端点前复核。
+						if checkAccess && tool.IsReadOnly(target) != readOnly {
+							return nil, toolDispatchConflict{instance: instance, reason: fmt.Sprintf("tool %q at index %d changed its access before dispatch", name, idx)}
 						}
 						return dispatchToolkit.Call(ctx, name, a)
 					})
@@ -3626,8 +3642,17 @@ func (a *BasicAgent) makeToolsFn(cfg Config, grants memberGrants, dispatchToolki
 						}
 						return callTool(adopt(ctx), name, a)
 					})
-					guarded, check := guardControlFlow(guard, adopting)
-					return tool.NormalizeResult(check(chainToolMiddlewares(cfg.ToolMiddlewares, guarded)(mwCtx, tc.Function.Name, args)))
+					guarded, check := guardControlFlow(guard, adopting, instance)
+					// 中间件在 next 返回后 panic 也要核对端点已经报告的冲突。同步和后台各自在执行方收尾。
+					defer func() {
+						if r := recover(); r != nil {
+							pe := panicerr.New(r)
+							result, invokeErr = nil, panicerr.Wrap(fmt.Sprintf("tool %q panic recovered", tc.Function.Name), pe)
+							panicerr.Log(c, slog.LevelError, "agent_v2: 工具中间件 panic，已转成错误", pe, panicerr.KeyError, invokeErr.Error())
+						}
+						result, invokeErr = tool.NormalizeResult(check(result, invokeErr))
+					}()
+					return chainToolMiddlewares(cfg.ToolMiddlewares, guarded)(mwCtx, tc.Function.Name, args)
 				}
 			}
 			var res *tool.Result
@@ -3834,6 +3859,19 @@ func (a *BasicAgent) makeToolsFn(cfg Config, grants memberGrants, dispatchToolki
 				return oc.err
 			})
 			oc.signals = sigs
+			// 单个工具也能合并多次 Ask。只取错误树中第一个中断会让后续问题在身份冲突时丢失。
+			if oc.err != nil {
+				ie, ok := compose_v2.IsInterrupt(compose_v2.PickFanoutError([]error{oc.err}))
+				if ok {
+					record.PendingIDs = nil
+					for _, q := range ie.AllQueries() {
+						if q != nil && q.InterruptID != "" {
+							record.PendingIDs = append(record.PendingIDs, q.InterruptID)
+						}
+					}
+					save()
+				}
+			}
 			// 参考文档的读取标记随结果重放，供续跑时的去重读取使用。
 			target := dispatchToolkit.Get(tc.Function.Name)
 			_, referenceRead := target.(*skillReferenceTool)
@@ -3844,6 +3882,7 @@ func (a *BasicAgent) makeToolsFn(cfg Config, grants memberGrants, dispatchToolki
 			minted := isFrameworkMintedIn(dispatchToolkit, tc.Function.Name)
 			if oc.err == nil && oc.toolMsg != nil && !oc.replayed &&
 				(referenceRead || search != nil || replayableToolResult(target, oc.toolMsg, minted, oc.signals)) {
+				record.PendingIDs = nil
 				record.Result = &toolMemoEntry{ToolMsg: oc.toolMsg, BodyMsg: oc.bodyMsg, Signals: oc.signals, Search: search}
 				if save() && !minted && len(cfg.ToolMiddlewares) > 0 {
 					// 工具账已接管重放。清除中间件端点的原值，免得被裁剪的附件随存档保留第二份。

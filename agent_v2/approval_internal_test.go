@@ -40,6 +40,36 @@ func TestFrameworkMinted_ByInstanceNotName(t *testing.T) {
 	}
 }
 
+// markToolApproved 为规则查询和回收用例预置已提交的授权。
+func markToolApproved(s *RunSession, cfg *Config, tc schema.ToolCall, scope string, toolWide bool) {
+	if publish := prepareApprovalRule(s, cfg, tc, scope, toolWide); publish != nil {
+		publish()
+	}
+}
+
+func TestApprovalRule_ClearWhileDispatching(t *testing.T) {
+	s := NewRunSession()
+	call := schema.ToolCall{Function: schema.FunctionCall{Name: "lookup", Arguments: "{}"}}
+	cfg := &Config{}
+	publish := prepareApprovalRule(s, cfg, call, "", true)
+	ClearApprovalRules(s)
+	publish()
+	if isToolApproved(s, cfg, call, "") {
+		t.Fatal("派发结束后恢复了已经清除的授权")
+	}
+	markToolApproved(s, cfg, call, "", true)
+	if !isToolApproved(s, cfg, call, "") {
+		t.Fatal("主动清除后应可重新授权")
+	}
+	cfg.ApprovalScope = func(schema.ToolCall) string {
+		ClearApprovalRules(s)
+		return "lookup"
+	}
+	if isToolApproved(s, cfg, call, "") {
+		t.Fatal("计算授权范围时已经撤销的规则仍然生效")
+	}
+}
+
 // TestToolApprovedRule don't-ask-again 规则的两档语义：**这件事** vs **这个工具**。
 //
 // 核心是空间维度：一条授权的有效期不该长于「用户还能预期到这个动作会发生」的范围。

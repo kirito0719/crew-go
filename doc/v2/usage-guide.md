@@ -341,7 +341,7 @@ if errors.Is(err, compose_v2.ErrCheckpointStale) {
 
 ### 工具执行审批（HITL 权限层，BasicAgent，可选）
 
-`WithApprovalMode(ApprovalAsk)` 让每个**业务**工具执行前抛 `InterruptError` 等 caller 审批——复用 HITL Resume 机制（ask_user 同款稳定 ID + cp 挂起）。默认 `ApprovalAuto`：还没形成审批结论的调用直接放行、零开销。框架工具（ask_user / activate_skill / …）豁免。
+`WithApprovalMode(ApprovalAsk)` 默认在业务工具执行前抛出 `InterruptError`，调用方按问题 ID 续跑。默认模式 `ApprovalAuto` 在未配置启发式时直接放行新调用。框架控制工具按实例豁免。
 
 ```go
 ag := agent_v2.NewBasicAgent(
@@ -394,13 +394,13 @@ if ie, ok := compose_v2.IsInterrupt(err); ok {
 - **一次调用只准入一次**：经启发式 / 模式默认判 Allow、用户批准、approve_always 规则放行，任何一条路准入之后，续跑都不再问、不再被推翻——调用方续跑时对同一个审批 ID 改答 deny 不推翻（工具可能已经开始执行，推翻就只执行了一半），不带原 session 续跑、规则丢了也不再问。
 - **审批配置在 Run 与 Resume 之间变化**。同一目标已经获准或被拒的调用沿用原结论。此前未启用审批，且工具尚无回执时，续跑按新配置判断。工具体可能在首次中断前已完成部分操作，应用应核实副作用。已落档的同步端点只向中间件重放回执，启用审批也不会为已执行的操作补问。审批问题与工具自身提问分别寻址。
 - **业务工具与 skill action 受审批**。`run_skill_action` 按当前审批模式处理，工具级长期放行只覆盖同一个 skill/action。框架的 `ask_user`、`activate_skill`、`tool_search`、`transfer_to_agent`、`route_to` 和结构化输出的 `final_output` 按实例豁免。业务注册的同名工具照常审批。框架工具的中间件、超时、截断和工具账规则继续按实例判定。
-- fanout 多工具同需审批 → `MergeInterrupts` 一次问完；`ApprovalAuto`（默认）且没配启发式时，还没形成结论的调用直接放行、零开销。
+- 多个工具同时需要审批时，`MergeInterrupts` 合并问题，各自按原 ID 回答。
 
 #### 工具声明和参数
 
 一次 `BasicAgent.Run` 或 `Resume` 使用同一份工具实例列表。`Toolkit.Register` 替换同名工具后，下次进入才会看到新实例。工具注册后应保持名称、说明、只读声明和输入 schema 不变。模型和工具目录的调用方可修改拿到的 schema 副本。
 
-等待审批时读写权限变化，整批调用会在派发前停止。两种长期授权都按权限和声明隔离，后续写调用不能沿用原只读授权。`run_skill_action` 还核对[选中 action 的声明](skill.md)。旧档处理见[恢复身份](checkpoint.md#43-graphid-防串台)。
+恢复时，框架在整批派发前核对未完成业务工具的声明和读写权限。等待审批、已经批准、自动放行或工具自身提问时都适用。预检发现变化会停止整批派发，保留原问题。换回原工具后可用同一个问题 ID 续跑。两种长期授权都按权限和声明隔离，后续写调用不能沿用原只读授权。`run_skill_action` 还核对[选中 action 的声明](skill.md)。旧档处理见[恢复身份](checkpoint.md#43-graphid-防串台)。
 
 模型参数按一个 JSON 对象解码，`schema.FunctionCall.ParseArguments`、审批策略、中间件和工具看到的数字类型为 `json.Number`，嵌套数组和对象也适用。已有 `v.(float64)` 断言需要更新。用 `n.String()` 取得原始十进制表示，用 `n.Int64()` 读取范围内的整数字面量。直接调用 `Toolkit.Call` 仍由调用方决定参数类型。
 

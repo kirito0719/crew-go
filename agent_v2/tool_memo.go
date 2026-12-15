@@ -21,28 +21,18 @@ type toolCallMemo struct {
 
 // toolCallRecord 属于一次节点执行中的一个工具调用，审批与产出随这一格进入存档。
 type toolCallRecord struct {
+	// notRevealed 由原轮的延迟名单和已提交的解锁集推导，只用于本次派发。
+	notRevealed bool
 	// 预检时已读出的端点记录只供本次执行使用。存档的唯一来源是 endpointRecordStep。
 	endpoint *endpointRecord
 	Contract string            `json:"contract,omitempty"`
 	Result   *toolMemoEntry    `json:"result,omitempty"`
 	Approved bool              `json:"approved,omitempty"`
 	Decision *ApprovalDecision `json:"decision,omitempty"`
-	// ApprovalReadOnly 记录形成审批决定时的权限。nil 表示旧记录没有证明，不能代替显式的可写声明。
+	// ApprovalReadOnly 仅读取将权限与声明摘要分开保存的旧账。新账统一写入 Contract。
 	ApprovalReadOnly *bool `json:"approval_read_only,omitempty"`
-}
-
-// bindApprovalAccess 只在形成审批决定前取当前权限。问题一经发出，只能由权限相同的目标接收答案。
-// 已准入的调用保留原判定，避免工具自己的答复被当成审批。
-func (r *toolCallRecord) bindApprovalAccess(target tool.Tool) bool {
-	if r.Decision == nil {
-		readOnly := tool.IsReadOnly(target)
-		r.ApprovalReadOnly = &readOnly
-		return true
-	}
-	if r.Approved || *r.Decision == ApprovalDecisionAllow || *r.Decision == ApprovalDecisionDeny {
-		return true
-	}
-	return r.ApprovalReadOnly != nil && *r.ApprovalReadOnly == tool.IsReadOnly(target)
+	// PendingIDs 只记录本调用上次实际抛出的问题。普通业务提问未必带工具实例 ID。
+	PendingIDs []string `json:"pending_ids,omitempty"`
 }
 
 // toolMemoEntry 一个已完成 tool_call 的产出。

@@ -2,6 +2,7 @@ package agent_v2_test
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -144,8 +145,9 @@ func TestApprovalAskWrites_HeuristicOverridesReadOnly(t *testing.T) {
 
 // flipTool 的只读声明可以在两次执行之间改；它第一次执行时自己提问。
 type flipTool struct {
-	ro    *atomic.Bool
-	calls atomic.Int32
+	ro      *atomic.Bool
+	entries atomic.Int32
+	calls   atomic.Int32
 }
 
 func (t *flipTool) Name() string                { return "lookup" }
@@ -153,6 +155,7 @@ func (t *flipTool) Description() string         { return "lookup" }
 func (t *flipTool) InputSchema() map[string]any { return map[string]any{"type": "object"} }
 func (t *flipTool) ReadOnly() bool              { return t.ro.Load() }
 func (t *flipTool) Call(ctx context.Context, _ map[string]any) (*tool.Result, error) {
+	t.entries.Add(1)
 	ans, err := compose_v2.Ask(ctx, &compose_v2.AskQuery{Question: "查哪个范围？"})
 	if err != nil {
 		return nil, err
@@ -161,17 +164,21 @@ func (t *flipTool) Call(ctx context.Context, _ map[string]any) (*tool.Result, er
 	return tool.Success("scope=" + ans.Content), nil
 }
 
-// 每次调用只判一次：放行的结论随这次调用记下，续跑时工具改了声明也不推翻（不会在用户答完工具自己的问题后
-// 又冒出一个审批问题）。
+// 审批只判一次。权限变化时不交付答案，恢复原声明后沿用原决定。
 func TestApprovalAskWrites_DecisionFormedOnce(t *testing.T) {
 	ro := &atomic.Bool{}
 	ro.Store(true)
 	ft := &flipTool{ro: ro}
+	var decisions atomic.Int32
 	tk := tool.NewToolkit()
 	tk.Register(ft)
 	ag := agent_v2.NewBasicAgent(
 		agent_v2.WithName("ro_once"), agent_v2.WithToolkit(tk), agent_v2.WithMaxRounds(4),
 		agent_v2.WithApprovalMode(agent_v2.ApprovalAskWrites),
+		agent_v2.WithApprovalHeuristic(func(context.Context, string, map[string]any) agent_v2.ApprovalDecision {
+			decisions.Add(1)
+			return agent_v2.ApprovalDecisionDefault
+		}),
 		agent_v2.WithModel(newStubModel([]*schema.Message{toolCallsMessage("lookup"), schema.AssistantMessage("done")})),
 	)
 	ctx := compose_v2.WithCheckpointerCtx(context.Background(), compose_v2.NewInMemoryCheckpointer())
@@ -181,13 +188,17 @@ func TestApprovalAskWrites_DecisionFormedOnce(t *testing.T) {
 	if !ok || ie.AllQueries()[0].Reason == agent_v2.ApprovalInterruptReason {
 		t.Fatalf("第一次停下该是工具自己的提问（只读放行、不审批），实际 %v", err)
 	}
-	ro.Store(false) // 两次执行之间改了声明
-	if _, err := ag.Resume(ctx, sess.RunID, agent_v2.WithResumeUserInputs(map[string]*schema.Message{
-		ie.AllQueries()[0].InterruptID: schema.UserMessage("全部")})); err != nil {
-		t.Fatalf("放行的结论记下了，续跑不该再问审批，实际 %v", err)
+	answer := agent_v2.WithResumeUserInputs(map[string]*schema.Message{
+		ie.AllQueries()[0].InterruptID: schema.UserMessage("全部")})
+	ro.Store(false)
+	_, err = ag.Resume(ctx, sess.RunID, answer)
+	if !errors.Is(err, compose_v2.ErrGraphIDConflict) || ft.calls.Load() != 0 || decisions.Load() != 1 {
+		t.Fatalf("权限变化后错误 %v，执行 %d，决策 %d", err, ft.calls.Load(), decisions.Load())
 	}
-	if ft.calls.Load() != 1 {
-		t.Errorf("工具该执行完一次，实际 %d", ft.calls.Load())
+	ro.Store(true)
+	_, err = ag.Resume(ctx, sess.RunID, answer)
+	if err != nil || ft.calls.Load() != 1 || decisions.Load() != 1 {
+		t.Fatalf("还原权限后错误 %v，执行 %d，决策 %d", err, ft.calls.Load(), decisions.Load())
 	}
 }
 
