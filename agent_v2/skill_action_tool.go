@@ -2,7 +2,9 @@ package agent_v2
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -17,58 +19,77 @@ import (
 const RunSkillActionToolName = "run_skill_action"
 
 // skillActionTool 是 run_skill_action 工具：LLM 传 (skill, action, args) → 框架调
-// SkillBox.RunSkillAction → 结果回灌 LLM。框架只在有 ≥1 个带 action 的 skill 时挂出（boxHasActions）。
+// SkillBox.RunSkillAction → 结果回灌 LLM。框架只在有可调 action 时挂出。
 //
 // 与 activate_skill 不冲突：两工具职责正交——activate_skill 管 body/上下文（inline/fork），
 // run_skill_action 管 declared go-func action（确定性执行）。一个 skill 可既能激活又有 action。
 type skillActionTool struct {
-	box skill.SkillBox
+	box         skill.SkillBox
+	description string
+	contracts   map[string]string // 按 skill 和 action 分开，未选中的 action 不参与逐项核验
 }
 
+// 展示文本和审批依据来自同一份目录。
 func newSkillActionTool(box skill.SkillBox) *skillActionTool {
-	return &skillActionTool{box: box}
-}
-
-func (t *skillActionTool) Name() string { return RunSkillActionToolName }
-
-// Description 列出可运行的 action（skill/action + 描述 + 参数 schema）。禁止 LLM 调
-// （DisableModelInvocation）的 skill 的 action 不列出。
-func (t *skillActionTool) Description() string {
 	type entry struct {
-		skill, action, desc string
-		schema              map[string]any
+		skill  string
+		action skill.SkillActionDescriptor
+	}
+	t := &skillActionTool{box: box, contracts: make(map[string]string)}
+	if isFrameworkNil(box) {
+		return t
 	}
 	var entries []entry
-	for _, s := range t.box.ListSkills() {
+	for _, s := range box.ListSkills() {
 		if s.DisableModelInvocation {
 			continue
 		}
-		for _, a := range t.box.ListSkillActions(s.Name) {
-			entries = append(entries, entry{s.Name, a.Name, a.Description, a.ArgumentsSchema})
+		for _, a := range box.ListSkillActions(s.Name) {
+			entries = append(entries, entry{s.Name, a})
 		}
 	}
 	sort.Slice(entries, func(i, j int) bool {
 		if entries[i].skill != entries[j].skill {
 			return entries[i].skill < entries[j].skill
 		}
-		return entries[i].action < entries[j].action
+		return entries[i].action.Name < entries[j].action.Name
 	})
 	var b strings.Builder
 	b.WriteString("运行某个 skill 暴露的 action（确定性执行：跑进程内 Go 函数，区别于 activate_skill 注入上下文）。可运行的 action：\n")
 	for _, e := range entries {
-		b.WriteString("- " + e.skill + " / " + e.action)
-		if e.desc != "" {
-			b.WriteString("：" + e.desc)
+		a := e.action
+		b.WriteString("- " + e.skill + " / " + a.Name)
+		if a.Description != "" {
+			b.WriteString("：" + a.Description)
 		}
-		if len(e.schema) > 0 {
-			if js, err := json.Marshal(e.schema); err == nil {
-				b.WriteString("（args: " + string(js) + "）")
+		var params string
+		if len(a.ArgumentsSchema) > 0 {
+			// 无法编码的 schema 沿用 SkillBox 的省略约定，摘要也只包含展示出的参数。
+			if js, err := json.Marshal(a.ArgumentsSchema); err == nil {
+				params = string(js)
+				b.WriteString("（args: " + params + "）")
 			}
 		}
 		b.WriteByte('\n')
+		id := identityString(e.skill, a.Name)
+		t.contracts[id] = fmt.Sprintf("action:%x", sha256.Sum256([]byte(identityString(id, a.Description, a.Runtime, params))))
 	}
-	return b.String()
+	t.description = b.String()
+	return t
 }
+
+// 内置目录已经由 buildComposeGraph 固定版本。自定义目录可以变化，需要在派发前重新取声明。
+// 最后一次核验与真正执行之间的原子性仍须由自定义实现保证。
+func (t *skillActionTool) current() *skillActionTool {
+	if _, fixed := t.box.(*skill.DefaultSkillBox); fixed {
+		return t
+	}
+	return newSkillActionTool(t.box)
+}
+
+func (t *skillActionTool) Name() string { return RunSkillActionToolName }
+
+func (t *skillActionTool) Description() string { return t.description }
 
 func (t *skillActionTool) InputSchema() map[string]any {
 	return map[string]any{
@@ -93,7 +114,10 @@ func (t *skillActionTool) Call(ctx context.Context, args map[string]any) (*tool.
 	if skillName == "" || actionName == "" {
 		return tool.Failure(tool.ErrCodeInvalidArguments, "run_skill_action 需要 skill + action"), nil
 	}
-	actionArgs, _ := args["args"].(map[string]any)
+	actionArgs, ok := args["args"].(map[string]any)
+	if _, present := args["args"]; present && !ok {
+		return tool.Failure(tool.ErrCodeInvalidArguments, "run_skill_action 的 args 须为对象"), nil
+	}
 
 	// DisableModelInvocation gate（同 activate_skill）：该 skill 禁止 LLM 调则其 action 也不可调。
 	for _, s := range t.box.ListSkills() {
@@ -103,6 +127,16 @@ func (t *skillActionTool) Call(ctx context.Context, args map[string]any) (*tool.
 		}
 	}
 
+	id := identityString(skillName, actionName)
+	declared, ok := t.contracts[id]
+	if !ok {
+		return tool.Failure(tool.ErrCodeNotFound, fmt.Sprintf("run_skill_action %s/%s 未声明", skillName, actionName)), nil
+	}
+	if t.current().contracts[id] != declared {
+		// 审批启发式也可能间接导致自定义目录换版。即便整批已通过预检也不能交付给新版。
+		saved, _ := ctx.Value(toolRestoreKey{}).(*compose_v2.Checkpoint)
+		return nil, compose_v2.RejectCheckpointIdentity(saved, fmt.Sprintf("skill action %q/%q changed after approval", skillName, actionName))
+	}
 	res, err := t.box.RunSkillAction(ctx, skillName, actionName, actionArgs)
 	if err != nil {
 		// 必传的错原样往上走（compose_v2.MustPropagate）：中断（业务 ActionFunc 抛 InterruptError
@@ -116,18 +150,21 @@ func (t *skillActionTool) Call(ctx context.Context, args map[string]any) (*tool.
 		if compose_v2.MustPropagate(ctx, err) {
 			return nil, err
 		}
-		// ErrSkillActionNotFound / 业务错 → 反馈 LLM（非 abort）。
-		return tool.Failure(tool.ErrCodeNotFound,
+		code := tool.ErrCodeInternal
+		if errors.Is(err, skill.ErrSkillActionNotFound) {
+			code = tool.ErrCodeNotFound
+		}
+		return tool.Failure(code,
 			fmt.Sprintf("run_skill_action %s/%s: %v", skillName, actionName, err)), nil
 	}
-	return tool.Success(formatActionResult(res)), nil
+	if res == nil {
+		return tool.NormalizeResult(nil, nil)
+	}
+	return formatActionResult(res), nil
 }
 
-// formatActionResult 把 SkillExecutionResult 格式化成回灌 LLM 的文本（结构化字段汇总）。
-func formatActionResult(res *skill.SkillExecutionResult) string {
-	if res == nil {
-		return "(no result)"
-	}
+// formatActionResult 在进入工具账之前确定成败。钩子、上行信号和模型都消费同一份结构化结果。
+func formatActionResult(res *skill.SkillExecutionResult) *tool.Result {
 	var b strings.Builder
 	if res.Output != "" {
 		b.WriteString(res.Output)
@@ -144,7 +181,7 @@ func formatActionResult(res *skill.SkillExecutionResult) string {
 		}
 		b.WriteString("[stderr] " + res.Stderr)
 	}
-	if !res.Success {
+	if !res.Success || res.ExitCode != 0 || res.Error != "" || res.ErrorCode != "" {
 		msg := res.Error
 		if msg == "" {
 			msg = "action failed"
@@ -153,27 +190,16 @@ func formatActionResult(res *skill.SkillExecutionResult) string {
 			msg = fmt.Sprintf("%s (exit %d)", msg, res.ExitCode)
 		}
 		if b.Len() > 0 {
-			return "[failed] " + msg + "\n" + b.String()
+			msg += "\n" + b.String()
 		}
-		return "[failed] " + msg
+		code := res.ErrorCode
+		if code == "" {
+			code = "failed"
+		}
+		return tool.Failure(code, msg)
 	}
 	if b.Len() == 0 {
-		return "(action succeeded, no output)"
+		return tool.Success("(action succeeded, no output)")
 	}
-	return b.String()
-}
-
-// boxHasActions 判断 box 是否有 ≥1 个**可被 LLM 调**的带 action skill（决定是否挂
-// run_skill_action 工具）。跳过 DisableModelInvocation 的 skill——全禁则不挂工具（与
-// Description/Call 的 gate 一致，避免挂个空壳工具）。
-func boxHasActions(box skill.SkillBox) bool {
-	for _, s := range box.ListSkills() {
-		if s.DisableModelInvocation {
-			continue
-		}
-		if len(box.ListSkillActions(s.Name)) > 0 {
-			return true
-		}
-	}
-	return false
+	return tool.Success(b.String())
 }

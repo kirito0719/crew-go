@@ -81,8 +81,13 @@ type DefaultSkillBox struct {
 	reloadMu  sync.Mutex
 	catalog   atomic.Pointer[skillCatalog]
 
-	actionFuncs    map[string]ActionFunc              // key = actionKey(skill, action)，go runtime 进程内实现
-	pendingActions map[string][]SkillActionDescriptor // 选项期注册、scan 后并入对应 skill.actions
+	pendingActions map[string][]registeredAction // 构造时按 skill 注册，扫描后随目录一起发布
+}
+
+// registeredAction 让展示、版本摘要和执行都引用同一条注册记录。目录版本只编码公开声明。
+type registeredAction struct {
+	SkillActionDescriptor
+	fn ActionFunc
 }
 
 type skillCatalog struct {
@@ -98,7 +103,7 @@ type loadedSkill struct {
 	prompt     string // SKILL.md body 内容
 	matchText  string // 用于关键词匹配的拼接文本
 	resources  []SkillResource
-	actions    []SkillActionDescriptor
+	actions    []registeredAction
 }
 
 // SkillBoxOption 是 DefaultSkillBox 的构造选项。
@@ -134,16 +139,13 @@ func WithAllowList(names []string) SkillBoxOption {
 	}
 }
 
-// actionKey 拼 (skillName, actionName) 为 actionFuncs map 的 key。
-func actionKey(skillName, actionName string) string { return skillName + "\x00" + actionName }
-
 // WithSkillActionFunc 注册一个 go runtime 的进程内 action（descriptor 元数据 + Go 实现）。
 // 创建选项时保存 descriptor 的独立快照。
-// desc.Runtime 留空默认 "go"。同 (skillName, desc.Name) 重复注册后者覆盖实现、descriptor 不重复加。
+// desc.Runtime 留空默认 "go"。同 (skillName, desc.Name) 重复注册时，后者原位替换声明和实现。
 // fn 为 nil 或 desc.Name 为空时静默忽略。
 //
-// **skillName 必须对应一个已加载的 skill**（有 SKILL.md 且过 allow-list）——注册到未加载 skill
-// 的 action 静默不生效（ListSkillActions / RunSkillAction 都看不到，typo skill 名时无运行时报错）。
+// skillName 必须对应一个已加载的文件或内存 skill。未加载或被允许名单排除的 skill
+// 不会发布 action，ListSkillActions 和 RunSkillAction 都看不到它。
 func WithSkillActionFunc(skillName string, desc SkillActionDescriptor, fn ActionFunc) SkillBoxOption {
 	if fn == nil || desc.Name == "" {
 		return func(*DefaultSkillBox) {}
@@ -154,17 +156,21 @@ func WithSkillActionFunc(skillName string, desc SkillActionDescriptor, fn Action
 	desc.ArgumentsSchema = snapshotActionSchema(desc.ArgumentsSchema)
 	desc.Examples = slices.Clone(desc.Examples)
 	return func(b *DefaultSkillBox) {
-		if b.actionFuncs == nil {
-			b.actionFuncs = make(map[string]ActionFunc)
-		}
 		if b.pendingActions == nil {
-			b.pendingActions = make(map[string][]SkillActionDescriptor)
+			b.pendingActions = make(map[string][]registeredAction)
 		}
-		key := actionKey(skillName, desc.Name)
-		if _, dup := b.actionFuncs[key]; !dup {
-			b.pendingActions[skillName] = append(b.pendingActions[skillName], desc)
+		entry := registeredAction{SkillActionDescriptor: desc, fn: fn}
+		list := b.pendingActions[skillName]
+		for i := range list {
+			if list[i].Name == desc.Name {
+				// 已发布的目录可能仍在使用原切片。
+				list = slices.Clone(list)
+				list[i] = entry
+				b.pendingActions[skillName] = list
+				return
+			}
 		}
-		b.actionFuncs[key] = fn
+		b.pendingActions[skillName] = append(list, entry)
 	}
 }
 
@@ -212,7 +218,7 @@ func (b *DefaultSkillBox) Snapshot() (*DefaultSkillBox, string) {
 	if !b.hotReload {
 		return b, catalog.revision
 	}
-	view := &DefaultSkillBox{name: b.name, rootDir: b.rootDir, actionFuncs: b.actionFuncs}
+	view := &DefaultSkillBox{name: b.name, rootDir: b.rootDir}
 	view.catalog.Store(catalog)
 	return view, catalog.revision
 }
@@ -320,9 +326,13 @@ func copySkillDescriptor(desc SkillDescriptor) SkillDescriptor {
 	return desc
 }
 
-func copySkillActions(src []SkillActionDescriptor) []SkillActionDescriptor {
-	out := slices.Clone(src)
+func copySkillActions(src []registeredAction) []SkillActionDescriptor {
+	if src == nil {
+		return nil
+	}
+	out := make([]SkillActionDescriptor, len(src))
 	for i := range out {
+		out[i] = src[i].SkillActionDescriptor
 		out[i].ArgumentsSchema = copyActionSchema(out[i].ArgumentsSchema)
 		out[i].Examples = slices.Clone(out[i].Examples)
 	}
@@ -339,11 +349,7 @@ func (b *DefaultSkillBox) RunSkillAction(ctx context.Context, skillName, actionN
 	}
 	switch ActionRuntime(desc.Runtime) {
 	case RuntimeGo, "":
-		fn := b.actionFuncs[actionKey(skillName, actionName)]
-		if fn == nil {
-			return nil, fmt.Errorf("%w: go action %s/%s has no registered func (use WithSkillActionFunc)", ErrSkillActionNotFound, skillName, actionName)
-		}
-		return fn(ctx, arguments)
+		return desc.fn(ctx, arguments)
 	default:
 		// 仅支持 go runtime——非法 runtime（不应出现，go-func 注册恒置 "go"）wrap 哨兵让业务 errors.Is 归类。
 		return nil, fmt.Errorf("%w: %s/%s unsupported runtime %q", ErrSkillActionNotFound, skillName, actionName, desc.Runtime)
@@ -351,7 +357,7 @@ func (b *DefaultSkillBox) RunSkillAction(ctx context.Context, skillName, actionN
 }
 
 // findAction 在指定 skill 的 actions 里按名找 descriptor，未找到返 nil。
-func (b *DefaultSkillBox) findAction(skillName, actionName string) *SkillActionDescriptor {
+func (b *DefaultSkillBox) findAction(skillName, actionName string) *registeredAction {
 	for _, s := range b.loadedSkills() {
 		if s.descriptor.Name != skillName {
 			continue
@@ -378,7 +384,7 @@ func (b *DefaultSkillBox) loadCatalog(startup bool) error {
 			Descriptor SkillDescriptor
 			Prompt     string
 			Resources  []SkillResource
-			Actions    []SkillActionDescriptor
+			Actions    []registeredAction
 		}
 		entries := make([]entry, 0, len(skills))
 		for _, s := range skills {

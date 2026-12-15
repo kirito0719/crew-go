@@ -27,6 +27,22 @@ type toolCallRecord struct {
 	Result   *toolMemoEntry    `json:"result,omitempty"`
 	Approved bool              `json:"approved,omitempty"`
 	Decision *ApprovalDecision `json:"decision,omitempty"`
+	// ApprovalReadOnly 记录形成审批决定时的权限。nil 表示旧记录没有证明，不能代替显式的可写声明。
+	ApprovalReadOnly *bool `json:"approval_read_only,omitempty"`
+}
+
+// bindApprovalAccess 只在形成审批决定前取当前权限。问题一经发出，只能由权限相同的目标接收答案。
+// 已准入的调用保留原判定，避免工具自己的答复被当成审批。
+func (r *toolCallRecord) bindApprovalAccess(target tool.Tool) bool {
+	if r.Decision == nil {
+		readOnly := tool.IsReadOnly(target)
+		r.ApprovalReadOnly = &readOnly
+		return true
+	}
+	if r.Approved || *r.Decision == ApprovalDecisionAllow || *r.Decision == ApprovalDecisionDeny {
+		return true
+	}
+	return r.ApprovalReadOnly != nil && *r.ApprovalReadOnly == tool.IsReadOnly(target)
 }
 
 // toolMemoEntry 一个已完成 tool_call 的产出。

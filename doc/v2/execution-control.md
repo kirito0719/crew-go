@@ -214,10 +214,9 @@ MCP 工具：tools/list 里的 `annotations` 会解析进 `ToolSpec.Annotations`
               └→ 问：这次调用已准入过 → 本次答复 → approve_always 规则 → 抛审批中断
 ```
 
-只读判定是「每次调用只判一次」的一部分：结论记下之后，续跑时工具改了声明也不推翻。业务一个工具都没声明只读时，这一档
-等同 `ApprovalAsk`，不会意外放行。框架工具（ask_user / activate_skill / final_output 等，按实例认）照常豁免。
+已经准入并开始的同一次调用保留原决定，工具自身挂起后不会重新询问审批。还在等待审批的调用会先核对出题时的读写权限。权限变化或原权限无法核实时，框架保留原问题，返回 `compose_v2.ErrGraphIDConflict`。业务工具都未声明只读时，这一档默认与 `ApprovalAsk` 相同。框架控制工具按实例豁免，`run_skill_action` 中的业务 action 仍受审批。
 
-`approve_always` / `approve_always_tool` 在这一档照常生效：那是用户明说的「这件事 / 这个工具以后别问」，档位只决定默认。
+`approve_always` 和 `approve_always_tool` 只覆盖声明和读写权限相同的后续调用。审批档位决定默认行为，启发式可以改判。
 
 ### 3.3 审批方式写进系统提示
 

@@ -37,12 +37,14 @@ func toolContract(tk *tool.Toolkit, name string) (string, error) {
 // 钩子可能在提问后才给出改写目标，首次改写还未落账时，要求目录摘要相同。
 type toolCatalog struct {
 	contracts map[string]string
+	actions   *skillActionTool
 	digest    string
 }
 
 func lazyToolCatalog(tk *tool.Toolkit) func() (*toolCatalog, error) {
 	return sync.OnceValues(func() (*toolCatalog, error) {
 		contracts := make(map[string]string)
+		actions, _ := tk.Get(RunSkillActionToolName).(*skillActionTool)
 		for _, t := range tk.List() {
 			name := t.Name()
 			digest, err := toolContract(tk, name)
@@ -51,13 +53,41 @@ func lazyToolCatalog(tk *tool.Toolkit) func() (*toolCatalog, error) {
 			}
 			contracts[name] = digest
 		}
+		if actions != nil {
+			// 未知改写目标须比对完整目录，不能只看到 run_skill_action 的框架标记。
+			wire, err := json.Marshal(actions.contracts)
+			if err != nil {
+				return nil, fmt.Errorf("encode action catalog: %w", err)
+			}
+			contracts[RunSkillActionToolName] = fmt.Sprintf("actions:%x", sha256.Sum256(wire))
+		}
 		wire, err := json.Marshal(contracts)
 		if err != nil {
 			return nil, fmt.Errorf("encode tool catalog: %w", err)
 		}
 		sum := sha256.Sum256(wire)
-		return &toolCatalog{contracts, hex.EncodeToString(sum[:])}, nil
+		return &toolCatalog{contracts: contracts, actions: actions, digest: hex.EncodeToString(sum[:])}, nil
 	})
+}
+
+// selectedContract 将同名框架入口下的不同业务 action 分开绑定。这里只寻址，参数校验仍在派发时给出工具失败回执。
+func selectedContract(tc schema.ToolCall, actions *skillActionTool, digest string) (string, string) {
+	if tc.Function.Name != RunSkillActionToolName || actions == nil {
+		if digest == "" {
+			digest = "missing"
+		}
+		return "tool:" + tc.Function.Name, digest
+	}
+	args, err := tc.Function.ParseArguments()
+	if err != nil {
+		return "action:invalid", "invalid"
+	}
+	id := identityString(skillActionNames(args))
+	digest = actions.contracts[id]
+	if digest == "" {
+		digest = "missing_action"
+	}
+	return fmt.Sprintf("action:%x", sha256.Sum256([]byte(id))), digest
 }
 
 // bindCalls 仅给可能被改写的原始答复和工具批次保存摘要，普通最终消息不带这些标注。
@@ -71,12 +101,8 @@ func (s *toolSelection) bindCalls(out *schema.Message) error {
 	}
 	s.contracts = map[string]any{"catalog": catalog.digest}
 	for _, tc := range schema.GetToolCalls(out) {
-		name := tc.Function.Name
-		digest := catalog.contracts[name]
-		if digest == "" {
-			digest = "missing"
-		}
-		s.contracts["tool:"+name] = digest
+		key, digest := selectedContract(tc, catalog.actions, catalog.contracts[tc.Function.Name])
+		s.contracts[key] = digest
 	}
 	return nil
 }
@@ -99,6 +125,8 @@ func validateToolContracts(ctx context.Context, tk *tool.Toolkit, calls []schema
 	contracts := toolBindingFrom(ctx).contracts
 	saved, _ := ctx.Value(toolRestoreKey{}).(*compose_v2.Checkpoint)
 	loadCatalog := lazyToolCatalog(tk)
+	actions, _ := tk.Get(RunSkillActionToolName).(*skillActionTool)
+	var liveActions *skillActionTool
 	for i, tc := range calls {
 		rec := records[i]
 		if rec != nil && rec.Result != nil && rec.Result.ToolMsg != nil {
@@ -122,13 +150,25 @@ func validateToolContracts(ctx context.Context, tk *tool.Toolkit, calls []schema
 			rec.endpoint = endpoint
 			continue
 		}
-		expected, _ := contracts["tool:"+name].(string)
-		if rec != nil && rec.Contract != "" {
-			expected = rec.Contract
-		}
-		current, err := toolContract(tk, name)
+		digest, err := toolContract(tk, name)
 		if err != nil {
 			return err
+		}
+		key, current := selectedContract(tc, actions, digest)
+		if name == RunSkillActionToolName && actions != nil {
+			// OnToolStart 已经运行。自定义目录可能在构图之后换版，不能仅与构图时的副本核对。
+			if liveActions == nil {
+				liveActions = actions.current()
+			}
+			if liveActions != actions {
+				if _, actual := selectedContract(tc, liveActions, digest); actual != current {
+					return compose_v2.RejectCheckpointIdentity(saved, fmt.Sprintf("skill action at index %d changed before dispatch", i))
+				}
+			}
+		}
+		expected, _ := contracts[key].(string)
+		if rec != nil && rec.Contract != "" {
+			expected = rec.Contract
 		}
 		if expected == "" {
 			// 旧挂起档没有能证明工具身份的摘要。已完成回执、被过滤的调用和软降落已在上方处理。
@@ -150,6 +190,9 @@ func validateToolContracts(ctx context.Context, tk *tool.Toolkit, calls []schema
 		if rec == nil {
 			rec = &toolCallRecord{}
 			records[i] = rec
+		}
+		if !rec.bindApprovalAccess(tk.Get(name)) {
+			return compose_v2.RejectCheckpointIdentity(saved, fmt.Sprintf("tool %q at index %d cannot confirm its original approval access", name, i))
 		}
 		rec.Contract = current
 		if expected == "" {

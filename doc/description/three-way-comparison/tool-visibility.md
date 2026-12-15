@@ -65,3 +65,9 @@
 沿用按轮次保存实际可见集合的决定。`BasicAgent` 对同一次调用入口下的模型和派发使用同一批工具实例。工具声明核对放在整批派发之前，避免一个兄弟已经写入、另一个才报告换版。新一轮仍可重新筛选。原工具没有返回回执时，审批和工具执行继续使用原始身份。已经有端点回执时，中间件只完成后处理。
 
 对照见[换版与恢复](../../../agent_v2/tool_binding_snapshot_test.go)、[跨阶段提问](../../../agent_v2/tool_middleware_phase_test.go)和[审批重放](../../../agent_v2/approval_replay_regression_test.go)。升级处理见[存档文档](../../v2/checkpoint.md)。
+
+## 2026-12-15 待答权限和动作声明
+
+沿用[执行控制对照](execution-control.md)的只读声明和显式授权规则。调用一旦准入，按原决定完成。待审批的调用先核对出题时的读写权限，长期授权另按目标声明、权限和业务范围匹配。同步工具已完成而中间件仍在等待时，沿用[回执优先于审批](interrupt-resume.md)的决定。
+
+同一个 `run_skill_action` 入口会执行不同业务函数。静态目录按选中 action 核对，钩子改写到未记录的目标时再核对目录摘要。见[动作恢复与失败路由](../../../agent_v2/skill_action_contract_test.go)。

@@ -388,7 +388,7 @@ func markCallApproved(ctx context.Context) {
 // 启发式一改口，用户的拒绝就被推翻。
 //
 // readOnly 是这次派发的那件工具有没有声明只读（tool.IsReadOnly），只在 ApprovalAskWrites 档下用到；它跟
-// 结论一起只判一次——结论记下之后工具换了声明也不推翻。
+// 结论一起只判一次。仍在等待授权时，派发前另由 bindApprovalAccess 核对出题时的权限。
 func approvalDecisionOf(ctx context.Context, cfg *Config, name string, args map[string]any, readOnly bool) (ApprovalDecision, bool, error) {
 	fns, _ := ctx.Value(callApprovalKey{}).(callApprovalFns)
 	if fns.decided != nil {
@@ -497,11 +497,13 @@ func checkToolApproval(ctx context.Context, cfg *Config, tc schema.ToolCall, arg
 	}
 
 	// decision == Ask
-	// 业务声明变化后两种长期授权都失效。框架工具用更细的 action 或写入分区。
-	ruleScope := scope
-	if ruleScope == "" {
-		ruleScope = contract
+	// 长期规则只适用于后续声明相同的调用。分区或 action 身份不能取代声明，
+	// 只读授权也不跟随一个同名工具扩展到可写。当前调用的判定仍由自己的账项保留。
+	access := "write"
+	if readOnly {
+		access = "read"
 	}
+	ruleScope := identityString(scope, contract, access)
 	session := GetSession(ctx)
 	// 审批问题在自己的相位里占提问序号，不占这次工具调用的：工具自己的提问从它自己的 0 号数起，审批问不问都不挪位。
 	// 共用一个计数时，审批问不问（结论是不是 Ask）决定工具自己的问题落在第几号——这次调用在续跑之间改走审批或不再

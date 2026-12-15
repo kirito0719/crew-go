@@ -48,13 +48,13 @@ func mkActionBox(t *testing.T, withAction, disabled bool) skill.SkillBox {
 // TestBoxHasActions：决定是否挂 run_skill_action——无 action false、有 action true、
 // 仅 disabled skill 的 action false（跳过 DisableModelInvocation）。
 func TestBoxHasActions(t *testing.T) {
-	if boxHasActions(mkActionBox(t, false, false)) {
+	if len(newSkillActionTool(mkActionBox(t, false, false)).contracts) != 0 {
 		t.Error("无 action 应 false")
 	}
-	if !boxHasActions(mkActionBox(t, true, false)) {
+	if len(newSkillActionTool(mkActionBox(t, true, false)).contracts) != 1 {
 		t.Error("有 action 应 true")
 	}
-	if boxHasActions(mkActionBox(t, true, true)) {
+	if len(newSkillActionTool(mkActionBox(t, true, true)).contracts) != 0 {
 		t.Error("仅 disabled skill 的 action 应 false")
 	}
 }
@@ -126,16 +126,16 @@ func TestSkillActionTool_Call_InterruptPropagate(t *testing.T) {
 }
 
 func TestFormatActionResult(t *testing.T) {
-	if got := formatActionResult(&skill.SkillExecutionResult{Success: true, Output: "ok"}); got != "ok" {
-		t.Errorf("success output: %q", got)
+	if got := formatActionResult(&skill.SkillExecutionResult{Success: true, Output: "ok"}); !got.Success || got.Output != "ok" {
+		t.Errorf("success output: %+v", got)
 	}
-	if got := formatActionResult(&skill.SkillExecutionResult{Success: false, Error: "boom", ExitCode: 2}); !strings.Contains(got, "boom") || !strings.Contains(got, "exit 2") {
-		t.Errorf("failure 应含 error + exit code: %q", got)
+	if got := formatActionResult(&skill.SkillExecutionResult{Success: false, Error: "boom", ExitCode: 2}); got.Success || got.Error == nil || got.Error.Code != "failed" || got.Error.Message != "boom (exit 2)" {
+		t.Errorf("failure 应含 error + exit code: %+v", got)
 	}
-	if got := formatActionResult(&skill.SkillExecutionResult{Success: true}); !strings.Contains(got, "no output") {
-		t.Errorf("空成功: %q", got)
+	if got := formatActionResult(&skill.SkillExecutionResult{Success: true}); !got.Success || got.Output != "(action succeeded, no output)" {
+		t.Errorf("空成功: %+v", got)
 	}
-	if got := formatActionResult(&skill.SkillExecutionResult{Success: true, Stdout: "hi", Stderr: "warn"}); !strings.Contains(got, "hi") || !strings.Contains(got, "[stderr] warn") {
-		t.Errorf("脚本 stdout/stderr: %q", got)
+	if got := formatActionResult(&skill.SkillExecutionResult{Success: true, Stdout: "hi", Stderr: "warn"}); !got.Success || got.Output != "hi\n[stderr] warn" {
+		t.Errorf("脚本 stdout/stderr: %+v", got)
 	}
 }

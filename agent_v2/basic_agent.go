@@ -2963,7 +2963,7 @@ func (a *BasicAgent) makeModelFn(cfg Config, grants memberGrants, conversationTo
 
 		// run_skill_action：有可调 action 的 skill → 挂触发工具（独立于 activation mode——actions
 		// 是单独机制；与 activate_skill 职责正交不冲突）。
-		if cfg.Skill != nil && cfg.Skill.SkillBox != nil && boxHasActions(cfg.Skill.SkillBox) {
+		if actions, ok := dispatchToolkit.Get(RunSkillActionToolName).(*skillActionTool); ok {
 			if toolkit == nil {
 				toolkit = tool.NewToolkit()
 			} else if toolkit == cfg.Toolkit {
@@ -2973,7 +2973,7 @@ func (a *BasicAgent) makeModelFn(cfg Config, grants memberGrants, conversationTo
 				}
 				toolkit = cloned
 			}
-			toolkit.Register(newSkillActionTool(cfg.Skill.SkillBox))
+			toolkit.Register(actions)
 		}
 
 		// 转交 / 路由能力：**被授予**才有 transfer_to_agent / route_to（授予已在 Run 入口自查过
@@ -3269,7 +3269,10 @@ func (a *BasicAgent) composeDispatchToolkit(cfg Config, grants memberGrants, bac
 	skillNeedsTool := cfg.Skill != nil && cfg.Skill.SkillBox != nil && skillActivationMode(cfg.Skill) == skill.SkillActivationModeToolCall
 	// 有 action 的 skill 也需要 toolsFn 来 dispatch run_skill_action（独立于 activation mode）——
 	// 否则 adaptive/pre_match + 纯 actions + 无 user toolkit 时 LLM bind 了 run_skill_action 却无处执行。
-	skillHasActions := cfg.Skill != nil && cfg.Skill.SkillBox != nil && boxHasActions(cfg.Skill.SkillBox)
+	var skillActions *skillActionTool
+	if cfg.Skill != nil && cfg.Skill.SkillBox != nil {
+		skillActions = newSkillActionTool(cfg.Skill.SkillBox)
+	}
 	// **toolsFn 恒非 nil**：被授予时要跑真 transfer 工具，没被授予时要跑软失败桩
 	// （见 newHandoffTransferStub——没有它，一次幻觉/残留的 transfer_to_agent 会把
 	// 整个 Run 炸掉）。候选完全没有业务 toolkit 是常态（前台只负责分诊），旧的早退
@@ -3304,9 +3307,8 @@ func (a *BasicAgent) composeDispatchToolkit(cfg Config, grants memberGrants, bac
 		}
 		dispatchToolkit.Register(actTool)
 	}
-	// run_skill_action 也注进 dispatch toolkit 才能执行（与 modelFn bind 那份独立副本；独立于
-	// activation mode）。
-	if skillHasActions {
+	// 模型与执行侧共享同一份 action 声明，禁止在挂起前后将无关 action 的变化算到本次授权上。
+	if skillActions != nil && len(skillActions.contracts) > 0 {
 		if dispatchToolkit == nil {
 			dispatchToolkit = tool.NewToolkit()
 		} else if dispatchToolkit == cfg.Toolkit {
@@ -3316,7 +3318,7 @@ func (a *BasicAgent) composeDispatchToolkit(cfg Config, grants memberGrants, bac
 			}
 			dispatchToolkit = cloned
 		}
-		dispatchToolkit.Register(newSkillActionTool(cfg.Skill.SkillBox))
+		dispatchToolkit.Register(skillActions)
 	}
 	// 转交能力：被授予挂真工具，没被授予挂**只在 dispatch 侧存在**的软失败桩
 	// （bind 侧那份见 makeModelFn——没被授予时 LLM 压根看不到这件工具）。
@@ -3557,9 +3559,9 @@ func (a *BasicAgent) makeToolsFn(cfg Config, grants memberGrants, dispatchToolki
 					save()
 				},
 			})
-			// 只读放行档要知道这次派发的那件工具有没有声明只读——按实例认（tool.IsReadOnly），不按名字
+			// 本次的权限和声明已在整批派发前核对过，审批不再重新读取可变的声明。
 			target := dispatchToolkit.Get(tc.Function.Name)
-			readOnly := tool.IsReadOnly(target)
+			readOnly := record.ApprovalReadOnly != nil && *record.ApprovalReadOnly
 			scopedTool, conversation := target.(*conversationTool)
 			liveRead := conversation && readOnly
 			var approvalScope string
@@ -3569,7 +3571,8 @@ func (a *BasicAgent) makeToolsFn(cfg Config, grants memberGrants, dispatchToolki
 				skillName, actionName := skillActionNames(args)
 				approvalScope = identityString(skillName, actionName)
 			}
-			if ar := checkToolApproval(callCtx, &cfg, tc, args, approvalScope, record.Contract, minted && approvalScope == "", readOnly); ar.err != nil {
+			exempt := record.endpoint != nil || minted && approvalScope == ""
+			if ar := checkToolApproval(callCtx, &cfg, tc, args, approvalScope, record.Contract, exempt, readOnly); ar.err != nil {
 				return outcome{err: ar.err}
 			} else if !ar.proceed {
 				return outcome{toolMsg: ar.denyMsg}

@@ -291,7 +291,7 @@ skill body 注入对话流后须**跨压缩保鲜**（否则被 summarize 丢失
 
 ## 11. skill action 执行（确定性能力：Go-func 进程内）
 
-skill 除了「注入 body / fork sub-agent」（教 LLM 怎么做），还能暴露 **action**——激活后**确定性执行代码**（不经 LLM），LLM 经 `run_skill_action` 工具触发（区别于 `activate_skill` 注入上下文）。
+模型通过 `run_skill_action` 调用已注册的 Go 函数，无需先调用 `activate_skill`。同一 skill 可以同时提供提示词和可执行的 action。
 
 ### 11.1 runtime
 
@@ -302,33 +302,43 @@ skill 除了「注入 body / fork sub-agent」（教 LLM 怎么做），还能�
 ### 11.2 用法（Go-func）
 
 ```go
-box, _ := skill.NewDefaultSkillBox(rootDir,
+box, err := skill.NewDefaultSkillBox(rootDir,
     skill.WithSkillActionFunc("inventory",
         skill.SkillActionDescriptor{Name: "get_stock", Description: "查 SKU 库存",
             ArgumentsSchema: map[string]any{"type": "object",
                 "properties": map[string]any{"sku": map[string]any{"type": "string"}}, "required": []any{"sku"}}},
         func(ctx context.Context, args map[string]any) (*skill.SkillExecutionResult, error) {
-            return &skill.SkillExecutionResult{Success: true, Output: lookupStock(args["sku"].(string))}, nil
+            sku, ok := args["sku"].(string)
+            if !ok || sku == "" {
+                return &skill.SkillExecutionResult{ErrorCode: "invalid_arguments", Error: "缺少有效的 sku"}, nil
+            }
+            return &skill.SkillExecutionResult{Success: true, Output: lookupStock(sku)}, nil
         }))
+if err != nil {
+    return err
+}
 ag := agent_v2.NewBasicAgent(agent_v2.WithSkills(skill.SkillSource{SkillBox: box}), agent_v2.WithModel(m))
 // LLM 看到 run_skill_action 工具（列 inventory/get_stock + args schema）→ 调它 → go-func 跑 → 结果回灌
 ```
 
 ### 11.3 LLM 触发：run_skill_action 工具
 
-有 ≥1 个**可调** action 的 skill 时框架自动挂 `run_skill_action({skill, action, args})` 工具（单一 meta-tool）。**条件注册**（无 action 不挂，独立于 activation mode）；与 `activate_skill` **职责正交不冲突**（一个管 body、一个管 action）。`DisableModelInvocation` 的 skill 的 action 不列出、不可调。
+有可调 action 时，框架自动注册 `run_skill_action({skill, action, args})`，与激活模式无关。`DisableModelInvocation` 的 skill 不列出也不可调。`args` 可省略，显式提供时须为 JSON 对象。数组或 `null` 在执行入口会得到 `invalid_arguments`，不会调用业务函数。对象内部的字段校验由业务函数负责。
+
+模型看到的说明和派发时的声明来自同一份目录。审批按具体 skill 和 action 隔离，换版处理见[恢复身份](checkpoint.md#43-graphid-防串台)。自定义 `SkillBox` 必须在 `ListSkillActions` 列出可调 action。框架在整批派发前和即将调用前重新核对自定义目录，最后一次核对与执行之间的版本一致性由后端保证。
 
 ### 11.4 结果 + 错误
 
-- `SkillExecutionResult{Success, ExitCode, Stdout, Stderr, Output, Error, ErrorCode}` 结构化（优于扁平字符串）；失败 action（`Success=false`）降级为 `[failed] ...` 文本回灌 LLM 继续 ReAct（对齐 MAF）。
+- 经 `run_skill_action` 调用时，成功要求 `Success=true`、`ExitCode=0` 且 `Error`、`ErrorCode` 为空。单独的 `Stderr` 提示可随成功结果交回。失败回执使用业务 `ErrorCode`，未提供时使用 `failed`。模型可继续处理，`OnToolEnd` 收到失败状态，钩子未改写为成功时，该调用的上行路由信号作废。
+- 空回执与普通执行错误返回 `internal_error`。显式成功且无输出的结果仍算成功。已落档的失败回执也会重放，同批其他工具挂起后无需再次执行该 action。
 - 业务 ActionFunc 可抛 `compose_v2.InterruptError` 做 HITL（敏感 action 执行前真人审批）——框架 propagate 存 cp。
-- 找不到（或 go action 未注册实现）→ `ErrSkillActionNotFound`（`errors.Is` 友好）。
+- 直接调用 `DefaultSkillBox.RunSkillAction` 时，找不到 action 可用 `errors.Is(err, skill.ErrSkillActionNotFound)` 判断。经工具调用时返回 `tool_not_found`。
 
 ### 11.5 边界
 
-- **action 须挂在已加载 skill 上**：`WithSkillActionFunc(skillName, ...)` 的 skillName 必须对应有 SKILL.md 的 skill；注册到未加载 skill 静默不生效。
+- **action 须挂在已加载的 skill 上**。文件目录从 `SKILL.md` 加载，内存目录由 `NewInMemorySkillBox` 接收 `SkillContent`。注册到未加载的 skill 不生效。
 - **go-func action 须程序化注册**：经 `WithSkillActionFunc` 注册（SKILL.md frontmatter 声明不了 go 函数）。
-- **action schema 快照**。创建 `WithSkillActionFunc` 选项时保存参数 schema 的 JSON 表示和示例。
+- **action schema 快照**。创建 `WithSkillActionFunc` 选项时保存参数 schema 的 JSON 表示和示例。重复注册同一 skill 的同名 action 时，后一次同时替换声明和函数，列表位置不变。
   后续读取返回独立的 JSON 对象和数组，数字保留为 `json.Number`。无法编码的 schema 会省略，action 仍可执行。
 - **可重入契约**：框架可能并发调用同一 `ActionFunc`（同轮多 action / 多 branch），业务实现须可重入 / 线程安全。
 

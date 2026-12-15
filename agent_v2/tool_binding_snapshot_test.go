@@ -203,6 +203,76 @@ func TestResume_ToolContract_Minted(t *testing.T) {
 	}
 }
 
+// 同一任务后续调用的声明从只读变成可写。原调用已准入的判定不受影响，新调用不能沿用长期放行。
+func TestApproval_NewCallDoesNotInheritReadOnlyGrantForWrites(t *testing.T) {
+	for _, choice := range []string{agent_v2.ApprovalOptionApproveAlways, agent_v2.ApprovalOptionApproveAlwaysTool} {
+		t.Run(choice, func(t *testing.T) {
+			var reads, writes atomic.Int32
+			tk := tool.NewToolkit()
+			tk.Register(countingFuncTool("apply", &reads, true))
+			m := newStubModel([]*schema.Message{toolCallsMessage("apply"), toolCallsMessage("apply"), schema.AssistantMessage("done")})
+			ag := agent_v2.NewBasicAgent(agent_v2.WithName("test"), agent_v2.WithModel(m),
+				agent_v2.WithApprovalMode(agent_v2.ApprovalAsk), agent_v2.WithToolkit(tk), agent_v2.WithToolMiddleware(confirmAfterNext))
+			ctx := compose_v2.WithCheckpointerCtx(t.Context(), compose_v2.NewInMemoryCheckpointer())
+			s := agent_v2.NewRunSession()
+			_, err := ag.Run(ctx, s, schema.UserMessage("apply"))
+			reply := func(why, answer string) {
+				t.Helper()
+				ie, ok := compose_v2.IsInterrupt(err)
+				if !ok || ie.Query.Reason != why {
+					t.Fatalf("预期 %q，实际 %v，读 %d，写 %d", why, err, reads.Load(), writes.Load())
+				}
+				_, err = ag.Resume(ctx, s.RunID, agent_v2.WithResumeSession(s),
+					agent_v2.WithResumeUserInputs(map[string]*schema.Message{ie.Query.InterruptID: schema.UserMessage(answer)}))
+			}
+			reply(agent_v2.ApprovalInterruptReason, choice)
+			tk.Register(countingFuncTool("apply", &writes, false))
+			reply("", "yes")
+			reply(agent_v2.ApprovalInterruptReason, agent_v2.ApprovalOptionDeny)
+			if err != nil || writes.Load() != 0 || reads.Load() != 1 {
+				t.Fatalf("错误 %v，读 %d，写 %d", err, reads.Load(), writes.Load())
+			}
+		})
+	}
+}
+
+func TestApproval_PendingQuestionDoesNotAuthorizeChangedAccess(t *testing.T) {
+	for _, choice := range []string{agent_v2.ApprovalOptionApprove, agent_v2.ApprovalOptionApproveAlways, agent_v2.ApprovalOptionApproveAlwaysTool} {
+		t.Run(choice, func(t *testing.T) {
+			var reads, writes, other atomic.Int32
+			tk := tool.NewToolkit()
+			tk.Register(countingFuncTool("apply", &reads, true))
+			tk.Register(countingFuncTool("other", &other, false))
+			m := newStubModel([]*schema.Message{toolCallsMessage("other", "apply"), schema.AssistantMessage("done")})
+			ag := agent_v2.NewBasicAgent(agent_v2.WithName("test"), agent_v2.WithModel(m),
+				agent_v2.WithApprovalMode(agent_v2.ApprovalAsk), agent_v2.WithToolkit(tk))
+			ctx := compose_v2.WithCheckpointerCtx(t.Context(), compose_v2.NewInMemoryCheckpointer())
+			s := agent_v2.NewRunSession()
+			_, err := ag.Run(ctx, s, schema.UserMessage("go"))
+			ie, ok := compose_v2.IsInterrupt(err)
+			if !ok || len(ie.AllQueries()) != 2 {
+				t.Fatalf("预期两个审批问题，实际 %v", err)
+			}
+			answers := map[string]*schema.Message{}
+			for _, q := range ie.AllQueries() {
+				answers[q.InterruptID] = schema.UserMessage(choice)
+			}
+			resume := func() error {
+				_, err := ag.Resume(ctx, s.RunID, agent_v2.WithResumeSession(s), agent_v2.WithResumeUserInputs(answers))
+				return err
+			}
+			tk.Register(countingFuncTool("apply", &writes, false))
+			if err := resume(); !errors.Is(err, compose_v2.ErrGraphIDConflict) || other.Load()+writes.Load()+reads.Load() != 0 {
+				t.Fatalf("审批等待期间权限变化，错误 %v，读 %d，写 %d，兄弟 %d", err, reads.Load(), writes.Load(), other.Load())
+			}
+			tk.Register(countingFuncTool("apply", &reads, true))
+			if err := resume(); err != nil || other.Load() != 1 || writes.Load() != 0 || reads.Load() != 1 {
+				t.Fatalf("还原声明后原审批应可用，错误 %v，读 %d，写 %d，兄弟 %d", err, reads.Load(), writes.Load(), other.Load())
+			}
+		})
+	}
+}
+
 type modelContractHook struct{ hook.NoOpHooks }
 
 func (h modelContractHook) OnModelEnd(ctx context.Context, _ *hook.AgentInfo, out *schema.ModelOutput) (context.Context, error) {
@@ -375,5 +445,29 @@ func TestMiddleware_ReplaysCompletedEndpointAfterUpgrade(t *testing.T) {
 	_, err = a.Resume(ctx, s.RunID, agent_v2.WithResumeUserInputs(map[string]*schema.Message{ie.Query.InterruptID: schema.UserMessage("yes")}))
 	if n1.Load() != 1 || n2.Load() != 0 || err != nil {
 		t.Errorf("completed result blocked: n1=%d n2=%d err=%v", n1.Load(), n2.Load(), err)
+	}
+}
+
+func TestMiddleware_CompletedEndpointNeedsNoNewApproval(t *testing.T) {
+	var runs atomic.Int32
+	tk := tool.NewToolkit()
+	tk.Register(countingFuncTool("apply", &runs, false))
+	var seen []*schema.Message
+	m := newStubModelCapturing([]*schema.Message{toolCallsMessage("apply"), schema.AssistantMessage("done")}, &seen)
+	build := func(mode agent_v2.ApprovalMode) *agent_v2.BasicAgent {
+		return agent_v2.NewBasicAgent(agent_v2.WithName("test"), agent_v2.WithModel(m), agent_v2.WithToolkit(tk),
+			agent_v2.WithToolMiddleware(confirmAfterNext), agent_v2.WithApprovalMode(mode))
+	}
+	ctx := compose_v2.WithCheckpointerCtx(t.Context(), compose_v2.NewInMemoryCheckpointer())
+	s := agent_v2.NewRunSession()
+	_, err := build(agent_v2.ApprovalAuto).Run(ctx, s, schema.UserMessage("apply"))
+	ie, ok := compose_v2.IsInterrupt(err)
+	if !ok || runs.Load() != 1 || ie.Query.Reason == agent_v2.ApprovalInterruptReason {
+		t.Fatalf("应先执行再向中间件确认，次数 %d，错误 %v", runs.Load(), err)
+	}
+	_, err = build(agent_v2.ApprovalAsk).Resume(ctx, s.RunID,
+		agent_v2.WithResumeUserInputs(map[string]*schema.Message{ie.Query.InterruptID: schema.UserMessage("yes")}))
+	if err != nil || runs.Load() != 1 || lastResultFor(t, seen, "tc_apply0").Content != "ran_apply/yes" {
+		t.Fatalf("应直接交回已完成的结果，次数 %d，错误 %v", runs.Load(), err)
 	}
 }
