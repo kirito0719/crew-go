@@ -180,7 +180,7 @@ func myNode(ctx context.Context, chs compose_v2.Channels) ([]compose_v2.ChannelW
 
 OpenAI Chat 流遇到失败事件后只补读用量，保留首错，不交付后续正文。补读最多 250 ms，有调用期限时还受剩余时间四分之一限制。完整快照替换暂存值，同一次尝试只统计一次。窗口结束仍无回执时用量未知。
 
-工具返回显式空成功时 `OnToolEnd` 仍收到成功。空指针和没有错误详情的失败会转为 `tool.ErrCodeInternal`。同步 MCP 调用接受显式空内容数组和仅有结构化对象的结果，缺少有效内容或只返回待处理任务时按失败处理。回执不明时先查下游执行状态。
+工具返回显式空成功时 `OnToolEnd` 仍收到成功。空指针和没有错误详情的失败会转为 `tool.ErrCodeInternal`。同步 MCP 调用接受显式空内容数组和仅有结构化对象的结果。缺少有效内容，或响应中含 `task` 字段时按失败处理，即使任务旁还有正文。回执不明时先查下游执行状态。
 
 只消费文本的编排、工具和 AG-UI 使用 `schema.MessageText`。消息已有 `Content` 时沿用该正文。只有内容块时，读取者按顺序用换行连接非空文本块。流式分片各自投影后按到达顺序拼接。推理和媒体仍留在各自的字段里。[实现](../../schema/message.go) · [分片回归](../../agent_v2/streaming_test.go)
 

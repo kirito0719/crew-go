@@ -1,0 +1,142 @@
+{
+  "id": "efe77d9b-0461-4ab1-a300-519e10b25607",
+  "status": 1,
+  "schema_ver": 25,
+  "graph_id": "graph-v1:205e462bdd6d6a753a27c28a30c10c3a5346134d03932a1ceb2b670d7621a2bb",
+  "created_at": 1797321950518446000,
+  "epoch": "3407ad7891ea4302",
+  "task_id": "5c2e69eeb4f4cca1",
+  "channels": {
+    "__basic_agent_final__": {
+      "type": "*schema.Message",
+      "data": {
+        "role": "assistant",
+        "content": "",
+        "content_blocks": [
+          {
+            "type": "tool_call",
+            "toolcall": {
+              "type": "",
+              "id": "sealed",
+              "arguments": "{}",
+              "name": "entry"
+            }
+          }
+        ],
+        "annotations": {
+          "_crew_tool_contracts": {
+            "catalog": "2ca36083dcc97eeb9d5f74f8de46656ebaf23076d29e28d69cb83bb1fc8460f2",
+            "tool:entry": "write:885107594348b69e431202c22a5806a9c380cc0fc6185bedddec2767f1854091"
+          },
+          "run_id": "2febb5c9-d261-4d76-bd66-fee587ebb047",
+          "tool_call_batch_id": "9bb153e0-ea80-4d04-91ff-768784f702ca"
+        }
+      }
+    },
+    "__basic_agent_final_round__": {
+      "type": "bool",
+      "data": false
+    },
+    "__basic_agent_messages__": {
+      "type": "[]*schema.Message",
+      "data": [
+        {
+          "id": "81086a221c374c0e67594331140c5bcb",
+          "role": "user",
+          "content": "go"
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "content_blocks": [
+            {
+              "type": "tool_call",
+              "toolcall": {
+                "type": "",
+                "id": "sealed",
+                "arguments": "{}",
+                "name": "entry"
+              }
+            }
+          ],
+          "annotations": {
+            "_crew_tool_contracts": {
+              "catalog": "2ca36083dcc97eeb9d5f74f8de46656ebaf23076d29e28d69cb83bb1fc8460f2",
+              "tool:entry": "write:885107594348b69e431202c22a5806a9c380cc0fc6185bedddec2767f1854091"
+            },
+            "run_id": "2febb5c9-d261-4d76-bd66-fee587ebb047",
+            "tool_call_batch_id": "9bb153e0-ea80-4d04-91ff-768784f702ca"
+          }
+        }
+      ]
+    },
+    "__basic_agent_preamble_input__": {
+      "type": "*BasicAgentPreambleInput",
+      "data": {
+        "UserInput": {
+          "id": "81086a221c374c0e67594331140c5bcb",
+          "role": "user",
+          "content": "go"
+        }
+      }
+    },
+    "__basic_agent_round__": {
+      "type": "int",
+      "data": 1
+    },
+    "__basic_agent_tool_binding__": {
+      "type": "*agent_v2.toolBinding",
+      "data": null
+    }
+  },
+  "pending_interrupts": [
+    {
+      "question": "扣款#1 已完成，确认吗",
+      "interrupt_id": "9593560b170b1bf0"
+    }
+  ],
+  "current_frontier": [
+    {
+      "node_id": "tools"
+    }
+  ],
+  "frontier_started": true,
+  "node_visits": {
+    "model": 1,
+    "preamble": 1
+  },
+  "completed_write_owners": null,
+  "recipient_key": "B8aQhV7zyK/DqVT0NVRCWiqctOoaSsrxyOIubCclKdk=",
+  "node_states": {
+    "2803bc19dff0b664:scope:7e52104e21f822b6a3d4b95c257eb5d5": {
+      "type": "*agent_v2.toolCallRecord",
+      "data": {
+        "contract": "write:885107594348b69e431202c22a5806a9c380cc0fc6185bedddec2767f1854091",
+        "pending_ids": [
+          "9593560b170b1bf0"
+        ]
+      }
+    },
+    "2803bc19dff0b664:scope:d4b5a4ce2283fe10ce6c1211ad72fc4d:step:019194a4117626d27454212a18961368": {
+      "type": "*agent_v2.endpointRecord",
+      "data": {
+        "result": {
+          "success": true,
+          "output": "扣款#1"
+        }
+      }
+    },
+    "2803bc19dff0b664:step:8a7003191b29a663b348e21384f73f84": {
+      "type": "*agent_v2.fixedToolCalls",
+      "data": {
+        "rewritten": [
+          null
+        ]
+      }
+    },
+    "2803bc19dff0b664:step:8a7003191b29a663b348e21384f73f84:streams": {
+      "type": "compose_v2.nodeStreams",
+      "data": null
+    }
+  }
+}

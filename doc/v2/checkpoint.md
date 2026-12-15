@@ -46,12 +46,13 @@ type Checkpoint struct {
     ID        string           // = sessionID（SaveNS 自动填）
     NS        string           // 本 cp 的 ns 路径（嵌套寻址用）
     ParentNS  string           // 父 ns（O(1) 反查祖先）
-    Status    CheckpointStatus // Unset / Pending / Failed / Aborted / Resuming，见 §3.1
-    SchemaVer int              // 当前 CheckpointSchemaVer = 25
+    Status    CheckpointStatus // 运行状态及已独立完成的子调用，见 `3.1
+    SchemaVer int              // 当前 CheckpointSchemaVer = 26
     GraphID   string           // 防 cp 串台（§4.3）
     CreatedAt int64            // UnixNano，Cleanup 按它排序；框架只在 caller 没给时盖
     Epoch     string           // 写代：每次 SaveNS 换一枚（§2.2）
-    TaskID    string           // 任务代：新开时铸一枚，此后一路带下去不换（§2.2）
+    TaskID    string           // 新开任务时生成，恢复时沿用（`2.2）
+    InstanceHighWater uint64   // 这张图已分配的最大动态实例序号，包含已离队的成员
     InputDigest string         // 新开时那次调用交来的摘要：auto-load 续跑时比对——是调用的身份时对不上即撞槽、拒绝（不清档），只作核对时告警；不决定捡不捡（§4.2）
 
     // ── 业务 channel state（核心）──
@@ -93,6 +94,18 @@ Schema 24 的汇合进度和收尾队列随超步提交。两种调度声明都�
 ### 独立完成的子调用
 
 Schema 25 为经框架交接的嵌套 agent 保存原调用身份。直接从子 namespace 续跑成功后，子槽以 `CPStatusCompleted` 保存完整事件、已兑付的答案和待提交信号。父图再次到达同一调用时领取结果。待答查询跳过已完成的子槽。父节点把回执记入自身的执行进度，再按世代清理子树。这也支持子图在图开始钩子中选定其他存储分区。若 agent 已获准执行、结果写回失败，返回 `ErrCheckpointResumeUnconfirmed`，调用方可核对外部副作用后显式放弃。旧版挂起子档缺少调用归属时，从父图续跑。[父子图回归](../../agent_v2/direct_child_parent_resume_test.go)
+
+### 动态实例序号
+
+Schema 26 在 `instance_high_water` 里记录本图已发出的最大序号。即使最后一个动态成员已经完成，只剩静态节点等待回答，重启后的 `SendFrom` 仍从更大的序号开始。重放已入队的投递则沿用原来的 `InstanceID`。自定义后端须按整数读写该字段，避免经 `float64` 中转。[后端往返回归](../../compose_v2/checkpointer_conformance/save_load.go)
+
+恢复时取该字段和各队列中可见序号的最大值，延迟投递也检查发出者。`InstanceFanoutIndex` 返回 `(int64, bool)`，与 `JoinFanoutNS` 的下标类型一致。超出 `int64` 上限的存档会被拒绝。旧版对大于 `2^31-1` 的序号使用哈希下标，旧档中仍有这类序号时返回 `ErrCheckpointNotResumable`，避免用不同的子槽重复工作。前一版无法找回已经离队的序号，升级和回退前都要在原运行版本收尾仍可能再次投递的挂起任务。[重启回归](../../compose_v2/position_internal_test.go)
+
+### 快照与恢复的边界
+
+引擎分别复制挂起问题、选项、响应 schema 和断点信息。`ChannelManager.Snapshot` 导出的节点私有态和 `Restore` 载入的私有态也各自持有字节副本。内存后端仍会共享交给 `SaveNS` 和从 `LoadNS` 取得的存档内容，调用方请按只读方式使用。
+
+`Restore` 先解码和校验，通过后一次性替换任务 ID、输入摘要、调度进度、已用答案和节点私有态。新档为空的进度会清空，已注册但新档没有写入的 channel 保留已有值。恢复失败不会把新旧进度混在一起。[隔离与失败回归](../../compose_v2/checkpoint_property_test.go)
 
 ### 2.2 三个"身份"字段别混
 
@@ -171,7 +184,8 @@ sync/async 每超步写出来的中途 cp 救不回任何东西。
 | `PendingSendWrites` | SendFrom 的 target **静默读到零值** |
 | `FrontierMember.InstanceID`（含空身份那条记录整条要留）| 多实例 Resume 后**实例互相冒充**，InterruptID 撞 → query 被 dedupe 吞 → 那个实例永远等不到答案 |
 | `Epoch` | `WithStaleWriteGuard` 静默失效 |
-| `TaskID` | 跨任务 ID 退回必撞；且首跑与续跑算出的 ID 不同，调用方手里的答案配不上 |
+| `TaskID` | 首跑与续跑算出的 ID 不同，调用方手里的答案配不上。跨任务也可能把旧问题的答案交给新问题。 |
+| `InstanceHighWater` | 动态成员离队后重启，后续投递可能重用已经回答过的问题 ID 和子图位置。 |
 | `InputDigest` | 两次不同的调用撞进同一个存档槽时认不出来——后一次续上前一次的进度、`err == nil`；带 key 的调用输入变了的告警也不再出现 |
 | `FrontierStarted` | 读回恒假：续跑时把开始过的超步当成没开始，before 断点（编译期 ∪ 运行期）在它前面多停一次——那次续跑带的答案没被兑付（停在节点执行之前），下一次续跑同一个问题以同一个 ID 再问，答案要再带一遍。读回恒真则相反：软取消停在边界上之后、续跑时新挂的 before 断点不停 |
 | `PendingInterrupts[i].Breakpoint` | 引擎靠它判「上次是不是停在断点上」：漏了的话，停在 before 断点上的档每次续跑都被重判、在同一个边界再停（第一次续跑的 ID 与原来的不同，之后固定），图永远过不去；停在 after 断点上的档续跑照常放行（恢复出来的边界不判 after）。调用方也从存档里分不出「这是断点、续跑即放行」与「节点在等答案」 |

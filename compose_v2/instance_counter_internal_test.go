@@ -16,13 +16,22 @@ import (
 // TestInstanceCounter_BumpsAcrossRestart：Restore 一份带 token 的 cp 后，新发的号
 // 必须越过 cp 里出现过的所有旧号。
 //
-// sanity-revert：删 Restore 尾部的 bumpInstanceCounterFromCheckpoint 调用 → 重启后
+// 若 Restore 不恢复本图最大序号，重启后
 // 第一个新号退回 "i1"，与 cp 里的 i1 撞车。
 func TestInstanceCounter_BumpsAcrossRestart(t *testing.T) {
 	// 模拟"重启前"发出去的号，存进 cp 的四个身份位置
-	instanceCounter.Store(0)
-	front, completed := newInstanceID(), newInstanceID()
-	target, owner := newInstanceID(), newInstanceID()
+	oldCounter := instanceCounter.Swap(0)
+	t.Cleanup(func() { instanceCounter.Store(oldCounter) })
+	issue := func(cm *ChannelManager) string {
+		n, err := cm.reserveInstances(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return "i" + strconv.FormatUint(n, 36)
+	}
+	issuer := NewChannelManager()
+	front, completed := issue(issuer), issue(issuer)
+	target, owner := issue(issuer), issue(issuer)
 	cp := &Checkpoint{
 		CurrentFrontier:   []FrontierMember{{NodeID: "a", InstanceID: front}},
 		CompletedFrontier: []FrontierMember{{NodeID: "b", InstanceID: completed}},
@@ -34,8 +43,7 @@ func TestInstanceCounter_BumpsAcrossRestart(t *testing.T) {
 
 	instanceCounter.Store(0) // ← 进程重启
 
-	// **必须走 Restore 而不是直接调 bump helper**：直接调只能证明 helper 自己会算，
-	// 证不了 Restore 真的接了它——把 Restore 里那行删掉，直调版本照样 PASS。
+	// 走实际恢复和发号路径，覆盖从存档读出最大序号后再次分配的过程。
 	cm := NewChannelManager()
 	if err := cm.Restore(cp); err != nil {
 		t.Fatalf("Restore: %v", err)
@@ -43,7 +51,7 @@ func TestInstanceCounter_BumpsAcrossRestart(t *testing.T) {
 
 	// 重启后连发几个号，一个都不许撞上 cp 里的旧号
 	for i := 0; i < 4; i++ {
-		got := newInstanceID()
+		got := issue(cm)
 		if old[got] {
 			t.Fatalf("重启后新发的号 %q 撞上 cp 里已有的 token（cp 里有 %v）\n"+
 				"  撞号 = 两个互不相干的任务同身份：后者静默吃掉前者的用户答案、"+
@@ -52,12 +60,13 @@ func TestInstanceCounter_BumpsAcrossRestart(t *testing.T) {
 	}
 }
 
-// TestInstanceCounter_BumpScansAllFourSites 钉住"扫哪些位置"——漏扫一处，那处的
-// 旧 token 就会被重新发出去。四个位置各单独构造一次。
-func TestInstanceCounter_BumpScansAllFourSites(t *testing.T) {
+// TestInstanceCounter_RestoreSources 分别核对已发出的最大序号及五处可能保留实例号的字段。
+func TestInstanceCounter_RestoreSources(t *testing.T) {
 	mk := func(seed uint64) string { return "i" + strconv.FormatUint(seed, 36) }
 	const big = 5000
 	sites := map[string]*Checkpoint{
+		"InstanceHighWater":            {InstanceHighWater: big},
+		"DeferredFrontier.InstanceID":  {DeferredFrontier: []FrontierMember{{NodeID: "c", InstanceID: mk(big)}}},
 		"CurrentFrontier.InstanceID":   {CurrentFrontier: []FrontierMember{{NodeID: "a", InstanceID: mk(big)}}},
 		"CompletedFrontier.InstanceID": {CompletedFrontier: []FrontierMember{{NodeID: "b", InstanceID: mk(big)}}},
 		"DeferredSends.InstanceID": {DeferredSends: []SerializedSend{
@@ -66,9 +75,11 @@ func TestInstanceCounter_BumpScansAllFourSites(t *testing.T) {
 			{Target: "x", OwnerInstanceID: mk(big)}}},
 	}
 	for name, cp := range sites {
-		instanceCounter.Store(0)
-		bumpInstanceCounterFromCheckpoint(cp)
-		if got := instanceCounter.Load(); got < big {
+		cm := NewChannelManager()
+		if err := cm.Restore(cp); err != nil {
+			t.Fatal(err)
+		}
+		if got := cm.instanceHighWater; got != big {
 			t.Errorf("%s 里的 token 没被扫到：发号器停在 %d（应 ≥ %d）⟹ 该位置的旧号会被重发",
 				name, got, big)
 		}

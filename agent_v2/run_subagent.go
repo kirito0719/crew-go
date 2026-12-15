@@ -459,10 +459,10 @@ func nestedCallNS(ctx context.Context, name, key, digest string, positional, rer
 		// 既是静态边目标又是 SendFrom 目标时，静态兄弟成功会把它推高，中断的实例续跑时读到的
 		// 值就变了、身份跟着漂（实测：续跑换了一个提问 ID 重问，子 agent 从头跑）。实例身份每次
 		// 投递都新铸，代际本来就在里面——同 InterruptSite.InterruptID 与节点私有态键的规则。
-		base = identityString("instance", parentNS, name, caller, strconv.Itoa(fanoutIdx),
+		base = identityString("instance", parentNS, name, caller, strconv.FormatInt(fanoutIdx, 10),
 			toolCallInstanceKey(tcID, compose_v2.GetCurrentToolCallIndex(ctx), 0))
 	case isInstance:
-		base = identityString("instance", parentNS, name, caller, strconv.Itoa(fanoutIdx))
+		base = identityString("instance", parentNS, name, caller, strconv.FormatInt(fanoutIdx, 10))
 	case inTC:
 		base = identityString("toolcall", parentNS, name, caller,
 			toolCallInstanceKey(tcID, compose_v2.GetCurrentToolCallIndex(ctx), compose_v2.GetCurrentNodeVisit(ctx)))

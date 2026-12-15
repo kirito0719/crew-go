@@ -74,7 +74,7 @@ func nodeHookScope(kind string, id NodeID, instanceID string, visit int) string 
 	if instanceID != "" {
 		visit = 0
 	}
-	return kind + "\x00" + string(id) + "\x00" + instanceID + "\x00" + strconv.Itoa(visit)
+	return positionFields(kind, string(id), instanceID, strconv.Itoa(visit))
 }
 
 // graphHookScope 是图级钩子（OnGraphStart / OnGraphEnd）与入口条件边的相位名。带上这张图的

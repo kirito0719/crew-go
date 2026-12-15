@@ -229,6 +229,20 @@ CLAUDE.md 已明：**不引入 mock 框架**（gomock / mockery 等都不用）�
 3. 改注释承诺的功能 → grep 实现是否真做（防 stale 注释）
 4. 跑两个 binary smoke（nested_smoke + plan_chat_web mock）做端到端兜底
 
+### 审批、Checkpoint 和 Resume 的属性测试
+
+普通 `make test` 会跑审批的 64 种组合、旧版工具回执、进程重启和全部种子。需要扩展输入时，在仓库根目录逐个运行模糊测试。以下命令只使用本地组件。
+
+```bash
+set -e
+go test ./agent_v2 -run '^$' -fuzz '^FuzzApprovalRuleScope$' -fuzztime=30000x -parallel=2
+for target in FuzzCheckpointOwnership FuzzCheckpointRestore FuzzResumePosition FuzzResumePartialAnswers FuzzStateScopeChain; do
+    go test ./compose_v2 -run '^$' -fuzz "^$target$" -fuzztime=30000x -parallel=2
+done
+```
+
+核对授权生效和撤销时机、快照与原对象的隔离、失败恢复前后的进度、不同调用的答复归属、分批作答后的真实执行次数以及私有态的分层。发现可复现输入后，先用生成的种子单独验证，再将触发条件保留为回归。
+
 ## 参考
 
 - CLAUDE.md "测试" / "交付纪律" 段落（本文档为其细化版）

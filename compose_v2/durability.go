@@ -129,16 +129,8 @@ func saveStepCheckpoint(ctx context.Context, g *Graph, cm *ChannelManager, cfg *
 
 // snapshotStepCheckpoint 同步捕获当前超步边界的全量**不可变** cp（snapshot 序列化 channel +
 // Status=Pending + GraphID），不写盘。Sync 档接着同步 SaveNS；Async 档把这份 cp 交给后台
-// writer——cp 与 cm **完全解耦**，worker 后台写它时 Run goroutine 改 cm 跑下一超步互不影响
-// （-race clean 的前提）。解耦靠四项，**前三项是结构保证、第四项靠一条隐式约定**：
-//
-//  1. channel 值已序列化成 taggedValue bytes；
-//  2. frontier / visits 全 fresh copy；
-//  3. continue 写点路径无 PendingInterrupts；
-//  4. **nodeStates**——`Snapshot` 只拷 map、不深拷 `taggedValue.Data`，安全性依赖
-//     「`marshalValue` 每次新分配、从不原地改写或复用 buffer」。这条一破（比如给它加
-//     buffer pool），后台 writer 就会读到被后续超步改掉的字节、静默写出撕裂的 cp。
-//     完整说明和破坏它的具体动作见 `serialization.go` 里 `Snapshot` 那段注释。
+// writer。快照与运行中的管理器分离。channel 值已序列化，调度队列、访问次数、
+// 挂起问题以及仍需恢复的节点私有态字节都由快照独立持有。
 //
 // **调用前置**：caller 保证 cfg.durability != Exit（见 graph_loop 写点守卫）。
 func snapshotStepCheckpoint(g *Graph, cm *ChannelManager, resumeInProgress bool) (*Checkpoint, error) {

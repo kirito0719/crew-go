@@ -8,6 +8,7 @@ import (
 	"maps"
 	"reflect"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	"crew-go/compose_v2"
@@ -2133,7 +2134,17 @@ func (b *BasicAgentBuilder) Compile() (*compose_v2.Graph, error) {
 //
 // 钩子重跑时（tools 节点续跑）相位相同，钩子里记下的从这里读回。
 func toolHookCtx(ctx context.Context, hook, toolName, callID string, idx int) context.Context {
-	return compose_v2.EnterPhase(ctx, "tool_hook\x00"+hook+"\x00"+toolName+"\x00"+callID+"\x00"+strconv.Itoa(idx))
+	return compose_v2.EnterPhase(ctx, toolCallPhase("tool_hook\x00"+hook, toolName, callID, idx))
+}
+
+// toolCallPhase 用同一套位置标识钩子、中间件和审批。普通调用沿用存档中的相位。
+// 动态字段自己含分隔符时，把每一段的字节长度也写进去，前导 NUL 与固定相位名区分。
+func toolCallPhase(kind, name, id string, idx int) string {
+	index := strconv.Itoa(idx)
+	if strings.IndexByte(name, 0) >= 0 || strings.IndexByte(id, 0) >= 0 {
+		return "\x00" + identityString(kind, name, id, index)
+	}
+	return kind + "\x00" + name + "\x00" + id + "\x00" + index
 }
 
 // modelHookCtx 让 model 节点的一次钩子调用在自己的相位里跑（同 toolHookCtx：自己的提问与嵌套调用计数、相位名进提问

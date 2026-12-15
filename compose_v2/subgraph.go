@@ -161,7 +161,7 @@ func (b *GraphBuilder) AddSubgraphNode(id NodeID, sub *Graph, opts ...SubgraphOp
 		// visit（visitCount 是 per-NodeID 共享计数器，只由**空身份**成员推进，守卫在 advanceVisitsLocked）。
 		var childNS string
 		if fanoutIdx, ok := instanceFanoutIndex(GetCurrentInstanceID(ctx)); ok {
-			childNS = JoinFanoutNS(parentNS, string(id), int64(fanoutIdx))
+			childNS = JoinFanoutNS(parentNS, string(id), fanoutIdx)
 		} else {
 			childNS = JoinVisitNS(parentNS, string(id), GetCurrentNodeVisit(ctx))
 		}

@@ -86,6 +86,10 @@ func (g *Graph) fingerprintCheckpoint(revision string, subgraphs map[NodeID][sha
 	encoded.count(len(nodes))
 	for _, id := range nodes {
 		encoded.text(string(id))
+		// 这类节点的私有态键曾有歧义。拒绝旧图，避免找不到原来的完成记录后重跑。
+		if strings.IndexByte(string(id), 0) >= 0 {
+			encoded.text("framed-position")
+		}
 		digest, subgraph := subgraphs[id]
 		encoded.flag(subgraph)
 		if subgraph {
@@ -159,6 +163,23 @@ func (b *GraphBuilder) setCheckpointSubgraph(id NodeID, sub *Graph, cfg *subgrap
 }
 
 type checkpointEncoding []byte
+
+// positionFields 保留普通位置原有的 NUL 分隔格式，续跑仍能找到原问题和私有态。
+// 字段本身含 NUL 时写入字段数和逐段字节长度。前导零多于原格式的分隔符总数，
+// 即使各段为空、紧接一个终止符，也不会与普通位置混淆。
+func positionFields(fields ...string) string {
+	for _, field := range fields {
+		if strings.IndexByte(field, 0) >= 0 {
+			buf := make(checkpointEncoding, len(fields)+1)
+			buf.count(len(fields))
+			for _, part := range fields {
+				buf.text(part)
+			}
+			return string(buf)
+		}
+	}
+	return strings.Join(fields, "\x00")
+}
 
 func (e *checkpointEncoding) count(n int) {
 	*e = binary.AppendUvarint(*e, uint64(n))

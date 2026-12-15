@@ -180,7 +180,7 @@ if err != nil { /* 真错 */ }
    ├─ cp.Status = CPStatusPending
    ├─ cp.Channels = cm.Snapshot()（per-channel taggedValue）
    ├─ cp.CurrentFrontier = 当前 frontier（不含已完成节点）
-   ├─ cp.PendingInterrupts = make+copy(cm.pendingInterrupts)（新 slice 头 + 共享元素 *AskQuery 指针，与 §7.4 一致）；R9 C4 修的是 `cm.PendingInterrupts()` getter 深拷贝防外部 mutate，不在 Snapshot 路径
+   ├─ cp.PendingInterrupts 独立复制问题、选项、答复 schema 和断点信息
    ├─ cp.NodeVisits = cm.NodeVisits（跨 Run/Resume 持久化）
    └─ SaveNS(ctx, sid, graphNS, cp)
 4. return res.exitErr() 给调用方（**单一 error，不是 multi-error**）
@@ -269,6 +269,10 @@ func (s InterruptSite) InterruptID() string  // fnv64a → 16 hex chars
 ```
 
 **业务不直接调它**——走 `compose_v2.Ask`（§3.4），ID 在内部算完立刻用。
+
+位置里的任务、namespace、节点、实例和工具调用 ID 按字段编码。普通内容沿用原有 ID。任一字段含 NUL 字节时，每段都有独立长度，分隔符不会挪到相邻字段。工具钩子、中间件和审批相位也区分工具名和调用 ID 的边界。旧版含 NUL 的挂起任务请在升级前收尾。[升级说明](../release/next.md#存档与历史)
+
+动态实例续跑时沿用实例身份，忽略同名节点已经增加的访问次数。重新投递产生的新实例会取新序号，包含进程重启后再次投递的情形。[实例序号](checkpoint.md#动态实例序号) · [按问题补答回归](../../compose_v2/resume_property_test.go)
 
 ### 3.3 每一维防的是什么
 
@@ -869,7 +873,7 @@ hack 才能实现的"仅重跑失败/中断分支"，v2 是引擎默认行为。
 - ✨ 多分支中断**全部收集** PendingInterrupts（R6 Bug 3 全部收集 + R10-D 修 record/apply 顺序）
 - ✨ 同超步成功分支 writes 已 apply 进 cm + cp.Channels（per-branch delta 自然继承）
 - ✨ Resume 时**仅重跑失败/中断分支**（成功分支已在 cp.Channels）
-- ✨ `cm.PendingInterrupts()` getter 返深拷贝防 caller mutate（R9 C4 修）；**Snapshot 写 cp 是浅拷贝**（make+copy 新 slice 装同 `*AskQuery` 指针，mutate 元素 struct 仍回污染 cm——实证 serialization.go:327-328，与 §2.3 / channel-engine.md §7.6 一致）
+- `cm.PendingInterrupts()`、`Snapshot` 和 `Restore` 在交接时都复制挂起问题。修改中断错误或未提交的导出快照，不会改写管理器中的原问题。
 
 ---
 
@@ -1031,8 +1035,8 @@ BasicAgent 顶层）HITL Resume 闭环**，无 fallback 路径。
 >
 > ⚠️ **别手拼 childNS**（曾教过 `WithGraphNS(ctx, JoinNS(parentNS, "<nodeID>"))`，已撤）：
 > 一次嵌套调用的身份是**位置**——调用方所在的节点与相位（节点体 / 某个图钩子 / 某条条件边），加实例
-> 维三选一：图级 fanout 实例（`SendFrom` 同 Target 投递出的实例之一，下标是进程级发号器的值、不是
-> 第几个）/ 所在 tool_call（tcID + 批内下标 + tools 节点访问序号）/ 静态、cond 路径的 visit（本节点
+> 维三选一。图级 fanout 实例使用 `SendFrom` 投递时的实例序号，可能有间隔。其余两种位置使用
+> 所在 tool_call（tcID + 批内下标 + tools 节点访问序号）或静态、cond 路径的 visit（本节点
 > 已成功完成的访问次数）；fanout 实例节点里又起 tool_call 并发时实例与 tool_call 一起进位置——加上
 > **这是哪一次调用**：不带 key 时是输入内容 + 同一份输入在本次执行里的第几次，带
 > `agent_v2.WithCallKey` 时是 key（全历史输入的 `AgentAsTool` 与 skill fork 只看位置）。存档槽由

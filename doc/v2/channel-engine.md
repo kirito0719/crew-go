@@ -747,10 +747,7 @@ func (cm *ChannelManager) appendReduce(prev, next []T) []T {
 
 ### 7.6 PendingInterrupts 深拷贝（R9 C4）
 
-类似问题：fan-out 多分支同时抛 InterruptError 收集时，浅拷贝让 cp 与 cm 共享同一
-`[]*AskQuery` slice——后续修改其一污染另一。
-
-**R9 C4 实际修复**：`PendingInterrupts()` getter 返深拷贝（含 Options slice + map 引用类型）防 caller mutate 污染 cm；`recordInterrupt` 直接 append、Snapshot 是浅拷贝（`make`+`copy` 新 slice 装同 `*AskQuery` 指针，mutate 元素 struct 仍回污染 cm——实证 `serialization.go` `Snapshot` + getter `channel_manager.go` `PendingInterrupts`）。
+同一批问题会通过中断错误返回给调用方，并进入当前任务的存档。管理器在记录时复制问题，`PendingInterrupts()`、`Snapshot()` 和 `Restore` 也分别复制问题、选项、答复 schema 与断点列表。因此 UI 可以修改收到的副本，后续查询仍显示原问题。已交给内存后端的存档仍按只读方式使用。
 
 ### 7.7 JoinFanoutNS：给「同一个名字的多个实例」各分一棵 cp 子树
 
@@ -807,7 +804,7 @@ NS（namespace）是 cp 物理寻址的位置标识，与 sessionID 共同构成
 - 根图 ns = `""`（空字符串）
 - 每段至多带一个**实例维后缀**：`#n` = 同一个名字的另一个实例（fan-out 实例；`agent_v2` 的
   每一次嵌套调用都落 `#身份哈希`，不论静态路径还是 tool_call 里）。
-  **n 不是批内序号**：`SendFrom` 那半是进程级发号器的当前值、`agent_v2` 嵌套调用那半是
+  **n 不能当作批内下标**。`SendFrom` 使用图内递增的实例序号，恢复时从已保存的最大序号之后继续。`agent_v2` 嵌套调用使用身份
   哈希（见 §7.7），不连续、哈希那半理论上可能碰撞，别拿 `SplitNS` 给的 `Index` 当「第几个」
   用。`@visit` = 静态/cond 成员的**跨完成重访序数**（父循环第 N 轮重进同一节点。首访
   visit=0 不加缀，故 `"sub"` 与 `"sub@1"` 是同一节点的第 1、2 次访问）
@@ -1437,7 +1434,7 @@ helper（不导出）封装了写入与读出。
 | 26 | ctx cancel 必须传染兄弟（外部主动停）| 设计原则 |
 | 27 | 多分支中断全部收集 PendingInterrupts | R10-D |
 | 28 | Append reducer no aliasing（每次 reduce 新分配 backing array）| R9 C3 |
-| 29 | `PendingInterrupts()` getter 返深拷贝（防 caller mutate 污染 cm；非 Snapshot 路径）| R9 C4 |
+| 29 | 记录、查询、导出与恢复挂起问题时分别持有副本 | [快照隔离回归](../../compose_v2/checkpoint_property_test.go) |
 | 30 | nil Query deadlock 修复 | R10-D |
 
 ### 13.4 HITL 不变量

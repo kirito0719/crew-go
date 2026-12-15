@@ -1,5 +1,28 @@
 # 下一版升级说明
 
+## 工具审批与挂起任务
+
+1. **切换前检查未完成调用。** 在原版本收尾仍需派发却缺少工具声明摘要或读写权限记录的旧任务。`run_skill_action` 还要能识别选中的 skill 和 action。已完成的工具回执可重放。回退前由新版收尾新版挂起的工具任务。`d09ef88` 无法接管带读写标记的调用账，更早的 `7c3327b` 缺少相应校验。[存档升级与回退](../v2/checkpoint.md#43-graphid-防串台)
+2. **发布时固定工具声明。** 仍需派发的业务工具若改变说明、输入 schema 或读写权限，`BasicAgent` 恢复预检会在整批派发前返回 `compose_v2.ErrGraphIDConflict`，保留原问题。`ApprovalAuto` 和已获批准的调用也要通过校验。恢复原工具声明和权限后可按原问题 ID 续跑。若只改变闭包、下游地址、审批策略或中间件的业务语义，应同步更新 `compose_v2.WithCheckpointRevisionCtx` 使用的版本。显式放弃并重开前先核对下游副作用和幂等键。[工具声明和参数](../v2/usage-guide.md#工具声明和参数)
+3. **检查工具中间件。** 将改名逻辑移到 `OnToolStart`，中间件调用 `next` 时改名会得到 `invalid_arguments`。中间件提问有了独立相位，升级前先在原版本处理这类待答任务。若同步工具体已完成，恢复后仍需保留中间件来确认已落档的端点回执。[中间件](../v2/usage-guide.md#包装工具调用观测--短路--挂起)
+4. **调整参数解码。** `schema.FunctionCall.ParseArguments` 接受单个 JSON 对象，嵌套数字也保留为 `json.Number`。检查审批策略、中间件和工具里的 `v.(float64)`，标识符可取 `n.String()`，整数可用 `n.Int64()` 并处理转换错误。自定义 SkillBox 需在 `ListSkillActions` 列出可调动作及其声明。[Skill action](../v2/skill.md)
+5. **核对长期授权范围。** `approve_always` 只匹配相同指纹。`WithApprovalScope` 返回的空串和控制字符均按原值比较，不再有代表整工具授权的特殊指纹。确需跨指纹授权时显式选择 `approve_always_tool`。两档都受任务、agent 实例、工具声明、作用域和读写权限限制。跨 Resume 复用需传 `WithResumeSession`，规则不写入存档。[审批与撤销](../v2/execution-control.md)
+
+### 存档与历史
+
+- **Schema 26** 新增 `instance_high_water`，保存当前图已发出的最大动态实例序号。自定义 Checkpointer 须完整往返这个整数，不要经 `float64` 中转。旧档能从调度队列找回仍在场的实例号，已离队的实例号无法反推。升级前在原版本收尾仍可能重复投递的 `SendFrom` 任务，回退前在新版完成这类任务，避免旧版丢弃序号。[存档字段](../v2/checkpoint.md#动态实例序号)
+- `compose_v2.InstanceFanoutIndex` 的下标类型由 `int` 改为 `int64`，直接传给 `JoinFanoutNS`，格式化时用 `strconv.FormatInt(index, 10)`。旧版将超出 31 位的编号压缩为哈希，新版使用完整下标。旧档若仍含这类编号，恢复返回 `compose_v2.ErrCheckpointNotResumable`，由旧版收尾。
+- 任务 ID、图 namespace、节点 ID、实例 ID、工具名、工具调用 ID 或自定义分域含 NUL 字节时，升级前先在原版本处理挂起任务。含 NUL 节点名的图会更换图身份，拒绝接管旧档。普通位置沿用原有问题 ID。含逗号的节点名也能区分断点成员边界。[中断寻址](../v2/hitl-resume.md#3-askquery--interruptid-稳定寻址)
+- 自定义多层 `WithNodeStateSealed` 或 `EnterPhase` 若使用 `tool`、`tool_memo`、`handover`、`model_hook`、`turn_gate`、`tool_hook`、`tool_middleware`、`approval_heuristic` 或 `approval_ask` 作为父层名称，请在切换版本前收尾这些任务。能拼成框架复合分域的路径会更换私有态键，旧步骤记录可能无法命中。普通工具名无需改名，已用旧版 `entry` 工具的[挂起档](../../agent_v2/testdata/endpoint_after_next_v25.json)验证回执重放。
+- 返回的中断、`ChannelManager.Snapshot` 和 `Restore` 各自持有挂起问题的副本。节点私有态字节也在导出及恢复时复制。提交给内存后端后，快照内容与读回的存档仍按只读方式使用。[存档](../v2/checkpoint.md)
+- 同一历史库只配置一层 `NewRecoverableHistoryStore`。直接叠加不同配置会 panic。待写库的 `Search` 必须能看到已发布的前驱批次，查询失败时新批次尚未入队。以 `ErrHistoryWritePending` 判断批次已入队等待补写。[历史恢复](../v2/usage-guide.md#恢复关键历史写入)
+
+## 流式调用与回执
+
+- 消费 `schema.StreamReader` 时，以 `Recv` 实际交付的终态为准。即使 `ReadAhead` 已预读到队尾，在终态交付前 `Close` 仍会取消流。缓冲片段可以继续读出，最终返回 `schema.ErrStreamCanceled`。`BasicAgent` 不会派发未完成答复里的工具。[流式结算](../v2/hooks-and-streaming.md)
+- 工具成功但没有正文时要返回明确的成功结果。工具返回 `(nil, nil)` 时，`Toolkit.Call` 返回 `tool.ErrCodeInternal` 失败结果，Go error 仍为 nil。接入方还需检查 `Result.Success` 和 `Result.Error`。同步 MCP 调用可返回空内容数组或结构化对象，响应含 `task` 字段时会失败，即使同时带有正文。回执不明时先核对下游状态，再决定是否重试。[工具回执](../v2/hooks-and-streaming.md)
+- 需要限制共享网关的并发请求时，在同一进程内复用一个 [`iolimit.Limiter`](../../iolimit/limit.go)，仅包住实际 I/O。应用自行接入，跨副本配额仍由网关或业务层管理。[接入示例](../v2/usage-guide.md#工具执行并发)
+
 ## 部署前
 
 - 沙箱后端将 `ExecResult.ExitCode` 从 `int` 改为 `*int`。能取得退出码时传入其地址，未知时保留 nil。消费工具文本的代码需要识别边界标签内的状态行，包括 `[exit 0]` 和 `[exit unknown]`。[沙箱输出](../v2/sandbox.md)

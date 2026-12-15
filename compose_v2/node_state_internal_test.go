@@ -330,21 +330,14 @@ func TestNodeState_RestoreRollbackIncludesNodeStates(t *testing.T) {
 	}
 }
 
-// TestNodeState_MarshalledBytesNeverAliased Snapshot 浅拷贝安全性的哨兵。
-//
-// `Snapshot` 只拷 nodeStates 这张 map、**不深拷 `taggedValue.Data`**。这么做安全的唯一
-// 依据是「`marshalValue` 每次都新分配一份、从不原地改写或复用 buffer」——一条隐式约定，
-// 破了不报错：async durability 的后台 writer 会拿着已交出的 cp 读到被后续超步改掉的
-// 字节，静默写出撕裂的 cp。
-//
-// 本测试钉住那条约定：连续两次 marshal 的底层数组不得共享，且先前那份的内容不得被后
-// 一次改动。给 `marshalValue` 加 buffer pool（性能条款正会引向这个）时它会红。
+// TestNodeState_MarshalledBytesNeverAliased 确保管理器里不同条目的字节独立。
+// 在导出快照前连续保存多个键时，后一次编码也不能覆盖先前的私有态。
 func TestNodeState_MarshalledBytesNeverAliased(t *testing.T) {
 	first, err := marshalValue(&nsProbeState{Done: []string{"AAAAAAAAAAAA"}})
 	if err != nil {
 		t.Fatalf("marshal 1: %v", err)
 	}
-	// 扣住第一份的字节（模拟已交给后台 writer 的那份 cp）
+	// 记录第一次编码的原值。
 	snapshot := string(first.Data)
 
 	second, err := marshalValue(&nsProbeState{Done: []string{"BBBBBBBBBBBB"}})
@@ -354,8 +347,7 @@ func TestNodeState_MarshalledBytesNeverAliased(t *testing.T) {
 
 	if string(first.Data) != snapshot {
 		t.Errorf("第一份 marshal 的字节被第二次调用改掉了：\n  before=%q\n  after =%q\n"+
-			"  ——marshalValue 复用了 buffer。Snapshot 的浅拷贝立刻不再安全：\n"+
-			"  async durability 的后台 writer 会写出撕裂的 cp，且不报错",
+			"  marshalValue 复用了尚在使用的字节，早先写入的状态会被后一次编码覆盖",
 			snapshot, string(first.Data))
 	}
 	if len(first.Data) > 0 && len(second.Data) > 0 && &first.Data[0] == &second.Data[0] {

@@ -3529,7 +3529,7 @@ func (a *BasicAgent) makeToolsFn(cfg Config, grants memberGrants, dispatchToolki
 			// （复用 tool_denied 范式，不 abort 整 Run）。
 			// 审批结论与批准状态也随单次调用保存。审批之后工具仍可能挂起。
 			phaseOf := func(kind string) string {
-				return kind + "\x00" + tc.Function.Name + "\x00" + tc.ID + "\x00" + strconv.Itoa(idx)
+				return toolCallPhase(kind, tc.Function.Name, tc.ID, idx)
 			}
 			callCtx = withCallApproval(callCtx, callApprovalFns{
 				heuristicPhase: phaseOf("approval_heuristic"),

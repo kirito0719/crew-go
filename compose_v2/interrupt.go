@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"slices"
 	"strconv"
 	"sync/atomic"
 
@@ -84,12 +85,21 @@ type AskQuery struct {
 // clone 深拷贝一条挂起：切片与断点信息都另起一份，调用方改副本碰不到框架的记录。
 func (q *AskQuery) clone() *AskQuery {
 	c := *q
-	if q.Options != nil {
-		c.Options = append([]string(nil), q.Options...)
-	}
-	c.ResponseSchema = append(json.RawMessage(nil), q.ResponseSchema...)
+	c.Options = slices.Clone(q.Options)
+	c.ResponseSchema = slices.Clone(q.ResponseSchema)
 	c.Breakpoint = q.Breakpoint.clone()
 	return &c
+}
+
+// appendQueryCopies 在记录、查询、导出和恢复时分离问题及其可变字段。
+func appendQueryCopies(dst, queries []*AskQuery) []*AskQuery {
+	dst = slices.Grow(dst, len(queries))
+	for _, q := range queries {
+		if q != nil {
+			dst = append(dst, q.clone())
+		}
+	}
+	return dst
 }
 
 // InterruptError 表示节点主动挂起等待用户输入——错误作为控制流模式。
@@ -1432,15 +1442,7 @@ func (s InterruptSite) InterruptID() string {
 		return ""
 	}
 	h := fnv.New64a()
-	_, _ = h.Write([]byte(s.TaskID))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(s.GraphNS))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(s.NodeID))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(s.InstanceID))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(s.ToolCallID))
+	_, _ = h.Write([]byte(positionFields(s.TaskID, s.GraphNS, s.NodeID, s.InstanceID, s.ToolCallID)))
 	_, _ = h.Write([]byte{0})
 	// 有实例身份时 visit 维度置 0——见上方"互斥"说明
 	visit := s.Visit

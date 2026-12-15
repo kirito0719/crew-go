@@ -130,9 +130,7 @@ type Checkpoint struct {
 	// 写回前比对槽里的是否仍是同一个；不是则说明**另一个副本在这中间推进过**，
 	// 返 ErrCheckpointStale 而不是静默覆盖它的成果。
 	//
-	// **为什么用随机 token 而非递增计数器**：我们只需判"变没变"、不需要比大小。
-	// 递增计数器跨进程重启会从头开始，与 cp 里存的旧值撞号 → 误判"没变"
-	//（实例身份那套踩过这个坑，靠 Restore 时 bump 兜底；这里用随机值从源头免疫）。
+	// 世代只需判断是否变化。使用随机值可避免重启后递增计数器从头开始。
 	//
 	// **不开 guard 时它只是被写入、不被读取**——业务 backend 照常序列化即可，
 	// 无需理解它的语义。
@@ -167,6 +165,10 @@ type Checkpoint struct {
 	// 一枚 ⟹ ID 每次都变 ⟹ **永不收敛**。退化必须是确定性的。`checkpointer_conformance`
 	// 有断言。
 	TaskID string `json:"task_id,omitempty"`
+
+	// InstanceHighWater 是这个图已发出的最大动态实例序号。已完成的实例离开调度队列后，
+	// 其问题 ID 和子调用仍可能留在本任务内，续跑不能把旧序号再分给新投递。
+	InstanceHighWater uint64 `json:"instance_high_water,omitempty"`
 
 	// InputDigest 是这份存档**新开时**那次调用交来的摘要（调用方经 [WithInputDigest] /
 	// [WithInputIdentity] 给出）。跟 `TaskID` 一样，新开时写一次、此后续跑一路沿用，不随后来

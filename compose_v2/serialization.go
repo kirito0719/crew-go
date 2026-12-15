@@ -99,6 +99,11 @@ type taggedValue struct {
 	Data json.RawMessage `json:"data"`
 }
 
+func (v taggedValue) clone() taggedValue {
+	v.Data = slices.Clone(v.Data)
+	return v
+}
+
 // marshalValue 把 any 编码为 taggedValue。
 // 类型未注册返 error（fail-fast 比静默丢更好）。
 func marshalValue(v any) (taggedValue, error) {
@@ -129,7 +134,8 @@ func unmarshalValue(tv taggedValue) (any, error) {
 	}
 	rt := t.(reflect.Type)
 	ptr := reflect.New(rt) // *T
-	if err := json.Unmarshal(tv.Data, ptr.Interface()); err != nil {
+	// 嵌套字段的自定义解码器也可能原地改写输入，不能把存档或私有态的底层数组交出去。
+	if err := json.Unmarshal(slices.Clone(tv.Data), ptr.Interface()); err != nil {
 		return nil, fmt.Errorf("unmarshalValue: json unmarshal type %s: %w", tv.Type, err)
 	}
 	return ptr.Elem().Interface(), nil
@@ -289,6 +295,7 @@ func UnmarshalTagged(data []byte) (any, error) {
 //   - v24：固定前驱的汇合进度与收尾等待队列随超步存档，私有输入沿用实例身份。
 
 //   - v25：嵌套 agent 的原调用身份与独立续跑回执。
+//   - v26：记录动态投递已发出的最大实例序号，避免跨进程复用已完成的实例身份。
 
 // CheckpointSchemaVer 是 Checkpoint 当前存档版本号。恢复时可据此识别旧版运行状态的语义。
 // Marshal 和 Unmarshal 不按版本拒绝存档。
@@ -301,11 +308,8 @@ func UnmarshalTagged(data []byte) (any, error) {
 //   - 取舍理由: 反序列化时做 version mismatch fail-fast 价值低、业务负担大
 //     (旧 cp / ad-hoc cp 都得能加载).
 //
-// 未来真要做版本兼容 (v6 → v7 字段语义变) 时:
-//   - 业务侧迁移逻辑负责按 cp.SchemaVer 分支决定 unmarshal 字段
-//   - framework 加 `Migrate(v Old, vNew int) (*Checkpoint, error)` 类工具
-//   - 不在 Unmarshal 路径加 fail-fast
-const CheckpointSchemaVer = 25
+// 具体恢复条件由载入路径核对。例如旧版大实例号对应的子图下标不同，恢复时会被拒绝。
+const CheckpointSchemaVer = 26
 
 // checkpointSchemaVer (private alias 保 framework 内部 reference 兼容).
 const checkpointSchemaVer = CheckpointSchemaVer
@@ -396,13 +400,8 @@ func unmarshalSendDirectives(sds []SerializedSend) ([]SendDirective, error) {
 //
 // 类型未注册的 channel value 返 error——避免静默丢失。
 //
-// **PendingInterrupts 浅拷贝注意** (audit #5 F20 doc): cp.PendingInterrupts 复制
-// 的是 *AskQuery 指针 slice (非深拷贝 AskQuery struct). 业务跨 Snapshot 边界
-// mutate `cp.PendingInterrupts[i].Question` 等字段会**回污染 cm.pendingInterrupts**.
-// 业务想改 cp 字段先 `*cp.PendingInterrupts[i] = ...struct copy...` 或调用
-// `cm.PendingInterrupts()`（channel_manager.go 深拷贝版）. Restore 反向恢复已深拷贝
-// （本文件 Restore 内 `q.clone()`）, Snapshot 浅拷贝是性能 / 一致性权衡——业务 cp 多数走
-// `MarshalCheckpoint` 序列化 round-trip 隐式深拷贝, 直接 mutate 是反模式.
+// 快照独立持有挂起问题和节点私有态的字节。将快照提交给 [Checkpointer] 后，
+// 仍需遵守后端的只读约定。
 func (cm *ChannelManager) Snapshot() (*Checkpoint, error) {
 	cm.mu.RLock()
 	defer cm.mu.RUnlock()
@@ -416,7 +415,8 @@ func (cm *ChannelManager) Snapshot() (*Checkpoint, error) {
 		// 铸一枚新的 ⟹ 中断 ID 变了 ⟹ 调用方拿着旧 ID 永远答不进去（实测连跑五轮不收敛）。
 		//
 		// ⚠️ 这里读的是 `cm.taskID` 裸字段不是 `cm.TaskID()`——调用方已持锁。
-		TaskID: cm.taskID,
+		TaskID:            cm.taskID,
+		InstanceHighWater: cm.instanceHighWater,
 		// 输入摘要同理跟着快照走（续跑时比对用，见 Checkpoint.InputDigest）。
 		InputDigest: cm.inputDigest,
 	}
@@ -436,10 +436,7 @@ func (cm *ChannelManager) Snapshot() (*Checkpoint, error) {
 	}
 	cp.DeferredFrontier = slices.Clone(cm.deferredFrontier)
 	cp.JoinProgress = cloneJoinProgress(cm.joinProgress)
-	if len(cm.pendingInterrupts) > 0 {
-		cp.PendingInterrupts = make([]*AskQuery, len(cm.pendingInterrupts))
-		copy(cp.PendingInterrupts, cm.pendingInterrupts)
-	}
+	cp.PendingInterrupts = appendQueryCopies(nil, cm.pendingInterrupts)
 	// audit Round 3 Bug #1 修复：visitCount 持久化让跨 Run/Resume 的 InterruptID
 	// 编入 visit 维度——同节点多次访问 ID 不串台
 	if len(cm.visitCount) > 0 {
@@ -527,11 +524,7 @@ func (cm *ChannelManager) Snapshot() (*Checkpoint, error) {
 	// 正是这些中途 cp 贡献的——**投影不是把它削小，是把它归零**；只有真中断那份出口 cp
 	// 带 memo，且只带中断成员那几条。
 	//
-	// 值仍是浅拷贝（不深拷 `taggedValue.Data`），靠的是 **`marshalValue` 每次都
-	// `json.Marshal` 新分配一份、从不原地改写或复用 buffer**——这条隐式依赖别破：给它加
-	// buffer pool（性能条款正会引向这个）之后，async durability 的后台 writer 会拿着已
-	// 交出的 cp 读到被后续超步改掉的字节，静默写出撕裂的 cp。要加池就得在这里深拷 Data。
-	// 哨兵见 `TestNodeState_MarshalledBytesNeverAliased`。
+	// 只复制投影保留的状态，避免已完成节点的历史字节也进入本次快照。
 	//
 	// 一次节点执行名下除了 [SaveNodeState] 那一条，还有派生的若干条——按步记下的
 	// （[SaveStepResult]）、在分域里记的（tool_call、钩子相位与条件边、交出去的执行）、重做
@@ -580,7 +573,7 @@ func (cm *ChannelManager) Snapshot() (*Checkpoint, error) {
 			if cp.NodeStates == nil {
 				cp.NodeStates = make(map[string]taggedValue, len(members))
 			}
-			cp.NodeStates[k] = tv
+			cp.NodeStates[k] = tv.clone()
 		}
 	}
 	if len(cm.deferredSends) > 0 {
@@ -666,209 +659,57 @@ func UnmarshalCheckpoint(data []byte) (*Checkpoint, error) {
 	return &cp, nil
 }
 
-// Restore 从 cp 恢复 ChannelManager 状态。
+// Restore 先解码并校验所有可能失败的字段，再一次提交本次恢复的运行进度。
+// 解码失败、panic 或 Goexit 时管理器和输入存档都保持原状。成功恢复会替换任务身份、
+// 调度队列、已兑付的答案和节点私有态，包括新档中省略的空进度。
 //
-// **必须先 register 所有 channel**——Restore 只填充 values，channel 定义
-// （reducer / zero）由 caller 通过 RegisterChannel / WithChannel 重建。
-//
-// cp.Channels 中存在但 cm 未注册的 channel：返 error（防止静默 drop）。
-// cm 已注册但 cp 中无的 channel：保持原状（可能尚未写入）。
-//
-// **audit Round 10 Bug L1 修复**：业务自定义 channel value type 含 UnmarshalJSON
-// 内部 panic（schema 校验 / enum 断言 panic）时之前 partial-restore 半烂状态
-// （前 K-1 个 channel 已写新值，第 K 个 panic 冒泡，cm.values 留 mixed state）。
-// 入口 snapshot 全 state，panic 时 LIFO 还原。（ApplyAll 当年是同模式，现已换成
-// 归并/提交分离——它不再需要回滚，Restore 这条还需要：它是就地改多个字段。）
+// 调用方须先注册 channel。存档中有未注册的 channel 时返回错误，
+// 管理器已注册但存档没有写入的 channel 仍保留原值。
 func (cm *ChannelManager) Restore(cp *Checkpoint) (err error) {
 	if cp == nil {
 		return fmt.Errorf("Restore: nil checkpoint")
 	}
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
-	if err := cm.validateCompletedWriteOwnersLocked(cp); err != nil {
-		return err
-	}
-
-	// 入口 snapshot 三类 state 用于 panic 回滚——values / visitCount /
-	// pendingInterrupts 都可能被本函数 mutate。audit Round 10 Bug L1 修复。
-	prevValues := make(map[string]any, len(cm.values))
-	for k, v := range cm.values {
-		prevValues[k] = v
-	}
-	var prevVisit map[NodeID]int
-	if cm.visitCount != nil {
-		prevVisit = make(map[NodeID]int, len(cm.visitCount))
-		for k, v := range cm.visitCount {
-			prevVisit[k] = v
-		}
-	}
-	prevPending := cm.pendingInterrupts
-	prevCompleted := cm.completedFrontier
-	prevWriteOwners := cm.completedWriteOwners
-	prevCompletedTargets := cm.completedTargets
-	prevConsumedAnswers := cm.consumedAnswers
-	prevSignals := cm.signals
-	prevCompletedSignals := cm.completedSignals
-	prevRecipientKey := cm.recipientKey
-	prevDeferred := cm.deferredSends
-	prevFrontier := cm.frontierAtExit
-	prevDeferredFrontier := cm.deferredFrontier
-	prevJoinProgress := cm.joinProgress
-	prevFrontierInputs := cm.frontierInputs
-	prevFrontierStarted := cm.frontierStarted
-	prevPendingSends := cm.pendingSendWrites
-	// nodeStates 的赋值在 DeferredSends / PendingSendWrites 两个会 rollback 的步骤**之前**
-	// ——不快照它，那两步失败时它就留在半还原状态（旧 cm 上盖了新 cp 的 memo）。
-	prevNodeStates := cm.nodeStates
-
-	// 全量还原到 Restore 入口前的快照——**唯一一份清单**，panic 与 error 两条路都调它。
-	//
-	// ⚠️ 这里曾经是两份平行清单（panic 的 defer 一份、error 的 rollbackOnErr 一份），
-	// 于是新增字段时补了一处漏另一处——`completedTargets` 与 `consumedAnswers` 两个都只
-	// 补进了 panic 那份，error 路径静默留着被拒绝那份 cp 的内容。这正是「必须与 X 保持
-	// 一致」的注释挡不住的那类漂移：**消灭拷贝，不是维护拷贝**。
-	rollbackOnErr := func() {
-		cm.values = prevValues
-		cm.visitCount = prevVisit
-		cm.pendingInterrupts = prevPending
-		cm.completedFrontier = prevCompleted
-		cm.completedWriteOwners = prevWriteOwners
-		cm.completedTargets = prevCompletedTargets
-		cm.consumedAnswers = prevConsumedAnswers
-		cm.signals = prevSignals
-		cm.completedSignals = prevCompletedSignals
-		cm.recipientKey = prevRecipientKey
-		cm.deferredSends = prevDeferred
-		cm.frontierAtExit = prevFrontier
-		cm.deferredFrontier = prevDeferredFrontier
-		cm.joinProgress = prevJoinProgress
-		cm.frontierInputs = prevFrontierInputs
-		cm.frontierStarted = prevFrontierStarted
-		cm.pendingSendWrites = prevPendingSends
-		cm.nodeStates = prevNodeStates
-	}
-
-	// **三条终止路径都要回滚，不只 panic 和 error**：`runtime.Goexit`（业务自定义类型的
-	// `UnmarshalJSON` 里一句 logger.Fatal）也展开这条栈而 `recover()` 返 nil ⟹ 回滚跳过
-	// ⟹ 调用方手上那个 cm 留在 **partial-restore** 半烂状态（前 K-1 个 channel 已是新值、
-	// 其余是旧值）。判据同 ApplyAll：`restored` 只在正常走到末尾时置位。
-	restored := false
 	defer func() {
 		if r := recover(); r != nil {
-			rollbackOnErr()
-			// audit Round 10 D-N3：保 error chain。持着 cm 写锁，日志不在这里记（handler 是业务代码），
-			// 标成「待补记」由 Run 出口补记（见 panicerr.WrapPending）
 			err = panicerr.WrapPending("Restore panic (rolled back)", panicerr.New(r))
-			return
-		}
-		if !restored {
-			rollbackOnErr() // Goexit：栈在坍塌、err 没人接，承重的是别留半烂的 cm
 		}
 	}()
 
-	// **audit Round 10 Bug D-N4 修复**：error 路径同 panic 路径一样需要 atomic
-	// rollback——unmarshalValue 返普通 error（如类型未注册）时之前直接 return，
-	// 让 cm.values 留 partial-restore 半烂状态（前 K-1 个 channel 已写新值）。
-	// 复用 entry-snapshot 在 error 路径手动还原（panic 路径走 defer 自动还原）。
+	if err := cm.validateCompletedWriteOwnersLocked(cp); err != nil {
+		return err
+	}
+	highWater, err := checkpointInstanceHighWater(cp)
+	if err != nil {
+		return err
+	}
+	values := make(map[string]any, len(cm.values))
+	maps.Copy(values, cm.values)
 	for name, tv := range cp.Channels {
 		ch, ok := cm.channels[name]
 		if !ok {
-			restored = true // 本处自带回滚，别让 Goexit 兜底支重复回滚
-			rollbackOnErr()
 			return fmt.Errorf("Restore: channel %q in checkpoint not registered in this ChannelManager", name)
 		}
 		v, err := unmarshalValue(tv)
 		if err != nil {
-			restored = true // 本处自带回滚，别让 Goexit 兜底支重复回滚
-			rollbackOnErr()
 			return fmt.Errorf("Restore channel %q: %w", name, err)
 		}
-		// **R32+ 视角 6 HIGH-1 fix**: 跨进程 / 跨版本 cp restore type mismatch 校验。
-		// 之前 cm.channels[name] 检查通过 + unmarshalValue 按 cp wire type 反序列化后
-		// 直接写 cm.values, 后续 Get[T] cast 才 panic (access.go:34) — 错误延迟 + 难
-		// 定位。修法: Restore 阶段 fail-fast 比对 v 类型与 channel 注册类型。typed-nil
-		// 场景 (reflect.TypeOf(typedNil)==typeRep) 也 OK。
-		//
-		// **ISSUE-87 MED-2 fix**: untyped nil v (cp wire 含 `<nil>` tag, 业务直接调
-		// MarshalTagged(nil) 或跨版本遗留) 跳过写 cm.values 让 channel zero value (ch.z)
-		// 自动兜底——避免 cm.values[name] = untyped nil 后 Get[T] cast 失败 panic。
-		// **已知 limitation (audit LOW)**: channel 值是 untyped nil(any) 时跨进程 round-trip
-		// 后 Has() 由 true 退化 false（cm.values 不含该 key）。仅业务自定义 reducer 显式返
-		// untyped nil 才命中——框架 reducer (LastValue/Append/Sum/OnceFlag) + typed nil 指针
-		// (走下方 typeRep 校验保留) 均无此问题。业务勿依赖「Has()+nil 值」跨 Resume 稳定。
 		if v == nil {
-			continue // 跳过写, channel zero value 兜底
+			continue
 		}
 		if expected := ch.typeRep(); !channelValueTypeMatches(expected, reflect.TypeOf(v)) {
-			restored = true // 本处自带回滚，别让 Goexit 兜底支重复回滚
-			rollbackOnErr()
 			return fmt.Errorf("Restore: channel %q type mismatch — cp wire type %T vs ChannelManager registered %v",
 				name, v, expected)
 		}
-		cm.values[name] = v
+		values[name] = v
 	}
-	// audit Round 3 Bug #1 修复：恢复 visitCount 让 Resume 后跨 Run 视角下
-	// 同节点的 InterruptID 编入正确 visit 维度
-	if len(cp.NodeVisits) > 0 {
-		if cm.visitCount == nil {
-			cm.visitCount = make(map[NodeID]int, len(cp.NodeVisits))
-		}
-		for k, v := range cp.NodeVisits {
-			cm.visitCount[k] = v
-		}
+
+	sends, err := unmarshalSendDirectives(cp.DeferredSends)
+	if err != nil {
+		return fmt.Errorf("Restore deferred sends: %w", err)
 	}
-	// **audit Round 8 Bug 2 修复**：恢复 pendingInterrupts 让跨进程 Restore
-	// 后 cm.PendingInterrupts() API 一致——之前 Snapshot 写出 cp.PendingInterrupts
-	// 但 Restore 漏读，跨进程业务"先查 pending 渲染 UI → 拿答案 → Resume"用法
-	// 第一步通过 cm API 拿不到（必须绕开读 cp.PendingInterrupts 字段）。
-	//
-	// 单进程 Resume 路径 graph_loop.go:305 之后会 clearInterrupts，所以单进程
-	// 不暴露此 bug；跨进程需要 caller 在 ResumeFrom 之前查询 pending 时必要。
-	if len(cp.PendingInterrupts) > 0 {
-		cm.pendingInterrupts = make([]*AskQuery, 0, len(cp.PendingInterrupts))
-		for _, q := range cp.PendingInterrupts {
-			if q == nil {
-				continue
-			}
-			// 深拷贝避免 caller 后续 mutate cp.PendingInterrupts 串到 cm
-			cm.pendingInterrupts = append(cm.pendingInterrupts, q.clone())
-		}
-	}
-	// PA-H1：恢复部分失败超步的成功成员 + 其 SendDirectives——Resume 重跑失败
-	// 成员成功后 peekCompletedSiblings 取出并入出边计算。unmarshal 失败走统一
-	// rollback（与 channel 值同 fail-fast 协议）。
-	cm.completedFrontier = append([]FrontierMember(nil), cp.CompletedFrontier...)
-	cm.completedWriteOwners = maps.Clone(cp.CompletedWriteOwners)
-	if len(cp.CompletedTargets) > 0 {
-		cm.completedTargets = make([]NodeID, len(cp.CompletedTargets))
-		copy(cm.completedTargets, cp.CompletedTargets)
-	}
-	if len(cp.ConsumedAnswers) > 0 {
-		cm.consumedAnswers = make([]string, len(cp.ConsumedAnswers))
-		copy(cm.consumedAnswers, cp.ConsumedAnswers)
-	}
-	// 上行信号与收件人密钥**整体替换**，不是「存档里有才覆盖」：Restore 恢复的是存档那一刻的状态。
-	// 只在有时才覆盖的话，复用的 cm 上残留的旧信号在这次成功时再交一次（实测：同一份不带信号的
-	// 存档，新 cm 交出 ""、复用 cm 交出 "stale"）。
-	cm.signals = append([]SignalRecord(nil), cp.Signals...)
-	cm.completedSignals = append([]SignalRecord(nil), cp.CompletedSignals...)
-	cm.recipientKey = append([]byte(nil), cp.RecipientKey...)
-	// 节点私有中断态：整表拷回。**不校验里头的 tag 能不能 unmarshal**——那是节点自己
-	// `GetNodeState` 时的事（类型不匹配就当没有上次、从头做，见其 godoc）；在 Restore
-	// 期 fail-fast 会让「业务改了 state 类型」变成整个 Resume 起不来，代价不对等。
-	if len(cp.NodeStates) > 0 {
-		cm.nodeStates = make(map[string]taggedValue, len(cp.NodeStates))
-		for k, v := range cp.NodeStates {
-			cm.nodeStates[k] = v
-		}
-	}
-	if len(cp.DeferredSends) > 0 {
-		sends, derr := unmarshalSendDirectives(cp.DeferredSends)
-		if derr != nil {
-			restored = true // 本处自带回滚，别让 Goexit 兜底支重复回滚
-			rollbackOnErr()
-			return fmt.Errorf("Restore deferred sends: %w", derr)
-		}
+	if len(sends) > 0 {
 		instances := make(map[string]int, len(sends))
 		for _, send := range sends {
 			instances[send.instanceID]++
@@ -884,62 +725,56 @@ func (cm *ChannelManager) Restore(cp *Checkpoint) (err error) {
 				return fmt.Errorf("restore deferred send input to %q: %w", send.Target, err)
 			}
 		}
-		cm.deferredSends = sends
 	}
-	// F-B：恢复待补 apply 的 SendDirective payload——主循环在跑任何节点之前
-	// peekPendingSendWrites 补 apply（见 graph_loop.go）。
-	if len(cp.PendingSendWrites) > 0 {
-		pws, perr := unmarshalChannelWrites(cp.PendingSendWrites)
-		if perr != nil {
-			restored = true // 本处自带回滚，别让 Goexit 兜底支重复回滚
-			rollbackOnErr()
-			return fmt.Errorf("Restore pending send writes: %w", perr)
-		}
-		cm.pendingSendWrites = pws
+	pending, err := unmarshalChannelWrites(cp.PendingSendWrites)
+	if err != nil {
+		return fmt.Errorf("Restore pending send writes: %w", err)
 	}
-	// **round-trip 完备**（引擎深审：失败的 Resume 不能降级已存恢复点）：
-	// Snapshot 读的**每个** cm 字段，Restore 都必须填回——否则那个字段在"Restore 之后、
-	// 主循环填它之前"的窗口里是零值，而 Run 出口 defer 对**所有** runErr != nil 都
-	// Snapshot+SaveNS（业务错也存档好让 Resume 重试，这是特性——档位标 [CPStatusFailed] 不是 [CPStatusPending]，但**存不存**与档位无关），窗口内任何
-	// early return 都会拿零值覆盖掉原本好的 cp。
-	//
-	// `frontierAtExit` 曾是唯一漏的一个（只被 updateFrontier 写）。**实测后果**：HITL 存档
-	// + Resume 时 import overlay 的 reducer panic → 原 `CurrentFrontier=[A]` 被空值覆盖 →
-	// 业务修好 reducer 再 Resume 得 err=nil **静默成功、节点从没跑过、用户的问题永久丢**。
-	//
-	// **修在 Restore 而不是修那个 early return**：early return 是会长出来的（现在只有
-	// resume import overlay 一处），补在这里让现在和将来的所有窗口一次性免疫。
-	if len(cp.CurrentFrontier) > 0 {
-		cm.frontierAtExit = make([]FrontierMember, len(cp.CurrentFrontier))
-		copy(cm.frontierAtExit, cp.CurrentFrontier)
-		cm.frontierStarted = cp.FrontierStarted
-	}
-	cm.deferredFrontier = slices.Clone(cp.DeferredFrontier)
-	cm.joinProgress = cloneJoinProgress(cp.JoinProgress)
-	cm.frontierInputs, err = cm.restoreFrontierInputsLocked(cp)
+	inputs, err := cm.restoreFrontierInputsLocked(cp)
 	if err != nil {
 		return err
 	}
-
-	// **实例身份发号器要跨进程续上**（ISSUE-96）：instanceCounter 是进程级的，重启后
-	// 从 0 重新发号，而这份 cp 里存着重启前发出去的 token —— 新号会**逐位撞上**旧号。
-	//
-	// 撞了不报错，是"两个互不相干的任务顶着同一个身份"：InterruptID 相同 ⟹ 第二个任务
-	// 静默吃掉第一个任务的用户答案、自己从不提问、Run 还报成功（不报错、结果错，最坏的
-	// 一档）；childNS 相同 ⟹ 它还会自动 load 走第一个任务的子 cp。
-	//
-	// 原 godoc 说的「跨进程 Resume 读的是存下来的值、不重新 mint」只对**被恢复的成员**
-	// 成立 —— Resume 期间任何重跑节点调 SendFrom 都会 fresh mint，跟旧号共用同一个 ID
-	// 空间。故 Restore 时把发号器抬过本 cp 出现过的最大值。
-	bumpInstanceCounterFromCheckpoint(cp)
 	origin, err := checkpointRestoreOriginOf(cp)
 	if err != nil {
 		return fmt.Errorf("restore checkpoint origin: %w", err)
 	}
+
+	// 私有态只拷贝字节。由具体节点在读取时判断类型是否仍适用。
+	var states map[string]taggedValue
+	if len(cp.NodeStates) != 0 {
+		states = make(map[string]taggedValue, len(cp.NodeStates))
+		for k, v := range cp.NodeStates {
+			states[k] = v.clone()
+		}
+	}
+	visits := make(map[NodeID]int, len(cp.NodeVisits))
+	maps.Copy(visits, cp.NodeVisits)
+
+	// 此处以后不再调用业务解码器，也不再有可失败的校验。
+	cm.values = values
+	cm.taskID = cp.TaskID
+	cm.inputDigest = cp.InputDigest
+	cm.visitCount = visits
+	cm.pendingInterrupts = appendQueryCopies(nil, cp.PendingInterrupts)
+	cm.completedFrontier = slices.Clone(cp.CompletedFrontier)
+	cm.completedWriteOwners = maps.Clone(cp.CompletedWriteOwners)
+	cm.completedTargets = slices.Clone(cp.CompletedTargets)
+	cm.consumedAnswers = slices.Clone(cp.ConsumedAnswers)
+	cm.signals = slices.Clone(cp.Signals)
+	cm.completedSignals = slices.Clone(cp.CompletedSignals)
+	cm.recipientKey = slices.Clone(cp.RecipientKey)
+	cm.nodeStates = states
+	cm.deferredSends = sends
+	cm.pendingSendWrites = pending
+	cm.frontierAtExit = slices.Clone(cp.CurrentFrontier)
+	cm.frontierStarted = cp.FrontierStarted
+	cm.deferredFrontier = slices.Clone(cp.DeferredFrontier)
+	cm.joinProgress = cloneJoinProgress(cp.JoinProgress)
+	cm.frontierInputs = inputs
+	cm.instanceHighWater = highWater
 	cm.mixedRestores = cm.mixedRestores || (cm.hasRestored && cm.restoreOrigin != origin)
 	cm.restoreOrigin = origin
 	cm.hasRestored = true
-	restored = true
 	return nil
 }
 

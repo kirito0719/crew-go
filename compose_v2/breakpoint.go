@@ -235,27 +235,35 @@ func breakpointStop(cm *ChannelManager, graphNS string, before, after breakpoint
 // 成员（实例身份与此刻的访问次数）+ 命中的节点。访问次数只在节点成功时递增、实例身份每次投递新铸，
 // 所以同一个任务里两个不同的边界算不出同一个 ID；ID 只在停下时算一次、随挂起清单进存档，续跑不重算。
 func breakpointInterruptID(cm *ChannelManager, graphNS string, next, done []FrontierMember, before, after []NodeID) string {
-	h := fnv.New64a()
-	w := func(s string) {
-		_, _ = h.Write([]byte(s))
-		_, _ = h.Write([]byte{0})
-	}
-	w("breakpoint")
-	w(cm.TaskID())
-	w(graphNS)
+	fields := make([]string, 0, 7+3*(len(next)+len(done)))
+	fields = append(fields, "breakpoint", cm.TaskID(), graphNS)
 	members := func(tag string, ms []FrontierMember) {
-		w(tag)
+		fields = append(fields, tag)
 		for _, m := range ms {
-			w(string(m.NodeID))
-			w(m.InstanceID)
-			w(strconv.Itoa(cm.GetVisitCount(m.NodeID)))
+			fields = append(fields, string(m.NodeID), m.InstanceID, strconv.Itoa(cm.GetVisitCount(m.NodeID)))
 		}
 	}
 	members("next", next)
 	members("done", done)
-	w("before:" + joinNodeIDs(before, ","))
-	w("after:" + joinNodeIDs(after, ","))
+	fields = append(fields, "before:"+breakpointNodes(before), "after:"+breakpointNodes(after))
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(positionFields(fields...)))
+	_, _ = h.Write([]byte{0})
 	return fmt.Sprintf("%016x", h.Sum64())
+}
+
+// 逗号可以出现在节点名里。含分隔符的列表用长度编码，并以 NUL 标识。
+func breakpointNodes(ids []NodeID) string {
+	for _, id := range ids {
+		if strings.ContainsAny(string(id), ",\x00") {
+			buf := checkpointEncoding{0}
+			for _, node := range ids {
+				buf.text(string(node))
+			}
+			return string(buf)
+		}
+	}
+	return joinNodeIDs(ids, ",")
 }
 
 func breakpointQuestion(before, after []NodeID) string {

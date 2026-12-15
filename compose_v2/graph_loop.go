@@ -3220,10 +3220,16 @@ func runNodeWithHooks(ctx context.Context, id NodeID, fn NodeFunc, componentKind
 	// instanceID。父节点重跑 ⟹ 子实例全新 ⟹ 挂在旧实例上的答案自然失配、重新问
 	// （与 LangGraph fork 换 checkpoint_id、eino 换 callID 同一原则：身份自然变，
 	// 不需要显式作废逻辑）。deferred send 从 cp 重放时不经本函数 → 身份不变，正确。
-	for i := range directives {
-		directives[i].owner = id
-		directives[i].ownerInstanceID = instanceID // 发出者自己的身份（purge 精确匹配用）
-		directives[i].instanceID = newInstanceID() // 派生出的 target 实例的身份
+	if len(directives) > 0 {
+		first, allocErr := cm.reserveInstances(len(directives))
+		if allocErr != nil {
+			return nil, nil, nil, nil, nil, fmt.Errorf("node %q in namespace %q: %w", id, GetGraphNS(nodeCtx), allocErr)
+		}
+		for i := range directives {
+			directives[i].owner = id
+			directives[i].ownerInstanceID = instanceID
+			directives[i].instanceID = "i" + strconv.FormatUint(first+uint64(i), 36)
+		}
 	}
 	// **visit 不在这里推进**——它在超步的提交点跟写入提交一起生效（见主循环）。
 	//

@@ -67,7 +67,8 @@ type ChannelManager struct {
 
 	// inputDigest 是这份进度新开时那次调用的输入摘要——新开时取本次给的、续跑时从载入的
 	// cp 读回，写 cp 时原样带上。见 `Checkpoint.InputDigest`。
-	inputDigest string
+	inputDigest       string
+	instanceHighWater uint64 // 随运行进度保存，已完成的投递也计入。
 
 	// cpSlotWasEmpty 记「本 Run 载入时槽里什么都没有」——**与 cpEpochBaseline 空串
 	// 不是一回事**，这个区分正是守卫能不能保护"会话第一轮"的关键。
@@ -613,6 +614,7 @@ func channelValueTypeMatches(want, got reflect.Type) bool {
 func (cm *ChannelManager) resetFreshRunProgress() {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
+	cm.instanceHighWater = 0
 	cm.signals, cm.completedSignals, cm.recipientKey = nil, nil, nil
 	cm.frontierInputs, cm.deferredFrontier, cm.joinProgress = nil, nil, nil
 }
@@ -984,7 +986,8 @@ func (cm *ChannelManager) recordInterruptBatch(qs []*AskQuery) error {
 		}
 		seen[q.InterruptID] = q
 	}
-	cm.pendingInterrupts = append(cm.pendingInterrupts, qs...)
+	// 同一批问题还会经 InterruptError 返回给调用方，管理器只保存自己的副本。
+	cm.pendingInterrupts = appendQueryCopies(cm.pendingInterrupts, qs)
 	return nil
 }
 
@@ -1030,18 +1033,7 @@ func (cm *ChannelManager) getNodeState(key string) (taggedValue, bool) {
 func (cm *ChannelManager) PendingInterrupts() []*AskQuery {
 	cm.mu.RLock()
 	defer cm.mu.RUnlock()
-	if len(cm.pendingInterrupts) == 0 {
-		return nil
-	}
-	out := make([]*AskQuery, 0, len(cm.pendingInterrupts))
-	for _, q := range cm.pendingInterrupts {
-		if q == nil {
-			continue
-		}
-		// 深拷贝 *AskQuery（Options、断点信息也各拷一份，见 AskQuery.clone）
-		out = append(out, q.clone())
-	}
-	return out
+	return appendQueryCopies(nil, cm.pendingInterrupts)
 }
 
 // clearInterrupts 清空挂起列表——Resume 路径**无条件**调用 (graph_loop.go:570).

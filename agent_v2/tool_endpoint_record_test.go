@@ -6,7 +6,9 @@ package agent_v2_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -83,8 +85,48 @@ func TestToolEndpointRecord_MiddlewarePausesAfterNext_ToolRunsOnce(t *testing.T)
 	}
 }
 
-// TestToolEndpointRecord_TwoCallsInBatch_EachKeepsItsOwn：同一批两个 tool_call 调同一个工具、参数不同，中间件都在
-// next 之后问。续跑时两个各拿回自己的那一份——记录按 tool_call 分开，不串、不重做。
+// 存档由 45846e5 生成。entry、sealed 是合法的工具名与调用 ID，不能被当成新的分域。
+// 原进程已执行工具一次，在中间件确认结果时挂起。新进程只能读取那份回执。
+func TestToolEndpointRecord_ResumeSchema25(t *testing.T) {
+	raw, err := os.ReadFile("testdata/endpoint_after_next_v25.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snap compose_v2.Checkpoint
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		t.Fatal(err)
+	}
+	if snap.SchemaVer != 25 || len(snap.PendingInterrupts) != 1 {
+		t.Fatal("存档应含一个旧版挂起问题")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	cp := compose_v2.NewInMemoryCheckpointer()
+	if err := cp.SaveNS(ctx, snap.ID, "", &snap); err != nil {
+		t.Fatal(err)
+	}
+	var charges atomic.Int64
+	tk := tool.NewToolkit()
+	tk.Register(tool.NewFuncTool("entry", "扣款", map[string]any{"type": "object"},
+		func(context.Context, map[string]any) (*tool.Result, error) {
+			charges.Add(1)
+			return tool.Success("重复扣款"), nil
+		}))
+	var seen []*schema.Message
+	m := newStubModelCapturing([]*schema.Message{schema.AssistantMessage("好了")}, &seen)
+	ag := agent_v2.NewBasicAgent(agent_v2.WithName("pay"), agent_v2.WithModel(m), agent_v2.WithToolkit(tk),
+		agent_v2.WithMaxRounds(4), agent_v2.WithToolMiddleware(confirmAfterNext))
+	answers := map[string]*schema.Message{snap.PendingInterrupts[0].InterruptID: schema.UserMessage("是")}
+	_, err = ag.Resume(compose_v2.WithCheckpointerCtx(ctx, cp), snap.ID, agent_v2.WithResumeUserInputs(answers))
+	if err != nil || charges.Load() != 0 {
+		t.Fatalf("恢复后再次扣款 %d 次，错误 %v", charges.Load(), err)
+	}
+	if got := lastResultFor(t, seen, "sealed").Content; got != "扣款#1/是" {
+		t.Fatalf("模型应收到旧回执和本次答复，实际 %q", got)
+	}
+}
+
+// TestToolEndpointRecord_TwoCallsInBatch_EachKeepsItsOwn 覆盖同一批的两个工具调用分别找回自己的回执。
 func TestToolEndpointRecord_TwoCallsInBatch_EachKeepsItsOwn(t *testing.T) {
 	var runs atomic.Int64
 	tk := tool.NewToolkit()

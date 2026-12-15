@@ -99,15 +99,16 @@ type InterruptError struct {
 坐标是一个 struct 而不是一串位置参数，因为**维度加过两次**（`ToolCallIdx` / `TaskID`），
 而当年那份「另写一遍字段列表」的字面量两次都漏跟，症状是跨 tc / 跨任务的 ID 撞。
 
-维度: TaskID (同会话里的不同任务) + graphNS (嵌套层) + nodeID + **InstanceID ⊻ visit**
-+ ToolCallIdx (节点内第几个 tool_call) + idx (该分支内第几次问)。
+任务、图 namespace、节点、实例或访问次数确定执行位置，工具调用 ID、批内下标和提问序号再区分具体问题。相位、审批对象和重做代际按实际调用参与寻址。[完整字段与默认值](../../v2/hitl-resume.md#3-askquery--interruptid-稳定寻址)
+
+**2026-12-15 的决策**。保留普通位置的既有编码。相邻字段含 NUL 时按长度分段，断点列表也保留节点名中的逗号。私有态按层区分，工具名和调用 ID 即使恰好等于框架使用的标签也仍是参数。动态分支恢复时取原实例号，重新投递时使用未发过的序号。只对照问题文本或当前队列无法分辨这两种执行。[答复回归](../../../compose_v2/resume_property_test.go) · [旧版工具回执](../../../agent_v2/tool_endpoint_record_test.go)
 
 ⚠️ **InstanceID 与 visit 互斥**（有实例身份时 visit 置 0）: `visitCount` 是 per-NodeID
 **共享**计数器，成功的兄弟实例会把它推高 ⟹ 中断实例重跑时读到的值跟中断当时不同 ⟹ ID
 漂移（实测 3 实例场景 Run 1 的 visit=0 在 Resume 时变成 2）。visit **仅成功路径**
 IncrVisitCount，故重 retry 时稳定。
 
-framework auto-fill 路径 (graph_loop.go:1221) 配 `slog.LogAttrs` 输出 5 维——业务开 DEBUG level 反查 hex 对应位置, 不影响生产。
+对照问题时以 `AskQuery.InterruptID` 配对。用户提交答案后，已完成分支不能再执行。
 
 ### Resume 答案 API
 

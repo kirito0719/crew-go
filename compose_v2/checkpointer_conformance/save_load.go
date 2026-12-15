@@ -285,10 +285,11 @@ func testSaveLoad(t *testing.T, factory CheckpointerFactory) {
 				{Kind: "conf.transfer", Dest: "desk@inner", Value: "sales", Origin: "done_a"},
 			},
 			// 铸收件人的密钥（任意字节，含 0 与高位）——漏了续跑时重铸、收件人变了
-			RecipientKey: []byte{0x00, 0x01, 0xfe, 0xff, 'k', 0x7f},
-			Epoch:        "e0f1a2b3c4d5e6f7", // 世代标记（WithStaleWriteGuard 用）
-			TaskID:       "t0a1b2c3d4e5f607", // 任务代号（中断寻址里唯一一个跨任务的维度）
-			InputDigest:  "d1e2f3a4b5c6d7e8", // 新开时那次调用的输入摘要（续跑时比对）
+			RecipientKey:      []byte{0x00, 0x01, 0xfe, 0xff, 'k', 0x7f},
+			Epoch:             "e0f1a2b3c4d5e6f7", // 世代标记（WithStaleWriteGuard 用）
+			TaskID:            "t0a1b2c3d4e5f607", // 任务代号（中断寻址里唯一一个跨任务的维度）
+			InstanceHighWater: 1<<53 + 1,          // 已完成的实例可能已不在调度队列里，不能用现存实例反推。
+			InputDigest:       "d1e2f3a4b5c6d7e8", // 新开时那次调用的输入摘要（续跑时比对）
 			DeferredSends: []compose_v2.SerializedSend{
 				{Target: "x_node", Owner: "done_a", Payload: []compose_v2.SerializedWrite{
 					{Channel: "ch1", Type: "int", Data: json.RawMessage("42")},
@@ -429,6 +430,9 @@ func testSaveLoad(t *testing.T, factory CheckpointerFactory) {
 		//     被丢了，续跑读回空值 ⟹ 两次算出的 ID 不同 ⟹ 调用方攥着的答案配不上，得多
 		//     绕一轮才收敛。
 		// 两层都 `err == nil` 全程静默。
+		if loaded.InstanceHighWater != 1<<53+1 {
+			t.Errorf("最大实例序号未完整保存，读回 %d", loaded.InstanceHighWater)
+		}
 		if loaded.TaskID != "t0a1b2c3d4e5f607" {
 			t.Errorf("TaskID round-trip lost: got %q (want \"t0a1b2c3d4e5f607\")\n"+
 				"  漏此字段的后果（两层，都静默）：\n"+

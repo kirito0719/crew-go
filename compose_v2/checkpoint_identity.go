@@ -183,6 +183,9 @@ func (g *Graph) CheckCheckpointIdentity(cp *Checkpoint) error {
 	if err := g.validateCheckpointSchedule(cp); err != nil {
 		return checkpointTargetRejection(err, cp)
 	}
+	if _, err := checkpointInstanceHighWater(cp); err != nil {
+		return checkpointTargetRejection(err, cp)
+	}
 	return nil
 }
 

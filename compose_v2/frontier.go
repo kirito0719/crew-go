@@ -4,7 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"hash/fnv"
+	"fmt"
 	"math"
 	"strconv"
 	"sync/atomic"
@@ -31,7 +31,7 @@ import (
 //     成员推进**（守卫在 `advanceVisitsLocked`——`runNodeWithHooks` 自己明写「visit 不在这里推进」）——同一个 NodeID 可以同时是静态边
 //     目标和 SendFrom 目标，两类成员并存于同一超步；若让 fan-out 实例也推进，静态
 //     那个读到的 visit 就会被兄弟推高，跨 Resume 漂移。
-//   - **SendFrom 派生成员**：非空，`newInstanceID()` **fresh mint** 并随 frontier 持久化。
+//   - **SendFrom 派生成员**：非空，按批分配新序号并随 frontier 持久化。
 //
 // # 为什么 fresh-mint 就够（不需要确定性、不需要路径哈希）
 //
@@ -75,18 +75,25 @@ type FrontierMember struct {
 	InstanceID string `json:"instance_id,omitempty"`
 }
 
-// instanceCounter 给 SendFrom 派生实例发号。
-//
-// **进程内单调即可，不需要全局唯一**：InstanceID 的作用域是「单个 (sid, ns) 的 cp」，
-// 且随 frontier 一起持久化——跨进程 Resume 时读的是存下来的值，不重新 mint。
-// 用计数器而非 UUID：无外部依赖、可读性好（排查时一眼看出投递顺序）。
+// instanceCounter 只为本进程新发的投递提供起点。存档恢复的序号属于各自的图，
+// 不能让一份存档推进整个进程的计数器。
 var instanceCounter atomic.Uint64
 
-// newInstanceID mint 一个新的实例身份。**每次调用都是新值**——这正是"父重跑 ⟹
-// 子任务全新 ⟹ 旧答案作废"语义的来源（与 LangGraph 的 fork 换 checkpoint_id、
-// eino 的 callID 换新是同一原则：身份自然变，不需要显式作废逻辑）。
-func newInstanceID() string {
-	return "i" + strconv.FormatUint(instanceCounter.Add(1), 36)
+// reserveInstances 一次预留整批连续序号。返回首个序号，失败时不发出半批投递。
+func (cm *ChannelManager) reserveInstances(n int) (uint64, error) {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	count := uint64(n)
+	if n <= 0 || count > math.MaxInt64-cm.instanceHighWater {
+		return 0, fmt.Errorf("%w: cannot allocate %d instances after %d", ErrRunAborted, n, cm.instanceHighWater)
+	}
+	last := instanceCounter.Add(count)
+	// 外部存档的序号可能大于本进程累计投递数。同一张图只向前分配。
+	if last > math.MaxInt64 {
+		last = 0
+	}
+	cm.instanceHighWater = max(cm.instanceHighWater+count, last)
+	return cm.instanceHighWater - count + 1, nil
 }
 
 // staticMembers 把一组 NodeID 包成静态边成员（InstanceID 空）。
@@ -126,31 +133,15 @@ func staticMembers(ids []NodeID) []FrontierMember {
 //
 // 非预期形态（业务伪造 / 未来换编码）返 (0,false)，caller 退回无 fanout 维度的
 // `JoinNS`——退化成本字段引入前的行为，不 panic。
-func instanceFanoutIndex(instanceID string) (int, bool) {
+func instanceFanoutIndex(instanceID string) (int64, bool) {
 	n, ok := instanceTokenValue(instanceID)
-	if !ok {
+	if !ok || n > math.MaxInt64 {
 		return 0, false
 	}
-	if n <= math.MaxInt32 {
-		return int(n), true
-	}
-	// **超出 int32 不能退化成"没有 fanout 维度"**：调用方拿不到下标就退回
-	// JoinNS(parentNS, nodeID)，于是该节点的**全部实例撞同一个 childNS、子 cp 互覆**
-	// —— 而且一声不吭。计数器是进程级累计、不随 Run 重置（跨重启还会被 Restore 抬着
-	// 续上），长跑服务够得着这个数。
-	//
-	// 故越界时 hash 进 int32 空间：碰撞概率 ~1/2^31，比"保证全部互撞"好几个数量级。代价只是
-	// ns 后缀不再等于投递序号。（`agent_v2.RunSubAgent` 的槽号取 63 位，那里的碰撞面是「同一个
-	// 父节点下各留着存档的调用数」的生日界，这里的越界本身就极少发生，31 位够用。）
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(instanceID))
-	return int(h.Sum32() & 0x7FFFFFFF), true
+	return int64(n), true
 }
 
-// instanceTokenValue 解出 token 里的发号器原值。
-//
-// 与 instanceFanoutIndex 分开：那个要落进 ns 后缀故受 int32 约束，这个只用来比大小
-// （抬发号器），必须拿到完整值。
+// instanceTokenValue 解码完整序号，恢复校验须能分辨超出 namespace 下标范围的值。
 func instanceTokenValue(instanceID string) (uint64, bool) {
 	if len(instanceID) < 2 || instanceID[0] != 'i' {
 		return 0, false
@@ -162,16 +153,13 @@ func instanceTokenValue(instanceID string) (uint64, bool) {
 	return n, true
 }
 
-// bumpInstanceCounterFromCheckpoint 把发号器抬到不低于 cp 里出现过的最大 token。
+// checkpointInstanceHighWater 同时考虑已离队的实例与各个调度队列，不改动进程状态。
 //
 // 扫的是**所有**存了实例身份的地方：活动、已完成和收尾等待成员，以及 deferred send 的目标与发出者
 // 身份。漏扫一处，那一处的旧 token 就可能被重新发出去（见 Restore 调用点的注释：撞号是
 // 静默的错误结果，不是报错）。
-func bumpInstanceCounterFromCheckpoint(cp *Checkpoint) {
-	if cp == nil {
-		return
-	}
-	var maxVal uint64
+func checkpointInstanceHighWater(cp *Checkpoint) (uint64, error) {
+	maxVal := cp.InstanceHighWater
 	consider := func(id string) {
 		if n, ok := instanceTokenValue(id); ok && n > maxVal {
 			maxVal = n
@@ -190,19 +178,14 @@ func bumpInstanceCounterFromCheckpoint(cp *Checkpoint) {
 		consider(sd.InstanceID)
 		consider(sd.OwnerInstanceID)
 	}
-	if maxVal == 0 {
-		return
+	if maxVal > math.MaxInt64 {
+		return 0, fmt.Errorf("%w: instance sequence %d exceeds namespace range in %q", ErrCheckpointNotResumable, maxVal, cp.NS)
 	}
-	// CAS 循环而非 Store：并发 Resume 多个 sid 时不能把别人刚发的号压回去
-	for {
-		cur := instanceCounter.Load()
-		if cur >= maxVal {
-			return
-		}
-		if instanceCounter.CompareAndSwap(cur, maxVal) {
-			return
-		}
+	// 旧版将大序号映射到 31 位子槽。直接改用完整序号可能把已有的子任务当成新调用。
+	if cp.SchemaVer < 26 && maxVal > math.MaxInt32 {
+		return 0, fmt.Errorf("%w: legacy checkpoint in %q uses a hashed instance index for %d", ErrCheckpointNotResumable, cp.NS, maxVal)
 	}
+	return maxVal, nil
 }
 
 // InstanceFanoutIndex 从 ctx 取当前节点实例身份并转成 fanout ns 下标（ISSUE-96）。
@@ -214,7 +197,7 @@ func bumpInstanceCounterFromCheckpoint(cp *Checkpoint) {
 // ⚠️ 业务侧一般不该拿它自己拼子 ns：`agent_v2.RunSubAgent` 把它当作调用身份的一段，与调用方
 // 所在的节点与相位、tool_call、visit、输入内容（或调用方给的 key）一起哈希成槽号，手拼等于
 // 复制一份会漂的拷贝。
-func InstanceFanoutIndex(ctx context.Context) (int, bool) {
+func InstanceFanoutIndex(ctx context.Context) (int64, bool) {
 	return instanceFanoutIndex(GetCurrentInstanceID(ctx))
 }
 
@@ -237,9 +220,7 @@ func distinctNodeIDs(ms []FrontierMember) []NodeID {
 
 // newEpoch mint 一个新的 cp 世代标记（`Checkpoint.Epoch`）——框架每次写 cp 前调。
 //
-// **随机而非递增**：只需判"变没变"、不需比大小。递增计数器跨进程重启会从头开始、
-// 与 cp 里存的旧值撞号 → 误判"没变" → 守卫静默失效（实例身份那套踩过这个坑，
-// 靠 Restore 时 bump 兜底；这里用随机值从源头免疫，不需要任何恢复期修补）。
+// 世代只需判断是否变化，随机值避免重启后从头计数。动态投递另需保存实例序号，见 [Checkpoint.InstanceHighWater]。
 //
 // 8 字节足够：守卫只比较"本次载入的那一代"与"槽里当前这一代"两个值，不是全局
 // 唯一性要求。

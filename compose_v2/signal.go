@@ -583,9 +583,17 @@ func SignalRecipient(ctx context.Context, label string) string {
 	}
 	key := acc.cm.recipientKeyOrMint()
 	mac := hmac.New(sha256.New, key)
-	for _, part := range []string{GetGraphNS(ctx), acc.key, acc.scope, label} {
-		mac.Write([]byte(part))
+	ns := GetGraphNS(ctx)
+	// 节点键是定长十六进制串。普通收件人的首尾字段不含 NUL，中间的分域可从两端唯一定位。
+	// 如果首尾字段也含 NUL，需要为每段单独记录长度。
+	if strings.IndexByte(ns, 0) >= 0 || strings.IndexByte(label, 0) >= 0 {
+		mac.Write([]byte(positionFields(ns, acc.key, acc.scope, label)))
 		mac.Write([]byte{0})
+	} else {
+		for _, part := range []string{ns, acc.key, acc.scope, label} {
+			mac.Write([]byte(part))
+			mac.Write([]byte{0})
+		}
 	}
 	return hex.EncodeToString(mac.Sum(nil)[:16])
 }

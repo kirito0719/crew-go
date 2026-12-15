@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"hash/fnv"
+	"strconv"
 	"strings"
 )
 
@@ -116,9 +117,7 @@ func nodeStateKey(id NodeID, instanceID string, visit int) string {
 		visit = 0
 	}
 	h := fnv.New64a()
-	_, _ = h.Write([]byte(id))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(instanceID))
+	_, _ = h.Write([]byte(positionFields(string(id), instanceID)))
 	_, _ = h.Write([]byte{0})
 	_, _ = fmt.Fprintf(h, "%d", visit)
 	return fmt.Sprintf("%016x", h.Sum64())
@@ -148,6 +147,8 @@ type nodeStateAccessor struct {
 	//
 	// 分域可以叠（嵌套图的图级钩子跑在外层某个 tool_call 里时两层都在）。
 	scope string
+	// 只有自定义分域与已有复合分域同名时，后续层才需核对边界。
+	prefix *scopePrefix
 	// chain 是这个分域从外到里的每一层（每个元素是叠到那一层为止的完整 scope）：重做代际按分域
 	// 记，有效代际要把执行级与链上每一层的加起来（见 [ChannelManager.effectiveRerunGen]；交出去的
 	// 那一段例外，见 handedOver）。
@@ -203,16 +204,116 @@ func nodeStateAccessorFrom(ctx context.Context) *nodeStateAccessor {
 	return a
 }
 
+// stateScopePart 按既有存档格式确定一层有几个字段。工具名、调用 ID 恰好等于
+// sealed、entry 等字样时仍是数据。单层内额外的分隔符不能被解释成子层。
+func stateScopePart(scope string) (string, int) {
+	kind, args, _ := strings.Cut(scope, "\x00")
+	width := stateScopeWidth(kind)
+	if kind == "sealed" {
+		name, value, _ := strings.Cut(args, "\x00")
+		switch name {
+		case "handover", "tool_memo":
+			// 子调用身份的每段已自带长度，钩子相位内的 NUL 也属于身份。
+			if length, _, ok := strings.Cut(value, ":"); ok {
+				if _, err := strconv.Atoi(length); err == nil {
+					if sizedScopeFields(value) {
+						return scope, 0
+					}
+					// 截断的长度字段不能从下一层借字节拼成完整身份。
+					break
+				}
+			}
+			width = 2
+		case "tool", "turn_gate", "model_hook":
+			width = 2
+		case "approval_heuristic", "approval_ask", "tool_middleware":
+			width = 4
+		case "tool_hook":
+			width = 5
+		}
+	}
+	n := strings.Count(scope, "\x00")
+	if width > 0 && n == width {
+		return scope, 0
+	}
+	if width > 1 && n == 1 {
+		return scope, width - 1
+	}
+	return "framed\x00" + hex.EncodeToString([]byte(scope)), 0
+}
+
+// stateScopeWidth 返回每种分域在种类之后的字段数，未知种类与编码标记不直接写入。
+func stateScopeWidth(kind string) int {
+	switch kind {
+	case "sealed", "resume-answer":
+		return 1
+	case "tc", "entry", "OnGraphStart", "OnGraphEnd":
+		return 2
+	case "OnNodeStart", "OnNodeEnd", "OnNodeEvent":
+		return 3
+	case "cond":
+		return 4
+	default:
+		return 0
+	}
+}
+
+// sizedScopeFields 校验形如「字节数:内容;」的完整序列，不允许在末尾附加另一层。
+func sizedScopeFields(s string) bool {
+	for len(s) != 0 {
+		length, data, ok := strings.Cut(s, ":")
+		n, err := strconv.Atoi(length)
+		if !ok || err != nil || n < 0 || n >= len(data) || data[n] != ';' {
+			return false
+		}
+		s = data[n+1:]
+	}
+	return true
+}
+
+// scopePrefix 记录已作为独立一层使用的复合分域前缀。只在其后的字段能拼成
+// 完整复合分域时才需要重新编码父链。兄弟分域共享不可变的前缀列表。
+type scopePrefix struct {
+	end   int
+	extra int
+	prev  *scopePrefix
+}
+
+func (p *scopePrefix) overlaps(path string) bool {
+	for ; p != nil; p = p.prev {
+		// 刚好补满，或者补满之后还足以开始下一层。单独一个 entry 仍是参数。
+		fields := strings.SplitN(path[p.end+1:], "\x00", p.extra+2)
+		if len(fields) == p.extra {
+			return true
+		}
+		if len(fields) == p.extra+2 {
+			kind := fields[p.extra]
+			if stateScopeWidth(kind) > 0 || kind == "framed" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // scopedOf 返回 a 在 scope 这个分域里的版本（叠在 a 已有的分域之下）；a 为 nil 时返回 nil。
 func scopedOf(a *nodeStateAccessor, scope string) *nodeStateAccessor {
 	if a == nil {
 		return nil
 	}
 	c := *a
-	if c.scope == "" {
-		c.scope = scope
-	} else {
-		c.scope = c.scope + "\x00" + scope
+	part, extra := stateScopePart(scope)
+	c.scope = part
+	if a.scope != "" {
+		c.scope = a.scope + "\x00" + part
+		if a.prefix.overlaps(c.scope) {
+			// parent 与单层的 framed 分开，业务输入不能伪造整条父链。
+			c.scope = "parent\x00" + shortHash(a.scope) + "\x00" + part
+			c.prefix = nil
+		}
+	}
+	if extra != 0 {
+		c.prefix = &scopePrefix{end: len(c.scope), extra: extra, prev: c.prefix}
 	}
 	c.chain = append(append(make([]string, 0, len(a.chain)+1), a.chain...), c.scope)
 	// 交接信息只属于交接那一层：往下叠的分域（被调方主图的图级钩子、入口条件边……）不是
