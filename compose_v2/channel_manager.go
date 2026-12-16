@@ -42,16 +42,6 @@ type ChannelManager struct {
 	// 非子图的 cm 恒为 nil，读路径零开销。
 	baseline map[string]any
 
-	// frontierAtExit 是 Run 在 ctx canceled / 中断时记录的当前帧 frontier，
-	// 供 Snapshot 持久化 + ResumeFrom 恢复跑。
-	// 仅 Run 在 graphLoop 内更新；外部不该直接 set。
-	frontierAtExit []FrontierMember
-
-	// frontierStarted：frontierAtExit 这一超步是不是已经开始执行了（成员跑过）。超步开始执行前置位、
-	// 整体推进到新边界时清掉，随存档走。续跑恢复出一个还没开始执行的边界（软取消 / ctx 取消停在边界上、
-	// 崩溃恢复）时照常判 before 断点，开始过的（中断 / 失败之后续跑）不再判——见 breakpointStop。
-	frontierStarted bool
-
 	// cpEpochBaseline 是本 Run 的"世代基线"——**我最后一次看到或写入的那一代 cp**。
 	//
 	// 载入 cp 时设为它的 Epoch；本 Run 每次成功写 cp 后更新为刚写的那一代。
@@ -60,15 +50,6 @@ type ChannelManager struct {
 	// **为什么写后要更新**：不更新的话，Durability=Sync/Async 每超步写完，基线就
 	// 停留在 Run 开始那一代，出口比对会把**自己写的**判成别人写的（误报）。
 	cpEpochBaseline string
-
-	// taskID 是「这次跑的是哪一个任务」的代号——新开时铸、续跑时从载入的 cp 读回。
-	// 喂进中断寻址让跨任务的 ID 不再相等，见 `Checkpoint.TaskID`。
-	taskID string
-
-	// inputDigest 是这份进度新开时那次调用的输入摘要——新开时取本次给的、续跑时从载入的
-	// cp 读回，写 cp 时原样带上。见 `Checkpoint.InputDigest`。
-	inputDigest       string
-	instanceHighWater uint64 // 随运行进度保存，已完成的投递也计入。
 
 	// cpSlotWasEmpty 记「本 Run 载入时槽里什么都没有」——**与 cpEpochBaseline 空串
 	// 不是一回事**，这个区分正是守卫能不能保护"会话第一轮"的关键。
@@ -96,6 +77,41 @@ type ChannelManager struct {
 	// checkpoint-storage.md 的契约一致），`cur != nil` 时照常比 Epoch。
 	cpSlotUnknown bool
 
+	// outerGens 是这张图的外层代际链（见 InterruptSite 的 OuterRerunGens）：Run 入口算好记在这里，
+	// 承载在这张图某次节点执行里的嵌套图、交接出去的执行据它接着往下算（outerRerunGensFor）。按
+	// 访问器所在的 cm 取、不按 ctx 取：图级钩子相位记在外层节点执行名下，而它拿到的 ctx 上已经是
+	// 嵌套图自己的链（含承载它的那个节点的代际）——从那里交接出去时按 ctx 取会把调用方那一层又算
+	// 进来，挂着的调用里已答的问题换 ID 再问一遍（审计实测）。只活在内存里，每次 Run 入口重算。
+	outerGens []int
+	// outerRegens 与 outerGens 等长：每一层嵌套图在承载它的那次外层执行里**重生过几次**（见 nestedRegenKey）。
+	// 编进同一个 OuterRerunGens 维度（见 outerRerunGensID）。
+	outerRegens []int
+
+	executionProgress
+}
+
+// executionProgress 只属于当前任务，受 ChannelManager.mu 保护。新开时整份重置，
+// 续跑时由 Restore 一次替换。通道值、导入层、恢复来源和本次探测的存档槽独立管理。
+type executionProgress struct {
+	// taskID 是「这次跑的是哪一个任务」的代号——新开时铸、续跑时从载入的 cp 读回。
+	// 喂进中断寻址让跨任务的 ID 不再相等，见 `Checkpoint.TaskID`。
+	taskID string
+
+	// inputDigest 是这份进度新开时那次调用的输入摘要——新开时取本次给的、续跑时从载入的
+	// cp 读回，写 cp 时原样带上。见 `Checkpoint.InputDigest`。
+	inputDigest       string
+	instanceHighWater uint64 // 随运行进度保存，已完成的投递也计入。
+
+	// frontierAtExit 是 Run 在 ctx canceled / 中断时记录的当前帧 frontier，
+	// 供 Snapshot 持久化 + ResumeFrom 恢复跑。
+	// 仅 Run 在 graphLoop 内更新；外部不该直接 set。
+	frontierAtExit []FrontierMember
+
+	// frontierStarted：frontierAtExit 这一超步是不是已经开始执行了（成员跑过）。超步开始执行前置位、
+	// 整体推进到新边界时清掉，随存档走。续跑恢复出一个还没开始执行的边界（软取消 / ctx 取消停在边界上、
+	// 崩溃恢复）时照常判 before 断点，开始过的（中断 / 失败之后续跑）不再判——见 breakpointStop。
+	frontierStarted bool
+
 	// pendingInterrupts 是 Run 收到 InterruptError 时记录的 AskQuery，
 	// 通过 Snapshot 暴露给 caller（caller 收集 InterruptID 后向 user 询问，
 	// 然后通过 WithResumeAnswers 传回）。
@@ -114,16 +130,6 @@ type ChannelManager struct {
 	// 输入的分域（执行级为空串）。成员结束时取走（见 applyNestedEntryRejections）。只活在内存里：
 	// 它回答的是「这次执行里发生过什么」，执行结束就没用了。
 	entryRejections map[string]map[string]struct{}
-
-	// outerGens 是这张图的外层代际链（见 InterruptSite 的 OuterRerunGens）：Run 入口算好记在这里，
-	// 承载在这张图某次节点执行里的嵌套图、交接出去的执行据它接着往下算（outerRerunGensFor）。按
-	// 访问器所在的 cm 取、不按 ctx 取：图级钩子相位记在外层节点执行名下，而它拿到的 ctx 上已经是
-	// 嵌套图自己的链（含承载它的那个节点的代际）——从那里交接出去时按 ctx 取会把调用方那一层又算
-	// 进来，挂着的调用里已答的问题换 ID 再问一遍（审计实测）。只活在内存里，每次 Run 入口重算。
-	outerGens []int
-	// outerRegens 与 outerGens 等长：每一层嵌套图在承载它的那次外层执行里**重生过几次**（见 nestedRegenKey）。
-	// 编进同一个 OuterRerunGens 维度（见 outerRerunGensID）。
-	outerRegens []int
 
 	// completedFrontier / deferredSends / completedTargets：PA-H1 部分失败超步的成功
 	// 成员 + 其 SendFrom 指令 + **它们当时算好的出边目标**。失败路径 append（二次中断
@@ -199,23 +205,17 @@ type ChannelManager struct {
 
 // NewChannelManager 创建空的 ChannelManager。
 //
-// **audit Round 9 Bug C2 文档化**：cm 推荐每次 Run/Resume 创建新实例。同 cm
-// 跨多次独立 Run 复用会让 visitCount / pendingInterrupts / frontierAtExit /
-// completedFrontier / deferredSends / cpEpochBaseline / cpSlotWasEmpty 等状态累积污染（上行信号
-// signals / completedSignals 在新开路径与 Restore 时会重置，见 Run；stale completed 会在下一
-// Run 首个成功超步被并入出边——幽灵后继调度）——典型副作用是同节点跨多次 Run 的 InterruptID auto-fill 时
-// visit 维度漂移。framework 内置编排（agent_v2 BasicAgent 等）已每次 Run/Resume
-// 创新 cm，业务自定义 RunGraph 调用应同遵此约定。
+// 建议每次 Run 或 Resume 都创建新实例。顺序复用同一管理器时，新任务清空执行进度，
+// 包括访问次数、步骤结果、待答问题和待投递项。已注册的 channel 和写入值仍保留，
+// Restore 也会合并已有值。需要隔离业务数据的任务应各用独立的管理器。
 //
-// **audit Round 9 Bug C5 文档化**：NodeFunc 内启动的 goroutine 必须在节点
-// return 前 join——超出节点生命周期访问 cm（含 Channels view + SendFrom）行为
-// 未定义。框架不为业务 spawn 的 background goroutine 同步 cm 生命周期；不 join
-// 在 ctx 不 cancel 时会持续读 stale 状态。
+// 不可并发运行同一管理器。NodeFunc 启动的 goroutine 必须在节点返回前退出，
+// 返回后不得再访问 Channels 或调用 SendFrom。
 func NewChannelManager() *ChannelManager {
 	return &ChannelManager{
-		channels:   make(map[string]anyChannel),
-		values:     make(map[string]any),
-		visitCount: make(map[NodeID]int),
+		channels:          make(map[string]anyChannel),
+		values:            make(map[string]any),
+		executionProgress: executionProgress{visitCount: make(map[NodeID]int)},
 	}
 }
 
@@ -236,12 +236,13 @@ func (cm *ChannelManager) setCpEpochBaseline(epoch string) {
 	cm.cpSlotUnknown = false  // 也不再是"没问出来"态——写成功后确知槽里是这一代
 }
 
-// setTaskID 定下本次跑的任务代号——**引擎在两条载入路径汇合后调一次，只此一处**。
-// 续跑时传从 cp 读回的值、新开时传新铸的。见 `Checkpoint.TaskID`。
-func (cm *ChannelManager) setTaskID(id string) {
+// startFresh 只保留调用方提供的通道和本次入口读到的槽信息。步骤、投递和问题随任务切换。
+func (cm *ChannelManager) startFresh(taskID, inputDigest string) {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
-	cm.taskID = id
+	visits := cm.visitCount
+	clear(visits)
+	cm.executionProgress = executionProgress{taskID: taskID, inputDigest: inputDigest, visitCount: visits}
 }
 
 // TaskID 返本次跑的任务代号（写 cp 时原样带上、算中断寻址 ID 时喂进 hash）。
@@ -249,13 +250,6 @@ func (cm *ChannelManager) TaskID() string {
 	cm.mu.RLock()
 	defer cm.mu.RUnlock()
 	return cm.taskID
-}
-
-// setInputDigest 定下这份进度的输入摘要——与 setTaskID 同处调用、同样只此一处。
-func (cm *ChannelManager) setInputDigest(digest string) {
-	cm.mu.Lock()
-	defer cm.mu.Unlock()
-	cm.inputDigest = digest
 }
 
 // markCpSlotEmpty 标记「载入时槽是空的」——auto-load 拿到 nil 时调。
@@ -608,15 +602,6 @@ func validateSendInput(writes []ChannelWrite, channels map[string]anyChannel) er
 // channelValueTypeMatches 对齐 Get 和 reducer 的类型断言。接口 channel 接受实现它的具体类型。
 func channelValueTypeMatches(want, got reflect.Type) bool {
 	return got == nil || want == got || (want.Kind() == reflect.Interface && got.Implements(want))
-}
-
-// resetFreshRunProgress 清掉上次执行的信号及等待进度，续跑时由 Restore 恢复。
-func (cm *ChannelManager) resetFreshRunProgress() {
-	cm.mu.Lock()
-	defer cm.mu.Unlock()
-	cm.instanceHighWater = 0
-	cm.signals, cm.completedSignals, cm.recipientKey = nil, nil, nil
-	cm.frontierInputs, cm.deferredFrontier, cm.joinProgress = nil, nil, nil
 }
 
 func (cm *ChannelManager) setInitialSchedule(next stepSchedule) {

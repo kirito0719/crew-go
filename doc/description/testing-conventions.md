@@ -236,12 +236,12 @@ CLAUDE.md 已明：**不引入 mock 框架**（gomock / mockery 等都不用）�
 ```bash
 set -e
 go test ./agent_v2 -run '^$' -fuzz '^FuzzApprovalRuleScope$' -fuzztime=30000x -parallel=2
-for target in FuzzCheckpointOwnership FuzzCheckpointRestore FuzzResumePosition FuzzResumePartialAnswers FuzzStateScopeChain; do
+for target in FuzzCheckpointOwnership FuzzCheckpointRestore FuzzCheckpointInstanceIdentity FuzzResumePosition FuzzResumePartialAnswers FuzzStateScopeChain; do
     go test ./compose_v2 -run '^$' -fuzz "^$target$" -fuzztime=30000x -parallel=2
 done
 ```
 
-核对授权生效和撤销时机、快照与原对象的隔离、失败恢复前后的进度、不同调用的答复归属、分批作答后的真实执行次数以及私有态的分层。发现可复现输入后，先用生成的种子单独验证，再将触发条件保留为回归。
+核对授权生效和撤销时机、快照与原对象的隔离、失败恢复前后的进度、实例号的规范编码和取值范围、不同调用的答复归属、分批作答后的真实执行次数以及私有态的分层。发现可复现输入后，先用生成的种子单独验证，再将触发条件保留为回归。
 
 ## 参考
 

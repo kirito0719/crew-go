@@ -171,7 +171,8 @@ func sameCheckpointPartition(ctx context.Context, cp Checkpointer, sid string) b
 	return parentToken != "" && parentToken == CheckpointTaskLeaseToken(ctx, child.CheckpointTaskLeases(), sid)
 }
 
-// CheckCheckpointIdentity 核对存档是否与编译图相符，包括存档身份和屏障进度。
+// CheckCheckpointIdentity 核对存档身份、调度队列、已提交的后继和屏障进度。
+// 只检查已记录的条件边目标，不调用业务条件函数。
 // 旧档仍能解码，续跑要求明确且相同的存档身份。cp 为 nil 时直接通过。
 func (g *Graph) CheckCheckpointIdentity(cp *Checkpoint) error {
 	if cp == nil {
@@ -183,7 +184,7 @@ func (g *Graph) CheckCheckpointIdentity(cp *Checkpoint) error {
 	if err := g.validateCheckpointSchedule(cp); err != nil {
 		return checkpointTargetRejection(err, cp)
 	}
-	if _, err := checkpointInstanceHighWater(cp); err != nil {
+	if _, err := validateCheckpointInstances(cp); err != nil {
 		return checkpointTargetRejection(err, cp)
 	}
 	return nil

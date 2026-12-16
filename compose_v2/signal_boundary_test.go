@@ -277,8 +277,6 @@ func TestSignal_ReusedCMFreshRunDoesNotRedeliver(t *testing.T) {
 // 交出去。
 func TestSignal_RestoreReplacesStaleSignals(t *testing.T) {
 	// cm 上先留一条旧信号：在它上面跑完一张会做决定的图
-	// 节点名跟下面那张图不同：复用 cm 时同名节点的访问序号会串（那是复用 cm 的既有限制，见
-	// NewChannelManager），这条只测信号
 	sb := compose_v2.NewBuilder().WithName("sig_stale_src")
 	sb.AddNode("stale_n", func(ctx context.Context, _ compose_v2.Channels) ([]compose_v2.ChannelWrite, error) {
 		compose_v2.EmitSignal(ctx, sigKindA, compose_v2.Signal{Dest: "d_stale", Value: "stale"})

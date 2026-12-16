@@ -3,7 +3,6 @@ package compose_v2
 import (
 	"fmt"
 	"slices"
-	"strconv"
 )
 
 type joinEdge struct {
@@ -152,8 +151,12 @@ func (g *Graph) planDeferred(cm *ChannelManager, next *stepSchedule) error {
 
 func (g *Graph) validateCheckpointSchedule(cp *Checkpoint) error {
 	if len(cp.CurrentFrontier) == 0 {
-		if len(cp.JoinProgress) > 0 || len(cp.DeferredFrontier) > 0 {
-			return fmt.Errorf("%w: scheduling progress without an active frontier", ErrCheckpointNotResumable)
+		if len(cp.PendingInterrupts) > 0 {
+			return fmt.Errorf("%w: pending interrupts but no frontier: sid=%q ns=%q graph=%q status=%s pending_interrupts=%d channels=%d",
+				ErrCheckpointNotResumable, cp.ID, cp.NS, cp.GraphID, cp.Status, len(cp.PendingInterrupts), len(cp.Channels))
+		}
+		if cp.hasScheduleProgress() {
+			return fmt.Errorf("%w: namespace %q has scheduling progress without an active frontier", ErrCheckpointNotResumable, cp.NS)
 		}
 		return nil
 	}
@@ -171,54 +174,78 @@ func (g *Graph) validateCheckpointSchedule(cp *Checkpoint) error {
 			}
 		}
 	}
-	if len(g.deferredNodes) == 0 && len(cp.DeferredFrontier) == 0 {
-		return nil
-	}
 	_, activeDeferred := g.deferredNodes[cp.CurrentFrontier[0].NodeID]
 	if activeDeferred && len(cp.DeferredFrontier) > 0 {
 		return fmt.Errorf("%w: deferred nodes are active while other deferred nodes wait", ErrCheckpointNotResumable)
 	}
-	active := [][]FrontierMember{cp.CurrentFrontier, cp.CompletedFrontier}
-	instances := make(map[uint64]bool)
-	for _, frame := range active {
+	checkNode := func(id NodeID) error {
+		if _, ok := g.nodes[id]; !ok {
+			return fmt.Errorf("%w: namespace %q references unknown node %q", ErrCheckpointNotResumable, cp.NS, id)
+		}
+		return nil
+	}
+	for _, frame := range [][]FrontierMember{cp.CurrentFrontier, cp.CompletedFrontier} {
 		for _, member := range frame {
+			if err := checkNode(member.NodeID); err != nil {
+				return err
+			}
 			if _, deferred := g.deferredNodes[member.NodeID]; deferred != activeDeferred {
 				return fmt.Errorf("%w: node %q mixes ordinary and deferred work in one superstep",
 					ErrCheckpointNotResumable, member.NodeID)
 			}
-			if !activeDeferred && len(cp.DeferredFrontier) > 0 {
-				if token, ok := instanceTokenValue(member.InstanceID); ok {
-					instances[token] = true
-				}
-			}
 		}
 	}
-	deferred := [][]FrontierMember{cp.DeferredFrontier}
-	if activeDeferred {
-		deferred = active
-	}
-	static := make(map[NodeID]bool)
-	for _, frame := range deferred {
-		for _, member := range frame {
-			if _, ok := g.deferredNodes[member.NodeID]; !ok {
-				return fmt.Errorf("%w: node %q is not a deferred node", ErrCheckpointNotResumable, member.NodeID)
-			}
-			if member.InstanceID == "" {
-				if static[member.NodeID] {
-					return fmt.Errorf("%w: duplicate deferred node %q", ErrCheckpointNotResumable, member.NodeID)
-				}
-				static[member.NodeID] = true
-				continue
-			}
-			token, ok := instanceTokenValue(member.InstanceID)
-			if !ok || token == 0 || member.InstanceID != "i"+strconv.FormatUint(token, 36) {
-				return fmt.Errorf("%w: invalid deferred instance %q", ErrCheckpointNotResumable, member.InstanceID)
-			}
-			if instances[token] {
-				return fmt.Errorf("%w: duplicate deferred instance %q", ErrCheckpointNotResumable, member.InstanceID)
-			}
-			instances[token] = true
+	for _, member := range cp.DeferredFrontier {
+		if _, ok := g.deferredNodes[member.NodeID]; !ok {
+			return fmt.Errorf("%w: node %q is not a deferred node", ErrCheckpointNotResumable, member.NodeID)
 		}
+	}
+	if err := g.validateCompletedTargets(cp); err != nil {
+		return err
+	}
+	for _, send := range cp.DeferredSends {
+		if send.Target == "" || send.Target == EndNode {
+			continue
+		}
+		if err := checkNode(send.Target); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateCompletedTargets 按 evalOutEdges 的提交顺序核对每个成功成员的后继。
+// 无出边时记录一个 EndNode。条件边只能核对目标是否合法，重算会读到新的状态。
+func (g *Graph) validateCompletedTargets(cp *Checkpoint) error {
+	targets := cp.CompletedTargets
+	for _, m := range cp.CompletedFrontier {
+		edges := g.adj[m.NodeID]
+		count := max(1, len(edges))
+		if len(targets) < count {
+			return fmt.Errorf("%w: namespace %q node %q instance %q needs %d successors, only %d remain",
+				ErrCheckpointNotResumable, cp.NS, m.NodeID, m.InstanceID, count, len(targets))
+		}
+		for i, target := range targets[:count] {
+			expected := EndNode
+			if len(edges) != 0 {
+				if edges[i].cond != nil {
+					if _, ok := g.nodes[target]; !ok && target != EndNode {
+						return fmt.Errorf("%w: namespace %q node %q edge %d has unknown successor %q",
+							ErrCheckpointNotResumable, cp.NS, m.NodeID, i, target)
+					}
+					continue
+				}
+				expected = edges[i].to
+			}
+			if target != expected {
+				return fmt.Errorf("%w: namespace %q node %q edge %d has successor %q, expected %q",
+					ErrCheckpointNotResumable, cp.NS, m.NodeID, i, target, expected)
+			}
+		}
+		targets = targets[count:]
+	}
+	if len(targets) > 0 {
+		return fmt.Errorf("%w: namespace %q has extra successor %q without a completed member", ErrCheckpointNotResumable, cp.NS, targets[0])
 	}
 	return nil
 }

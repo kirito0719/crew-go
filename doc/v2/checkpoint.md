@@ -47,7 +47,7 @@ type Checkpoint struct {
     NS        string           // 本 cp 的 ns 路径（嵌套寻址用）
     ParentNS  string           // 父 ns（O(1) 反查祖先）
     Status    CheckpointStatus // 运行状态及已独立完成的子调用，见 `3.1
-    SchemaVer int              // 当前 CheckpointSchemaVer = 26
+    SchemaVer int              // 当前 CheckpointSchemaVer = 27
     GraphID   string           // 防 cp 串台（§4.3）
     CreatedAt int64            // UnixNano，Cleanup 按它排序；框架只在 caller 没给时盖
     Epoch     string           // 写代：每次 SaveNS 换一枚（§2.2）
@@ -77,6 +77,7 @@ type Checkpoint struct {
     CompletedWriteOwners map[string]FrontierMember // 已提交的单写入者 channel 归属，空表表示没有这类写入
     CompletedTargets  []NodeID          // 成功成员执行时已确定的出边目标
     DeferredSends     []SerializedSend  // 成功成员发出的 SendFrom 指令
+    DeferredSendMin   uint64            // 本批延迟投递的最小目标序号，无投递时为 0
     PendingSendWrites []SerializedWrite // 没能提交的 SendFrom payload（待 Resume 补 apply）
 
     // ── 节点私有中断态（§5）──
@@ -101,11 +102,21 @@ Schema 26 在 `instance_high_water` 里记录本图已发出的最大序号。�
 
 恢复时取该字段和各队列中可见序号的最大值，延迟投递也检查发出者。`InstanceFanoutIndex` 返回 `(int64, bool)`，与 `JoinFanoutNS` 的下标类型一致。超出 `int64` 上限的存档会被拒绝。旧版对大于 `2^31-1` 的序号使用哈希下标，旧档中仍有这类序号时返回 `ErrCheckpointNotResumable`，避免用不同的子槽重复工作。前一版无法找回已经离队的序号，升级和回退前都要在原运行版本收尾仍可能再次投递的挂起任务。[重启回归](../../compose_v2/position_internal_test.go)
 
+### 部分提交和延迟投递
+
+同一份进度里，每个执行实例只能在一个位置出现。活动帧、收尾等待队列、已完成成员和延迟投递的目标之间不能复用动态实例号。静态成员按节点去重，允许同一节点另外接收多条动态投递。私有输入只属于活动或等待中的实例。每条延迟投递都要能通过 `Owner` 和 `OwnerInstanceID` 找到本轮已完成的发出者，同一发出者可以投递多次。
+
+Schema 27 的 `deferred_send_min` 保存本批延迟投递中最小的目标序号。比如实例 8 已离队，当前只有两个静态分支，其中一个成功并发出实例 9，另一个等待审批。若读回的投递目标变回 8，单看当前成员查不出重复。恢复入口会核对最小序号并拒绝这份档。并行分支可能先发号后提交，检查不要求队列按序号排序。此字段只能核对部分错位，后端仍须完整保存整批投递及其顺序。[实例回归](../../compose_v2/resume_schedule_test.go)
+
+图恢复逐个核对已完成成员的后继数量和固定边目标。无出边的成员保留一个 `EndNode`。条件边只核对目标是已注册的节点或 `EndNode`，沿用当时的决定，避免读取兄弟分支提交后的值。发现冲突时，图在启动钩子之前返回 `ErrCheckpointNotResumable`，保留原档。[升级前的收尾条件](../release/next.md#存档与历史)
+
 ### 快照与恢复的边界
 
 引擎分别复制挂起问题、选项、响应 schema 和断点信息。`ChannelManager.Snapshot` 导出的节点私有态和 `Restore` 载入的私有态也各自持有字节副本。内存后端仍会共享交给 `SaveNS` 和从 `LoadNS` 取得的存档内容，调用方请按只读方式使用。
 
 `Restore` 先解码和校验，通过后一次性替换任务 ID、输入摘要、调度进度、已用答案和节点私有态。新档为空的进度会清空，已注册但新档没有写入的 channel 保留已有值。恢复失败不会把新旧进度混在一起。[隔离与失败回归](../../compose_v2/checkpoint_property_test.go)
+
+顺序复用 `ChannelManager` 时，新任务保留已注册的通道及其业务值，重新建立访问次数、待答问题、步骤记录、投递和信号。入口拒绝不会把旧进度写到另一个任务的槽。子图直接交付完成回执时，只交付该回执的答案和信号。任务之间需要隔离业务数据时，每次都用 `NewChannelManager`。同一管理器不能并发运行。[任务切换](../../compose_v2/run_progress_test.go)和[嵌套回执](../../compose_v2/run_progress_internal_test.go)
 
 ### 2.2 三个"身份"字段别混
 
@@ -132,7 +143,7 @@ type SerializedSend struct {
     Target          NodeID
     Payload         []SerializedWrite
     Input           []SerializedWrite // 延迟投递的私有写入
-    Owner           NodeID // 谁发的——重跑它时框架据此清掉旧 send，否则 Target 双发
+    Owner           NodeID // 与 OwnerInstanceID 一起定位到已完成的发出者
     OwnerInstanceID string // 执行单位是 branch 实例不是 NodeID，故按实例精确匹配
     InstanceID      string // 这条 send 派生出的 target 实例身份（重放时不换新）
 }
@@ -178,11 +189,11 @@ sync/async 每超步写出来的中途 cp 救不回任何东西。
 
 | 漏了 | 退化成 |
 |---|---|
-| `CompletedFrontier` | 发散 fan-out 部分失败时，Resume 后**成功分支的后继永久丢失** |
+| `CompletedFrontier` 或 `CompletedTargets` | 只剩一侧或固定边目标错位时拒绝恢复。整组记录同时丢失时仍可能遗漏后继 |
 | `CompletedWriteOwners` | 含单写入者 channel 的部分提交会拒绝恢复并保留原档。空表表示已核对且无此类写入，后端须区分空表与 nil |
-| `DeferredSends`（或其中 `Owner`）| Target **双发** |
+| `DeferredSends` 或 `DeferredSendMin` | 有投递却缺少最小序号、只有最小序号或两者不符时拒绝恢复。缺少发出者、发出者不匹配或目标身份冲突时也会拒绝 |
 | `PendingSendWrites` | SendFrom 的 target **静默读到零值** |
-| `FrontierMember.InstanceID`（含空身份那条记录整条要留）| 多实例 Resume 后**实例互相冒充**，InterruptID 撞 → query 被 dedupe 吞 → 那个实例永远等不到答案 |
+| `FrontierMember.InstanceID` | 同一节点的多个静态成员会被拒绝。没有其他关联记录时，单个动态实例可能被当成静态成员 |
 | `Epoch` | `WithStaleWriteGuard` 静默失效 |
 | `TaskID` | 首跑与续跑算出的 ID 不同，调用方手里的答案配不上。跨任务也可能把旧问题的答案交给新问题。 |
 | `InstanceHighWater` | 动态成员离队后重启，后续投递可能重用已经回答过的问题 ID 和子图位置。 |
@@ -234,7 +245,7 @@ func TestMyPGCheckpointer(t *testing.T) {
 | `CPStatusResuming` | 该世代已获准续跑，后续结果尚未持久确认。保留快照和旧问题供诊断。 |
 | `CPStatusCompleted` | 子调用已独立完成，事件和待提交信号等待原父调用领取。 |
 
-恢复会检查 `Checkpoint.HasResumableWork()`、图与任务身份、目标分区和存档世代。普通的 Pending、Failed 和旧 Unset 快照按活动帧、待答项与屏障进度识别候选。只有屏障进度却缺少活动帧的档会被拒绝并保留排查。已封存或未结算的续跑会被入口拒绝。 [持久续跑准入](#持久续跑准入)
+`Checkpoint.HasResumableWork()` 用于识别需要进一步核对的存档。普通 Pending、Failed 和旧 Unset 快照只要还含活动帧、待答项或未结算的调度进度，就会进入检查。只剩开始标记、待答问题、部分提交或屏障进度却没有活动帧的档会被拒绝并保留。实际执行还须通过图、任务、目标分区和存档世代的核对。已封存或未结算的续跑由入口拒绝。[持久续跑准入](#持久续跑准入)
 
 ### 3.2 何时存
 

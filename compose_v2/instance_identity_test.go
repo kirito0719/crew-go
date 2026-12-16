@@ -218,31 +218,20 @@ func TestISSUE96_InstanceIDWireName(t *testing.T) {
 	}
 	wantFrontier := []wireMember{{NodeID: "a"}, {NodeID: "b", Instance: "i7"}}
 	if len(raw.Frontier) != 2 || raw.Frontier[0] != wantFrontier[0] || raw.Frontier[1] != wantFrontier[1] {
-		t.Errorf("cp wire 的 current_frontier 应为 %+v, got %+v\n"+
-			"  跨进程消费者（业务 PG JSONB 按 node_id/instance_id 取 / 其它语言 runtime）按这两个名解——"+
-			"改名或漏序列化即静默读不到：漏 node_id 无从寻址、漏 instance_id 多实例 Resume 后互相冒充。\n"+
-			"  **无身份的那条也必须在**（`{node_id:a}` 一条不能整个消失）——它表达「该成员是静态边节点」",
-			wantFrontier, raw.Frontier)
+		t.Errorf("current_frontier 应为 %+v，得到 %+v，静态成员和动态成员均需完整保留", wantFrontier, raw.Frontier)
 	}
 	wantCompleted := []wireMember{{NodeID: "c"}, {NodeID: "d", Instance: "i9"}}
 	if len(raw.Completed) != 2 || raw.Completed[0] != wantCompleted[0] || raw.Completed[1] != wantCompleted[1] {
-		t.Errorf("cp wire 的 completed_frontier 应为 %+v, got %+v（purge 拿它跟重跑成员精确匹配）",
+		t.Errorf("cp wire 的 completed_frontier 应为 %+v, got %+v",
 			wantCompleted, raw.Completed)
 	}
-	// send 的发出者身份：owner(NodeID) + owner_instance_id 配对才拼得出完整成员身份
-	// **目标**实例的身份（区别于 owner_instance_id 的"谁发的"）——deferred send 从 cp
-	// 重放时按它重建实例，漏了 N 个重放实例全拿空串彼此无法区分
+	// 发出者的身份指向完成队列里的原成员，投递目标另有独立身份。
 	if len(raw.Deferred) != 1 || raw.Deferred[0].Instance != "i12" {
-		t.Errorf("cp wire 的 deferred_sends[].instance_id 应为 \"i12\", got %+v\n"+
-			"  漏了 Resume 重放出的 N 个实例全空身份 → HITL InterruptID 撞车 / 子 cp 互覆 / 观测 span 共槽",
-			raw.Deferred)
+		t.Errorf("延迟投递的 instance_id 应为 i12，得到 %+v", raw.Deferred)
 	}
 	if len(raw.Deferred) != 1 || raw.Deferred[0].OwnerInst != "i9" {
-		t.Errorf("cp wire 的 deferred_sends[].owner_instance_id 应为 \"i9\", got %+v\n"+
-			"  漏了 purge 匹配键恒为 {owner,\"\"} → 跟带实例身份的重跑成员永远匹配不上 → Target 双发",
-			raw.Deferred)
+		t.Errorf("延迟投递的 owner_instance_id 应为 i9，得到 %+v", raw.Deferred)
 	}
-
 	// 全静态（无 SendFrom 实例）时 instance_id 键**逐条省略**——绝大多数图是这样，
 	// wire 上不该出现一堆空串。省略与「显式空串」在读回时等价（都是零值），故安全。
 	data2, err := compose_v2.MarshalCheckpoint(&compose_v2.Checkpoint{

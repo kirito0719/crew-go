@@ -69,9 +69,8 @@ type FrontierMember struct {
 	// InstanceID 实例身份。**空串 = 静态边/cond 边成员**（恒单实例，见类型 godoc）。
 	// 非空仅来自 SendFrom 派生，值是不透明 token——业务不应解析它的内部结构。
 	//
-	// 业务自研 backend 漏序列化本字段不报错，多实例场景下会退化成「全部实例身份为空」
-	// → 互相冒充（InterruptID 撞 → 后来的 query 被 dedupe 吞 → 那个实例永远等不到
-	// 答案）。`checkpointer_conformance` 有断言。
+	// 自定义存储必须原样往返。恢复会拒绝重复静态成员和身份冲突的投递。
+	// 单个动态成员丢失身份后，若无私有输入等关联记录，仍可能被当成静态成员。
 	InstanceID string `json:"instance_id,omitempty"`
 }
 
@@ -141,51 +140,139 @@ func instanceFanoutIndex(instanceID string) (int64, bool) {
 	return int64(n), true
 }
 
-// instanceTokenValue 解码完整序号，恢复校验须能分辨超出 namespace 下标范围的值。
+// instanceTokenValue 只认发号器能产出的正整数。ParseUint 本身还接受前导零和
+// 大写字母，这会让不同的存档键在子图 namespace 中落到同一下标。
 func instanceTokenValue(instanceID string) (uint64, bool) {
-	if len(instanceID) < 2 || instanceID[0] != 'i' {
+	if len(instanceID) < 2 || instanceID[0] != 'i' || instanceID[1] == '0' {
 		return 0, false
 	}
-	n, err := strconv.ParseUint(instanceID[1:], 36, 64)
-	if err != nil {
-		return 0, false
-	}
-	return n, true
-}
-
-// checkpointInstanceHighWater 同时考虑已离队的实例与各个调度队列，不改动进程状态。
-//
-// 扫的是**所有**存了实例身份的地方：活动、已完成和收尾等待成员，以及 deferred send 的目标与发出者
-// 身份。漏扫一处，那一处的旧 token 就可能被重新发出去（见 Restore 调用点的注释：撞号是
-// 静默的错误结果，不是报错）。
-func checkpointInstanceHighWater(cp *Checkpoint) (uint64, error) {
-	maxVal := cp.InstanceHighWater
-	consider := func(id string) {
-		if n, ok := instanceTokenValue(id); ok && n > maxVal {
-			maxVal = n
+	for i := 1; i < len(instanceID); i++ {
+		if c := instanceID[i]; c >= 'A' && c <= 'Z' {
+			return 0, false
 		}
 	}
-	for _, m := range cp.CurrentFrontier {
-		consider(m.InstanceID)
+	n, err := strconv.ParseUint(instanceID[1:], 36, 64)
+	return n, err == nil
+}
+
+// minDeferredSendInstance 取本批最早发出的实例号。并行分支按成员顺序提交，
+// 首条记录不一定最早发出。恢复入口会另行拒绝缺失或无法解析的实例号。
+func minDeferredSendInstance(sends []SerializedSend) uint64 {
+	var first uint64
+	for _, sd := range sends {
+		if n, ok := instanceTokenValue(sd.InstanceID); ok && (first == 0 || n < first) {
+			first = n
+		}
+	}
+	return first
+}
+
+// validateCheckpointInstances 在图准入和直接 Restore 时共用同一套位置校验。
+// 实例号在图内唯一，活动和等待收尾的实例才可以持有待消费的私有输入。
+// 已完成成员可被多条投递引用，但每个投递目标必须有自己的新位置。
+func validateCheckpointInstances(cp *Checkpoint) (uint64, error) {
+	type position struct {
+		node      NodeID
+		completed bool
+	}
+	instances := make(map[string]position)
+	static := make(map[NodeID]bool)
+	var high uint64
+	consider := func(node NodeID, id string, after uint64) error {
+		n, ok := instanceTokenValue(id)
+		if !ok || n > math.MaxInt64 {
+			return fmt.Errorf("%w: namespace %q node %q has invalid instance %q", ErrCheckpointNotResumable, cp.NS, node, id)
+		}
+		if n <= after {
+			return fmt.Errorf("%w: namespace %q deferred send to %q has instance %q at or before scheduled sequence %d", ErrCheckpointNotResumable, cp.NS, node, id, after)
+		}
+		high = max(high, n)
+		return nil
+	}
+	var scheduledMax uint64
+	record := func(node NodeID, id string, completed bool) error {
+		if id == "" {
+			if _, seen := static[node]; seen {
+				return fmt.Errorf("%w: namespace %q repeats static node %q", ErrCheckpointNotResumable, cp.NS, node)
+			}
+			static[node] = completed
+			return nil
+		}
+		if err := consider(node, id, scheduledMax); err != nil {
+			return err
+		}
+		if old, seen := instances[id]; seen {
+			return fmt.Errorf("%w: namespace %q nodes %q and %q repeat instance %q", ErrCheckpointNotResumable, cp.NS, old.node, node, id)
+		}
+		instances[id] = position{node, completed}
+		return nil
+	}
+	for _, frame := range [][]FrontierMember{cp.CurrentFrontier, cp.DeferredFrontier} {
+		for _, m := range frame {
+			if err := record(m.NodeID, m.InstanceID, false); err != nil {
+				return 0, err
+			}
+		}
+	}
+	for id := range cp.FrontierInputs {
+		if _, ok := instances[id]; !ok {
+			return 0, fmt.Errorf("%w: namespace %q has input without a scheduled instance %q", ErrCheckpointNotResumable, cp.NS, id)
+		}
 	}
 	for _, m := range cp.CompletedFrontier {
-		consider(m.InstanceID)
+		if err := record(m.NodeID, m.InstanceID, true); err != nil {
+			return 0, err
+		}
 	}
-	for _, m := range cp.DeferredFrontier {
-		consider(m.InstanceID)
-	}
+	// 本帧的成员和等待队列在节点执行前已经排定。其后发出的投递只能使用更新的序号。
+	// 并行分支的发号顺序和提交顺序可不同，投递间不比较大小。存档水位包含投递本身。
+	scheduledMax = high
+	// 带图身份的存档可直接进入执行器，省略版本也必须验证来源和目标。
+	// 无图身份的早期手工快照可单独还原供诊断，Schema 8 起已有实例字段。
+	requireDelivery := cp.GraphID != "" || cp.SchemaVer >= 8
 	for _, sd := range cp.DeferredSends {
-		consider(sd.InstanceID)
-		consider(sd.OwnerInstanceID)
+		if requireDelivery {
+			completed := static[sd.Owner]
+			if sd.OwnerInstanceID != "" {
+				source := instances[sd.OwnerInstanceID]
+				completed = source.completed && source.node == sd.Owner
+			}
+			if !completed {
+				return 0, fmt.Errorf("%w: namespace %q deferred send to %q has no completed owner %q instance %q",
+					ErrCheckpointNotResumable, cp.NS, sd.Target, sd.Owner, sd.OwnerInstanceID)
+			}
+		} else if sd.OwnerInstanceID != "" {
+			if err := consider(sd.Owner, sd.OwnerInstanceID, 0); err != nil {
+				return 0, err
+			}
+		}
+		if sd.InstanceID == "" {
+			if requireDelivery || len(sd.Input) != 0 {
+				return 0, fmt.Errorf("%w: namespace %q deferred send to %q lacks an instance", ErrCheckpointNotResumable, cp.NS, sd.Target)
+			}
+			continue
+		}
+		if err := record(sd.Target, sd.InstanceID, false); err != nil {
+			return 0, err
+		}
 	}
-	if maxVal > math.MaxInt64 {
-		return 0, fmt.Errorf("%w: instance sequence %d exceeds namespace range in %q", ErrCheckpointNotResumable, maxVal, cp.NS)
+	// 已离队的旧号一定早于本批最小号，即便当前帧全为静态节点也能识别。
+	// 不能从待验的队列补填丢失的下限。无图身份的旧快照仍可单独解码作诊断。
+	if cp.GraphID != "" || cp.SchemaVer >= 27 || cp.DeferredSendMin != 0 {
+		if first := minDeferredSendInstance(cp.DeferredSends); first != cp.DeferredSendMin {
+			return 0, fmt.Errorf("%w: namespace %q deferred send minimum %d does not match saved sequence %d",
+				ErrCheckpointNotResumable, cp.NS, first, cp.DeferredSendMin)
+		}
+	}
+	high = max(high, cp.InstanceHighWater)
+	if high > math.MaxInt64 {
+		return 0, fmt.Errorf("%w: instance sequence %d exceeds namespace range in %q", ErrCheckpointNotResumable, high, cp.NS)
 	}
 	// 旧版将大序号映射到 31 位子槽。直接改用完整序号可能把已有的子任务当成新调用。
-	if cp.SchemaVer < 26 && maxVal > math.MaxInt32 {
-		return 0, fmt.Errorf("%w: legacy checkpoint in %q uses a hashed instance index for %d", ErrCheckpointNotResumable, cp.NS, maxVal)
+	if cp.SchemaVer < 26 && high > math.MaxInt32 {
+		return 0, fmt.Errorf("%w: legacy checkpoint in %q uses a hashed instance index for %d", ErrCheckpointNotResumable, cp.NS, high)
 	}
-	return maxVal, nil
+	return high, nil
 }
 
 // InstanceFanoutIndex 从 ctx 取当前节点实例身份并转成 fanout ns 下标（ISSUE-96）。

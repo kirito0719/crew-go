@@ -296,6 +296,7 @@ func UnmarshalTagged(data []byte) (any, error) {
 
 //   - v25：嵌套 agent 的原调用身份与独立续跑回执。
 //   - v26：记录动态投递已发出的最大实例序号，避免跨进程复用已完成的实例身份。
+//   - v27：记录部分提交中延迟投递的最小目标序号，恢复时核对队列与该序号。
 
 // CheckpointSchemaVer 是 Checkpoint 当前存档版本号。恢复时可据此识别旧版运行状态的语义。
 // Marshal 和 Unmarshal 不按版本拒绝存档。
@@ -309,7 +310,7 @@ func UnmarshalTagged(data []byte) (any, error) {
 //     (旧 cp / ad-hoc cp 都得能加载).
 //
 // 具体恢复条件由载入路径核对。例如旧版大实例号对应的子图下标不同，恢复时会被拒绝。
-const CheckpointSchemaVer = 26
+const CheckpointSchemaVer = 27
 
 // checkpointSchemaVer (private alias 保 framework 内部 reference 兼容).
 const checkpointSchemaVer = CheckpointSchemaVer
@@ -394,9 +395,8 @@ func unmarshalSendDirectives(sds []SerializedSend) ([]SendDirective, error) {
 
 // Snapshot 把当前 ChannelManager 状态序列化为 *Checkpoint。
 //
-// 仅填**业务 state**：SchemaVer / Channels / CurrentFrontier / PendingInterrupts。
-// **元数据字段**（ID/NS/ParentNS/Status/GraphID/CreatedAt）默认空，由
-// caller 填后调 Checkpointer.SaveNS 持久化（SaveNS 自动填 ID/NS/ParentNS）。
+// 快照包含存档版本、任务身份、通道值和执行进度。需要用 [WithResumeFrom] 恢复时，
+// 使用 [ChannelManager.SnapshotForGraph] 绑定图身份。SaveNS 自动填 ID、NS 和 ParentNS。
 //
 // 类型未注册的 channel value 返 error——避免静默丢失。
 //
@@ -582,6 +582,7 @@ func (cm *ChannelManager) Snapshot() (*Checkpoint, error) {
 			return nil, fmt.Errorf("snapshot deferred sends: %w", err)
 		}
 		cp.DeferredSends = sds
+		cp.DeferredSendMin = minDeferredSendInstance(sds)
 	}
 	// F-B：没能提交、待 Resume 补 apply 的 SendDirective payload——不存
 	// 的话 target（已在 CurrentFrontier 里）Resume 后静默读到零值。
@@ -662,6 +663,7 @@ func UnmarshalCheckpoint(data []byte) (*Checkpoint, error) {
 // Restore 先解码并校验所有可能失败的字段，再一次提交本次恢复的运行进度。
 // 解码失败、panic 或 Goexit 时管理器和输入存档都保持原状。成功恢复会替换任务身份、
 // 调度队列、已兑付的答案和节点私有态，包括新档中省略的空进度。
+// 恢复时检查实例身份和私有输入的归属。图中的节点、出边和屏障由 [Graph.CheckCheckpointIdentity] 核对。
 //
 // 调用方须先注册 channel。存档中有未注册的 channel 时返回错误，
 // 管理器已注册但存档没有写入的 channel 仍保留原值。
@@ -680,7 +682,7 @@ func (cm *ChannelManager) Restore(cp *Checkpoint) (err error) {
 	if err := cm.validateCompletedWriteOwnersLocked(cp); err != nil {
 		return err
 	}
-	highWater, err := checkpointInstanceHighWater(cp)
+	highWater, err := validateCheckpointInstances(cp)
 	if err != nil {
 		return err
 	}
@@ -709,18 +711,8 @@ func (cm *ChannelManager) Restore(cp *Checkpoint) (err error) {
 	if err != nil {
 		return fmt.Errorf("Restore deferred sends: %w", err)
 	}
-	if len(sends) > 0 {
-		instances := make(map[string]int, len(sends))
-		for _, send := range sends {
-			instances[send.instanceID]++
-		}
-		for _, send := range sends {
-			if len(send.Input) == 0 {
-				continue
-			}
-			if send.instanceID == "" || instances[send.instanceID] != 1 {
-				return fmt.Errorf("restore deferred send to %q without a unique instance identity", send.Target)
-			}
+	for _, send := range sends {
+		if len(send.Input) > 0 {
 			if err := validateSendInput(send.Input, cm.channels); err != nil {
 				return fmt.Errorf("restore deferred send input to %q: %w", send.Target, err)
 			}
@@ -752,26 +744,28 @@ func (cm *ChannelManager) Restore(cp *Checkpoint) (err error) {
 
 	// 此处以后不再调用业务解码器，也不再有可失败的校验。
 	cm.values = values
-	cm.taskID = cp.TaskID
-	cm.inputDigest = cp.InputDigest
-	cm.visitCount = visits
-	cm.pendingInterrupts = appendQueryCopies(nil, cp.PendingInterrupts)
-	cm.completedFrontier = slices.Clone(cp.CompletedFrontier)
-	cm.completedWriteOwners = maps.Clone(cp.CompletedWriteOwners)
-	cm.completedTargets = slices.Clone(cp.CompletedTargets)
-	cm.consumedAnswers = slices.Clone(cp.ConsumedAnswers)
-	cm.signals = slices.Clone(cp.Signals)
-	cm.completedSignals = slices.Clone(cp.CompletedSignals)
-	cm.recipientKey = slices.Clone(cp.RecipientKey)
-	cm.nodeStates = states
-	cm.deferredSends = sends
-	cm.pendingSendWrites = pending
-	cm.frontierAtExit = slices.Clone(cp.CurrentFrontier)
-	cm.frontierStarted = cp.FrontierStarted
-	cm.deferredFrontier = slices.Clone(cp.DeferredFrontier)
-	cm.joinProgress = cloneJoinProgress(cp.JoinProgress)
-	cm.frontierInputs = inputs
-	cm.instanceHighWater = highWater
+	cm.executionProgress = executionProgress{
+		taskID:               cp.TaskID,
+		inputDigest:          cp.InputDigest,
+		visitCount:           visits,
+		pendingInterrupts:    appendQueryCopies(nil, cp.PendingInterrupts),
+		completedFrontier:    slices.Clone(cp.CompletedFrontier),
+		completedWriteOwners: maps.Clone(cp.CompletedWriteOwners),
+		completedTargets:     slices.Clone(cp.CompletedTargets),
+		consumedAnswers:      slices.Clone(cp.ConsumedAnswers),
+		signals:              slices.Clone(cp.Signals),
+		completedSignals:     slices.Clone(cp.CompletedSignals),
+		recipientKey:         slices.Clone(cp.RecipientKey),
+		nodeStates:           states,
+		deferredSends:        sends,
+		pendingSendWrites:    pending,
+		frontierAtExit:       slices.Clone(cp.CurrentFrontier),
+		frontierStarted:      cp.FrontierStarted,
+		deferredFrontier:     slices.Clone(cp.DeferredFrontier),
+		joinProgress:         cloneJoinProgress(cp.JoinProgress),
+		frontierInputs:       inputs,
+		instanceHighWater:    highWater,
+	}
 	cm.mixedRestores = cm.mixedRestores || (cm.hasRestored && cm.restoreOrigin != origin)
 	cm.restoreOrigin = origin
 	cm.hasRestored = true
@@ -782,18 +776,8 @@ func (cm *ChannelManager) restoreFrontierInputsLocked(cp *Checkpoint) (map[strin
 	if len(cp.FrontierInputs) == 0 {
 		return nil, nil
 	}
-	instances := make(map[string]int, len(cp.CurrentFrontier)+len(cp.DeferredFrontier))
-	for _, frame := range [][]FrontierMember{cp.CurrentFrontier, cp.DeferredFrontier} {
-		for _, member := range frame {
-			instances[member.InstanceID]++
-		}
-	}
 	inputs := make(map[string][]ChannelWrite, len(cp.FrontierInputs))
 	for id, serialized := range cp.FrontierInputs {
-		if id == "" || instances[id] != 1 {
-			return nil, fmt.Errorf("%w: restore send input for instance %q without a unique scheduled member",
-				ErrCheckpointNotResumable, id)
-		}
 		writes, err := unmarshalChannelWrites(serialized)
 		if err == nil {
 			err = validateSendInput(writes, cm.channels)

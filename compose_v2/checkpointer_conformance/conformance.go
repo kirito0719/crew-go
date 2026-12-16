@@ -46,23 +46,16 @@
 //     那一步续跑时不再执行, 决定静默丢失) + **CompletedSignals** (部分失败超步里成功成员先记在
 //     一边的信号, 同一族) + **RecipientKey []byte** (铸收件人的密钥——漏了续跑时重铸、收件人
 //     变了, 停下前已提交的决定同样静默丢失)
-//   - **CompletedTargets []NodeID** (部分失败超步里**成功成员当时算好的出边目标**——
-//     漏了不报错, 只是发散 fan-out HITL Resume 后成功分支的后继静默丢失、graph 假成功。
-//     出边计算归成员之后**承载后继的是本字段**, 不是 CompletedFrontier)
-//   - **CompletedFrontier []FrontierMember** (同一批成功成员的**身份**; 与
-//     CompletedTargets 分工: 身份用于 cp 记账与 sends 归属, 出边由 CompletedTargets 承载)
-//   - **DeferredSends []SerializedSend** (全字段含 **Owner** + **OwnerInstanceID**
-//   - **InstanceID**——漏任一个都不报错: 前两个漏 → 重跑目标的旧 send 清不掉 →
-//     Target 双发; 第三个漏 → 重放出的 N 个实例全空身份彼此无法区分 → HITL
-//     InterruptID 撞车 / 子 cp 互覆 / 观测 span 共槽)
+//   - CompletedFrontier 按提交顺序保存成功成员，CompletedTargets 按相同顺序保存后继。
+//     图恢复校验后继的数量、固定边目标和条件边目标，不重算条件。
+//   - DeferredSends 保留 Owner、OwnerInstanceID 和目标 InstanceID，发出者必须指向已完成的成员。
+//     DeferredSendMin 和 InstanceHighWater 都按整数保存，避免大序号丢失精度。
 //   - **Epoch string** (世代标记, 每次写换新——漏了不报错, 只是
 //     `WithStaleWriteGuard` 静默失效: 守卫读到空 Epoch 就跳过比对)
 //   - **PendingSendWrites []SerializedWrite** (已被回滚、待 Resume 补 apply 的
 //     SendFrom payload——漏了 target 在 Resume 后静默读到零值)
-//   - 两组 frontier 里的 **FrontierMember.InstanceID** (branch 实例身份, ISSUE-96——
-//     漏了多实例场景 Resume 后实例互相冒充、重跑成员的旧记录清不掉;
-//     **InstanceID 为空的那条记录也要整条保留**, 空表达「该成员是静态边节点」
-//     不是「没值」)
+//   - FrontierMember.InstanceID 区分同一节点的多次投递。静态成员身份为空，仍须保留该成员。
+//     身份冲突时拒绝恢复。单条身份丢失且没有关联记录时，动态成员仍可能被当成静态成员。
 //
 // **Channels 字段** (内部 taggedValue 类型) 业务 backend 通常 marshal 整 cp
 // 为 bytes, 不直构. `SaveNS_Channels_Roundtrip` 用 framework helper 构造 fixture

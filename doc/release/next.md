@@ -10,6 +10,10 @@
 
 ### 存档与历史
 
+- **升级到 Schema 27 前**，检查挂起或失败的图存档。旧版若还有 `DeferredSends`，先在原版本完成该任务，或在业务确认放弃后显式终止。旧档缺少 `deferred_send_min`，新版会返回 `compose_v2.ErrCheckpointNotResumable` 并保留原档。不要用待验队列自行补填下限。没有延迟投递的旧档不受这项限制。
+- 自定义 Checkpointer 须用整数保存 `deferred_send_min`，并把投递的发出者、目标实例、私有输入、已完成成员和后继完整往返。上线前运行 [RunCheckpointerTests](../../compose_v2/checkpointer_conformance/conformance.go)。回退前先用新版处理仍含延迟投递的任务，旧版无法核对下限。[部分提交和延迟投递](../v2/checkpoint.md#部分提交和延迟投递)
+- 顺序复用 `ChannelManager` 新开任务时，旧问题、步骤回执、待投递项和访问计数会清空，业务通道值保留。需要继续原进度时用存档恢复。需要独立数据时为每次运行创建新管理器。
+
 - **Schema 26** 新增 `instance_high_water`，保存当前图已发出的最大动态实例序号。自定义 Checkpointer 须完整往返这个整数，不要经 `float64` 中转。旧档能从调度队列找回仍在场的实例号，已离队的实例号无法反推。升级前在原版本收尾仍可能重复投递的 `SendFrom` 任务，回退前在新版完成这类任务，避免旧版丢弃序号。[存档字段](../v2/checkpoint.md#动态实例序号)
 - `compose_v2.InstanceFanoutIndex` 的下标类型由 `int` 改为 `int64`，直接传给 `JoinFanoutNS`，格式化时用 `strconv.FormatInt(index, 10)`。旧版将超出 31 位的编号压缩为哈希，新版使用完整下标。旧档若仍含这类编号，恢复返回 `compose_v2.ErrCheckpointNotResumable`，由旧版收尾。
 - 任务 ID、图 namespace、节点 ID、实例 ID、工具名、工具调用 ID 或自定义分域含 NUL 字节时，升级前先在原版本处理挂起任务。含 NUL 节点名的图会更换图身份，拒绝接管旧档。普通位置沿用原有问题 ID。含逗号的节点名也能区分断点成员边界。[中断寻址](../v2/hitl-resume.md#3-askquery--interruptid-稳定寻址)

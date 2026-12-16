@@ -171,7 +171,7 @@ type freshRunCtxKey struct{}
 
 // runTaskIDKey 携带**本次顶层任务的代号**，嵌套子图沿 ctx 继承——它是 auto-load 闸的
 // 身份维（见 [Checkpoint.BelongsToTask]）与无档新开时的 TaskID 来源（子层不再各铸各的，
-// 同一任务全树同代号）。引擎内部协议，在 runGraph 里 setTaskID 之后 push。
+// 同一任务全树同代号）。引擎在确定本次任务身份后放入上下文。
 type runTaskIDKey struct{}
 
 func withRunTaskID(ctx context.Context, id string) context.Context {
@@ -427,7 +427,7 @@ func WithRestoreSource(observe func(*Checkpoint)) RunOption {
 // WithResumeFrom 从带当前图存档身份的快照恢复执行。手动导出使用
 // [ChannelManager.SnapshotForGraph]，同一身份下也可复制到空的目标槽。
 // Run 在恢复前检查快照和已有的可续目标档，再注册 channel 和恢复 frontier。
-// 空 frontier 且没有待答内容的已完成快照以成功结束。
+// 已完成且没有待答或未结算调度进度的快照以成功结束。
 func WithResumeFrom(cp *Checkpoint) RunOption {
 	return func(o *runOptions) {
 		o.resumeFrom = cp
@@ -569,11 +569,13 @@ func Run(ctx context.Context, g *Graph, cm *ChannelManager, opts ...RunOption) (
 	// recordCompletion 在外层节点执行名下记一笔「这张嵌套图又跑完了一次」（见 nestedRegenKey），Run 入口算出 key 之后
 	// 设好；放在这个 defer 里跟兑付上冒一起，看的是最终的 runErr。
 	var recordCompletion func()
+	// 只有新建或完成恢复的进度才能用于提交。直接领取子图回执时，回执自身负责交付。
+	progressReady := false
 	defer func() {
-		if runErr == nil {
-			if recordCompletion != nil {
-				recordCompletion()
-			}
+		if runErr == nil && recordCompletion != nil {
+			recordCompletion()
+		}
+		if runErr == nil && progressReady {
 			bubbleConsumedAnswersTo(callerLedger, cm)
 			// 上行信号同理：本图已提交的（含续跑时从存档恢复的）交给调用这张图的那段执行，
 			// 失败 / 停下时不交（见 signal.go）。
@@ -1019,15 +1021,25 @@ func Run(ctx context.Context, g *Graph, cm *ChannelManager, opts ...RunOption) (
 		}
 	}
 
-	// 世代基线：本 Run 载入的是哪一代 cp（见 cm.cpEpochBaseline）。两条载入路径都要设
-	// ——resumeFrom 在此、auto-load 在下方。全新 Run 留空 = 无基线可比，守卫跳过。
-	if cfg.resumeFrom != nil {
-		cm.setCpEpochBaseline(cfg.resumeFrom.Epoch)
-		// 显式档可以来自另一个槽。沿用入口读取的目标档判断该槽是否为空。
-		if cfg.staleWriteGuard && cfg.checkpointer != nil && cfg.sessionID != "" && rootCp == nil {
+	// 入口钩子就可能终止任务。清档判断必须使用本轮读到的槽，不能沿用上次运行的世代。
+	setSlotBaseline := func() {
+		switch {
+		case cfg.resumeFrom != nil:
+			// 显式档可以来自另一个槽，区分目标为空和目标已有存档。
+			if cfg.staleWriteGuard && readsCheckpoint && rootCp == nil {
+				cm.markCpSlotEmpty()
+			} else {
+				cm.setCpEpochBaseline(cfg.resumeFrom.Epoch)
+			}
+		case !autoLoad:
+			cm.setCpEpochBaseline("")
+		case rootCp != nil:
+			cm.setCpEpochBaseline(rootCp.Epoch)
+		default:
 			cm.markCpSlotEmpty()
 		}
 	}
+	setSlotBaseline()
 
 	// **audit³ A1 fix**：原代码 OnGraphEnd + cleanup 同 defer 单 statement——
 	// OnGraphEnd panic 跳过 SaveNS/DeleteSubtree cleanup. 拆两 defer + inner
@@ -1123,6 +1135,10 @@ func Run(ctx context.Context, g *Graph, cm *ChannelManager, opts ...RunOption) (
 						runErr, purge.failure()), purge.failure())
 				}
 				purge.report(ctx, cfg)
+				return
+			}
+			// 钩子拒绝或入口检查失败时，管理器里可能还是前一个任务的进度。
+			if !progressReady {
 				return
 			}
 			var snapshot *Checkpoint
@@ -1498,6 +1514,7 @@ func Run(ctx context.Context, g *Graph, cm *ChannelManager, opts ...RunOption) (
 				scopeErr = RejectCheckpointIdentity(rootCp, "graph start hook changed the checkpoint target")
 			default:
 				rootCp, loadErr = actual, nil
+				setSlotBaseline()
 				cfg.checkpointStart = nil
 				scopeErr = checkResumeIdentity()
 			}
@@ -1578,15 +1595,6 @@ func Run(ctx context.Context, g *Graph, cm *ChannelManager, opts ...RunOption) (
 		"注意档很可能还在，只是本次不捡它"
 	explicitResume := cfg.resumeFrom != nil
 	if autoLoad {
-		// 比对基线（WithStaleWriteGuard）——**两个分支都要设**：
-		//   载入到 cp → 记它那一代；载入到空槽 → 记"槽当时是空的"（后来变非空即冲突）
-		// 漏掉 nil 分支的两个后果：① 会话第一轮完全裸奔（双方基线都空、谁也发现不了
-		// 对方）；② 复用 cm 时上个 Run 的残留基线不被重置 → 串行零并发也误报 stale。
-		if rootCp != nil {
-			cm.setCpEpochBaseline(rootCp.Epoch)
-		} else {
-			cm.markCpSlotEmpty()
-		}
 		if cfg.emitCpEvent && cfg.hooks != nil {
 			wouldResume := loadErr == nil && CanAutoResumeCheckpoint(ctx, rootCp)
 			loadAction := &CpLoadAction{
@@ -1678,43 +1686,24 @@ func Run(ctx context.Context, g *Graph, cm *ChannelManager, opts ...RunOption) (
 			len(cfg.resumeAnswers), ids, cfg.sessionID, cfg.graphNS, noResumeReason, ErrNoPendingCheckpoint)
 	}
 
-	// **任务代号，全仓唯一一处判定**：两条载入路径（显式 WithResumeFrom / auto-load）
-	// 到这儿都已经把 `cfg.resumeFrom` 填好，所以「这次是续跑还是新开」在此有唯一答案。
-	//
-	// 续跑 → 从载入的那份 cp 读回（**不重铸**，否则中断 ID 跨 Resume 就漂了，而调用方
-	// 正攥着它等人回答）；新开 → 铸一枚新的。
-	//
-	// ⚠️ 别在别处再判一次这件事——「同一个判断在两处各判各的」是本仓踩过四次的形状。
+	// 显式与自动恢复在这里汇合。沿用源档任务代号（包括旧档的空代号），否则待答 ID 会漂移。
+	// 此时只传给上下文。Restore 解码全部成功后才将代号、摘要与对应进度一起写入管理器。
+	taskID := getRunTaskID(ctx)
 	if cfg.resumeFrom != nil {
-		// 续跑：**原样沿用存档里的那枚，哪怕它是空的**。
-		//
-		// ⚠️ 空的时候绝不能铸新——那样每次 Resume 都换一枚 ⟹ 中断 ID 每次都变 ⟹ 调用方
-		// 攥着的答案永远配不上 ⟹ **节点反复重问、永不收敛**（实测：连跑两轮，两次算出
-		// 不同 ID）。空 TaskID 的来源是「升级期的旧存档 / 业务自研 backend 漏序列化 /
-		// 业务自己 `&Checkpoint{}` 拼的」，那几种情况下退化成纯位置派生（= 引入这一维
-		// 之前的行为，安全侧）才是对的。
-		cm.setTaskID(cfg.resumeFrom.TaskID)
-		// 输入摘要同样沿用存档里的：进度是在那份输入上建的，后面再续也要跟它比。
-		cm.setInputDigest(cfg.resumeFrom.InputDigest)
+		taskID = cfg.resumeFrom.TaskID
 	} else {
-		// 新开：优先继承 ctx 里的顶层任务代号（嵌套子层与顶层同代号——同一任务全树
-		// 一枚，重试第 2 次尝试才认得出「第 1 次尝试的进度是自己的」）；没有（本层
-		// 就是顶层 / 直连 Run 的裸调用）才铸新。
-		if tid := getRunTaskID(ctx); tid != "" {
-			cm.setTaskID(tid)
-		} else {
-			cm.setTaskID(newEpoch())
+		// 嵌套子层继承顶层任务代号，裸调用才新建。
+		if taskID == "" {
+			taskID = newEpoch()
 		}
-		cm.setInputDigest(cfg.inputDigest)
-		cm.resetFreshRunProgress()
+		cm.startFresh(taskID, cfg.inputDigest)
+		progressReady = true
 		if restartCandidate && !partitionChanged && rootCp == nil && GetOwner(ctx) == owner {
 			ctx = withCheckpointRestartScope(ctx, ctx, cfg, restartSlots)
 		}
 	}
-	// push 给嵌套子层（续跑路径 push 的是读回的那枚——顶层 Resume 时子层拿到的代号
-	// 与各自存档里的一致，中断 ID 的 TaskID 维跨 Resume 不漂）。
-	ctx = withRunTaskID(ctx, cm.TaskID())
-	cfg.resumeInProgress = hasResumeAdmission(ctx, cfg.sessionID, cfg.graphNS, cm.TaskID())
+	ctx = withRunTaskID(ctx, taskID)
+	cfg.resumeInProgress = hasResumeAdmission(ctx, cfg.sessionID, cfg.graphNS, taskID)
 
 	// 计算初始 frontier：Resume 路径从 cp.CurrentFrontier 起；正常路径从 StartNode 起。
 	var frontier []FrontierMember
@@ -1751,12 +1740,6 @@ func Run(ctx context.Context, g *Graph, cm *ChannelManager, opts ...RunOption) (
 				},
 			})
 		}
-		// 有待回答问题时必须有对应的 frontier。已完成且无挂起的存档仍支持幂等恢复。
-		if len(cfg.resumeFrom.CurrentFrontier) == 0 && len(cfg.resumeFrom.PendingInterrupts) > 0 {
-			return fmt.Errorf("%w: pending interrupts but no frontier: sid=%q ns=%q graph=%q status=%s pending_interrupts=%d channels=%d",
-				ErrCheckpointNotResumable, cfg.sessionID, cfg.graphNS, cfg.resumeFrom.GraphID,
-				cfg.resumeFrom.Status, len(cfg.resumeFrom.PendingInterrupts), len(cfg.resumeFrom.Channels))
-		}
 		// Resume：自动调 cm.Restore（在 register 之后，让内部 channels 也能恢复）。
 		// 这样 caller 不需手动 Restore——尤其当编排有私有 channels（如 Plan 的
 		// __plan_current__ 等）时，caller 不知道要注册啥。
@@ -1778,6 +1761,7 @@ func Run(ctx context.Context, g *Graph, cm *ChannelManager, opts ...RunOption) (
 			cm.setCpEpochBaseline(claimed.Epoch)
 		}
 		restoreRejected = false
+		progressReady = true
 		if cfg.reportRestore != nil {
 			runRestoreObserver(ctx, func() { cfg.reportRestore(cfg.resumeFrom) })
 		}

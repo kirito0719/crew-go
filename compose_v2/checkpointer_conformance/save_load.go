@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"strconv"
 	"testing"
 
 	"crew-go/compose_v2"
@@ -288,14 +289,15 @@ func testSaveLoad(t *testing.T, factory CheckpointerFactory) {
 			RecipientKey:      []byte{0x00, 0x01, 0xfe, 0xff, 'k', 0x7f},
 			Epoch:             "e0f1a2b3c4d5e6f7", // 世代标记（WithStaleWriteGuard 用）
 			TaskID:            "t0a1b2c3d4e5f607", // 任务代号（中断寻址里唯一一个跨任务的维度）
-			InstanceHighWater: 1<<53 + 1,          // 已完成的实例可能已不在调度队列里，不能用现存实例反推。
+			InstanceHighWater: 1<<53 + 5,          // 已完成的实例可能已不在调度队列里，不能用现存实例反推。
+			DeferredSendMin:   1<<53 + 1,          // 下限和最大发号值都应精确往返。
 			InputDigest:       "d1e2f3a4b5c6d7e8", // 新开时那次调用的输入摘要（续跑时比对）
 			DeferredSends: []compose_v2.SerializedSend{
-				{Target: "x_node", Owner: "done_a", Payload: []compose_v2.SerializedWrite{
+				{Target: "x_node", Owner: "done_a", InstanceID: "i" + strconv.FormatUint(1<<53+3, 36), Payload: []compose_v2.SerializedWrite{
 					{Channel: "ch1", Type: "int", Data: json.RawMessage("42")},
 				}},
 				// ISSUE-96：发出者自己是 fan-out 实例之一 → OwnerInstanceID 非空
-				{Target: "y_node", Owner: "done_b", OwnerInstanceID: "i9", InstanceID: "i12",
+				{Target: "y_node", Owner: "done_b", OwnerInstanceID: "i9", InstanceID: "i" + strconv.FormatUint(1<<53+1, 36),
 					Input: []compose_v2.SerializedWrite{{Channel: "ch2", Type: "string", Data: json.RawMessage(`"deferred private"`)}}},
 			},
 			// F-B: 没能提交、待 Resume 补 apply 的 SendDirective payload——
@@ -407,11 +409,7 @@ func testSaveLoad(t *testing.T, factory CheckpointerFactory) {
 		if len(loaded.CompletedFrontier) != 2 ||
 			loaded.CompletedFrontier[0] != (compose_v2.FrontierMember{NodeID: "done_a"}) ||
 			loaded.CompletedFrontier[1] != (compose_v2.FrontierMember{NodeID: "done_b", InstanceID: "i9"}) {
-			t.Errorf("CompletedFrontier round-trip lost: got %+v\n"+
-				"  want [{done_a } {done_b i9}]（顺序敏感）\n"+
-				"  → 漏这一段：发散 fan-out HITL Resume 后成功分支后继静默丢；\n"+
-				"    漏 InstanceID：重跑成员的旧记录按 {NodeID,\"\"} 匹配不上带身份的重跑成员 → 清不掉 → Target 双发",
-				loaded.CompletedFrontier)
+			t.Errorf("已完成成员应依次为静态节点 done_a 和实例 done_b/i9，得到 %+v", loaded.CompletedFrontier)
 		}
 		if want := (compose_v2.FrontierMember{NodeID: "done_b", InstanceID: "i9"}); len(loaded.CompletedWriteOwners) != 1 || loaded.CompletedWriteOwners["ch1"] != want {
 			t.Errorf("CompletedWriteOwners round-trip: got %+v, want ch1=%+v", loaded.CompletedWriteOwners, want)
@@ -430,8 +428,11 @@ func testSaveLoad(t *testing.T, factory CheckpointerFactory) {
 		//     被丢了，续跑读回空值 ⟹ 两次算出的 ID 不同 ⟹ 调用方攥着的答案配不上，得多
 		//     绕一轮才收敛。
 		// 两层都 `err == nil` 全程静默。
-		if loaded.InstanceHighWater != 1<<53+1 {
+		if loaded.InstanceHighWater != 1<<53+5 {
 			t.Errorf("最大实例序号未完整保存，读回 %d", loaded.InstanceHighWater)
+		}
+		if loaded.DeferredSendMin != 1<<53+1 {
+			t.Errorf("延迟投递的最小目标序号未完整保存，读回 %d", loaded.DeferredSendMin)
 		}
 		if loaded.TaskID != "t0a1b2c3d4e5f607" {
 			t.Errorf("TaskID round-trip lost: got %q (want \"t0a1b2c3d4e5f607\")\n"+
@@ -454,17 +455,13 @@ func testSaveLoad(t *testing.T, factory CheckpointerFactory) {
 		if len(loaded.DeferredSends) != 2 {
 			t.Fatalf("DeferredSends len: expected 2, got %d", len(loaded.DeferredSends))
 		}
-		if loaded.DeferredSends[1].InstanceID != "i12" {
-			t.Errorf("DeferredSends[1].InstanceID round-trip lost: got %q (want \"i12\")\n"+
-				"  这是**目标**实例的身份（区别于 OwnerInstanceID 的\"谁发的\"）——漏了 Resume 重放出来的\n"+
-				"  N 个实例全拿空串彼此无法区分 ⟹ HITL InterruptID 撞车 / 子 cp 互覆 / 观测 span 共槽",
-				loaded.DeferredSends[1].InstanceID)
+		for i, sequence := range []uint64{1<<53 + 3, 1<<53 + 1} {
+			if got, want := loaded.DeferredSends[i].InstanceID, "i"+strconv.FormatUint(sequence, 36); got != want {
+				t.Errorf("延迟投递 %d 的目标身份为 %q，期望 %q", i, got, want)
+			}
 		}
-		if loaded.DeferredSends[1].OwnerInstanceID != "i9" {
-			t.Errorf("DeferredSends[1].OwnerInstanceID round-trip lost: got %q (want \"i9\")\n"+
-				"  漏此字段 → purge 用的匹配键恒为 {Owner,\"\"}，跟带实例身份的重跑成员永远匹配不上\n"+
-				"  ⟹ 旧 send 清不掉，Resume 时重放叠上重跑新产 = Target 双发",
-				loaded.DeferredSends[1].OwnerInstanceID)
+		if got := loaded.DeferredSends[1].OwnerInstanceID; got != "i9" {
+			t.Errorf("延迟投递的发出者身份为 %q，期望 i9", got)
 		}
 		if loaded.DeferredSends[0].Target != "x_node" || len(loaded.DeferredSends[0].Payload) != 1 {
 			t.Errorf("DeferredSends[0] round-trip lost: %+v", loaded.DeferredSends[0])
@@ -490,13 +487,9 @@ func testSaveLoad(t *testing.T, factory CheckpointerFactory) {
 			!slices.Equal(loaded.DeferredFrontier, original.DeferredFrontier) {
 			t.Errorf("scheduling state round-trip lost: joins=%+v deferred=%+v", loaded.JoinProgress, loaded.DeferredFrontier)
 		}
-		// issue-95#1: Owner 是这批里最隐蔽的字段——漏了不报错、不丢数据，只是
-		// Resume 重跑某节点时它的旧 SendFrom 清不掉 → Target 被调度两次（业务侧
-		// 表现为"某个 worker 莫名跑两遍"，极难归因到序列化）
-		if loaded.DeferredSends[0].Owner != "done_a" || loaded.DeferredSends[1].Owner != "done_b" {
-			t.Errorf("DeferredSends Owner round-trip lost: got[0].Owner=%q got[1].Owner=%q (want done_a / done_b)\n"+
-				"  → 重跑目标的旧 SendFrom 清不掉 → Target 双发（issue-95#1）",
-				loaded.DeferredSends[0].Owner, loaded.DeferredSends[1].Owner)
+		// 两条投递都应能通过发出者定位到完成队列中的原成员。
+		if loaded.DeferredSends[0].Owner != "done_a" || loaded.DeferredSends[1].Owner != "done_b" || loaded.DeferredSends[0].OwnerInstanceID != "" {
+			t.Errorf("延迟投递发出者丢失或错位 %+v", loaded.DeferredSends)
 		}
 		// F-B: PendingSendWrites 全字段 round-trip——漏了 SendFrom target 在 Resume
 		// 后静默读到零值（不报错、结果错，同样极难归因到序列化）

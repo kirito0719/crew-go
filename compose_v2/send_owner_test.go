@@ -1,20 +1,9 @@
 package compose_v2_test
 
-// SendDirective owner 的 wire 协议。
-//
-// # issue-95#1（SendFrom 双发）现在是结构性不可达，不再靠 owner 兜
-//
-// 那个 bug 的形态是：部分失败超步的成功成员 A 把 SendFrom 存进 cp.DeferredSends 等
-// Resume 重放（PA-H1），而 A 随后又被拉回来重跑、再产一份同样的 send ⟹ Target 被调度
-// 两次。当时的解法是靠 `owner` 认出「哪条旧 deferred 是 A 的」并精确清掉。
-//
-// 出边计算归成员之后，**「已成功成员被拉回重跑」这个状态不可达**——一个成员算成功的
-// 条件已经包含「它的出边算得出来」，算不出来的根本进不了 completed。那套 purge 机件
-// （`mergeCompletedSiblings`）连同它的前提一并删除，哨兵改由
-// `TestMultiInstance_CondFailedInstanceOnlyRerun` 的「Z 恰跑 3 次 / W 恰跑 2 次」承担。
-//
-// `owner` / `owner_instance_id` 字段**保留**：它们仍是「这条 deferred send 是谁发的」
-// 的归属信息，跨进程排查时要用，且已进业务 backend 的 wire 契约。本文件只钉键名。
+// 延迟投递的发出者和目标各有独立身份。出边计算失败的成员不进入已完成队列，
+// 因而续跑时只重做失败的实例，见 TestMultiInstance_CondFailedInstanceOnlyRerun。
+// 已完成成员的投递通过 owner 和 owner_instance_id 核对发出者。此处固定跨进程的键名，
+// 实际恢复时的归属检查见 TestResumeScheduleIdentity。
 
 import (
 	"encoding/json"
@@ -49,7 +38,7 @@ func TestSendOwner_OwnerWireName(t *testing.T) {
 	got, ok := raw.DeferredSends[0]["owner"]
 	if !ok {
 		t.Fatalf("cp wire 缺 deferred_sends[].owner 键（实际键: %v）\n"+
-			"  跨进程消费者（业务 PG `->>'owner'` / 其它语言 runtime）按此名解——改名即静默读不到 → Target 双发",
+			"  跨进程消费者按此键名读取发出者，缺失时无法与已完成成员核对",
 			keysOf(raw.DeferredSends[0]))
 	}
 	if string(got) != `"a_node"` {

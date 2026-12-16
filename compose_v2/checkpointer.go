@@ -239,9 +239,8 @@ type Checkpoint struct {
 	// 东西；而且重算就意味着「已经成功、已经提交」的成员还能在出边上失败，那正是本字段
 	// 引入时要消灭的那个半成功状态。
 	//
-	// **业务自研 backend 漏序列化不报错**，只是发散 fan-out 的成功分支后继静默丢失
-	//（A→X、B→Y 部分失败，Resume 后 X 永远不跑、graph 假成功）——与 CompletedFrontier
-	// 同款失效形态，`checkpointer_conformance` 有断言。
+	// 按 CompletedFrontier 的成员顺序，每条出边对应一个目标。没有出边时记录 EndNode。
+	// 图恢复时检查目标数量、固定边的目标和条件边目标的合法性。
 	CompletedTargets []NodeID `json:"completed_targets,omitempty"`
 
 	// ConsumedAnswers 是**已经兑付过的答案位**（InterruptID 列表，见
@@ -282,6 +281,10 @@ type Checkpoint struct {
 	// DeferredSends 中断超步里成功成员发的 SendFrom 动态投递（wire 形态）——
 	// 与 CompletedFrontier 同时机重放（并入重跑超步的 next frontier + payload）。
 	DeferredSends []SerializedSend `json:"deferred_sends,omitempty"`
+
+	// DeferredSendMin 是本批延迟投递最小的目标实例序号，无投递时为零。恢复时核对它，
+	// 防止只剩静态成员时将已离队的旧实例重新派发。须与 DeferredSends 一并保存。
+	DeferredSendMin uint64 `json:"deferred_send_min,omitempty"`
 
 	// FrontierInputs 按 CurrentFrontier 或 DeferredFrontier 的投递实例 ID 保存私有 channel 输入。
 	FrontierInputs map[string][]SerializedWrite `json:"frontier_inputs,omitempty"`
@@ -325,32 +328,13 @@ type SerializedSend struct {
 	Payload []SerializedWrite `json:"payload,omitempty"`
 	// Input 目标实例尚未调度时携带的私有输入。
 	Input []SerializedWrite `json:"input,omitempty"`
-	// Owner 发出本指令的节点 ID——Resume 时框架据此清掉"重跑目标的旧 send"防
-	// Target 双发（issue-95#1）。**业务自实现 Checkpointer 必须序列化本字段**：
-	// 漏了不报错，但重跑目标的旧 send 会残留 → 双发（跑
-	// checkpointer_conformance 可抓）。
-	//
-	// **零值即旧行为**：Owner=="" 的旧 cp 判"不属于任何重跑目标"→ 保留（=本
-	// 字段引入前的行为）。重跑集合恒不含空 NodeID（Compile 期
-	// ValidateNodeIDForNS 拒空 nodeID），故不会误清。
+	// Owner 和 OwnerInstanceID 必须指向 CompletedFrontier 中同一个已完成成员。
+	// 同一成员可以发出多条指令。自定义存储须原样保留发出者和目标的身份。
 	Owner NodeID `json:"owner,omitempty"`
-
-	// OwnerInstanceID 发出者**自己**的实例身份（ISSUE-96）——与 Owner 配对，业务
-	// 自研 backend **必须一并序列化**。
-	//
-	// **漏了不报错，只是静默退化**：purge"重跑成员的旧 send"是拿实例集合匹配的，
-	// 少了本字段匹配键恒为 {Owner, ""}，跟带实例身份的重跑成员永远匹配不上 ⟹ 旧
-	// send 一条都清不掉，Resume 时重放叠上重跑新产 = Target 双发。
-	// 发出者是静态边节点时为空串（那类节点恒单实例，Owner 的 NodeID 已唯一）。
+	// OwnerInstanceID 是发出者的实例身份，静态成员留空。
 	OwnerInstanceID string `json:"owner_instance_id,omitempty"`
-
-	// InstanceID 本指令派生出的**目标**实例的身份（ISSUE-96）——与 OwnerInstanceID
-	// 是两回事：那个是"谁发的"，这个是"发给谁"。业务自研 backend **必须序列化**。
-	//
-	// **漏了不报错，只是静默退化**：deferred send 是给"上次部分失败超步的成功成员"
-	// 留的重放记录，Resume 时按它重建 target 实例。身份掉了 ⟹ 重放出来的 N 个实例
-	// 全拿空串 ⟹ 彼此无法区分 —— HITL 的 InterruptID 撞车（问题被 dedupe 吞掉、
-	// 用户永远看不到）、子 cp 撞同一 namespace 互覆、观测 span 共用一个槽。
+	// InstanceID 是本条指令新分配的目标身份，恢复重放时沿用。
+	// 可执行存档的延迟投递如果缺少此字段，恢复将返回 [ErrCheckpointNotResumable]。
 	InstanceID string `json:"instance_id,omitempty"`
 }
 
@@ -409,13 +393,20 @@ func (s CheckpointStatus) Resumable() bool {
 	return s == CPStatusPending || s == CPStatusFailed
 }
 
-// HasResumableWork 报存档是否有待执行工作或待答问题。存量普通快照即使没有
-// Status，仍可按内容判断。恢复还要核对图、任务和目标槽的身份，并通过 [Checkpointer.ClaimResume]
-// 的持久准入。[CPStatusResuming] 保存诊断现场，本谓词仍可能为真。
-// 有待答项或屏障进度却没有活动帧的矛盾档由恢复入口拒绝。
+// HasResumableWork 报告存档是否含待执行工作、待答问题或尚未结算的调度进度。
+// 有进度却丢失活动帧的存档也必须进入恢复检查，防止从入口重做已提交的操作。
+// 该方法不判断存档是否可接管。执行前还要核对图、任务和目标槽的身份，
+// 并通过 [Checkpointer.ClaimResume] 的持久准入。
 func (cp *Checkpoint) HasResumableWork() bool {
-	return cp != nil && (len(cp.CurrentFrontier) > 0 || len(cp.PendingInterrupts) > 0 ||
-		len(cp.JoinProgress) > 0 || len(cp.DeferredFrontier) > 0)
+	return cp != nil && (len(cp.CurrentFrontier) > 0 || len(cp.PendingInterrupts) > 0 || cp.hasScheduleProgress())
+}
+
+// hasScheduleProgress 覆盖部分成功分支、尚未折叠的投递及未释放的屏障。
+// 已经提交的答案、访问次数和实例号上限可以留在正常完成的快照中。
+func (cp *Checkpoint) hasScheduleProgress() bool {
+	return cp.FrontierStarted || len(cp.JoinProgress) > 0 || len(cp.DeferredFrontier) > 0 || len(cp.FrontierInputs) > 0 ||
+		len(cp.CompletedFrontier) > 0 || len(cp.CompletedTargets) > 0 || len(cp.CompletedWriteOwners) > 0 ||
+		len(cp.CompletedSignals) > 0 || len(cp.DeferredSends) > 0 || cp.DeferredSendMin != 0 || len(cp.PendingSendWrites) > 0
 }
 
 // BelongsToTask 判「这份存档属于代号为 taskID 的那次任务」。
