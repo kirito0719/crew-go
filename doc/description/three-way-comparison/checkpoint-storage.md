@@ -31,9 +31,15 @@
 | **生命周期清理** | `Cleanup(keepLastN)` + `DeleteSubtree` | `delete_thread` 整 thread 删 | 无 |
 | **嵌套 cp 持久化** | 同父 store 物理分离写 `(parentSID, childNS)`（详见 channel-engine §8） | 同 store 不同 ns，独立写 | 父结构体 `SubGraphs` 字段嵌子结构 |
 | **典型后端** | InMemory（已有）+ 业务自实现 `Checkpointer` 接口 | InMemory / Postgres / SQLite / Redis | InMemory |
-| **同会话并发执行** | **opt-in 世代校验**（`WithStaleWriteGuard` / `...Ctx`，默认关闭）——写/删 cp 前比 `Epoch`，被推进过则返 `ErrCheckpointStale`。不阻止副作用双跑、非原子，只让冲突不再静默 | 库内无（曾有 `CheckpointNotLatest`，2025-06 主动删）；真正的控制在闭源 Platform | 无机制，且未进入设计视野 |
+| **同会话并发执行** | 续跑领取与条件删除原子核对存档。常规写入可启用 `WithStaleWriteGuard` 预查世代和内容，默认关闭。检查与写入分开，业务仍需处理重复副作用 | 库内无（曾有 `CheckpointNotLatest`，2025-06 主动删）；真正的控制在闭源 Platform | 无机制，且未进入设计视野 |
 
 ## crew-go 设计（v2 概要）
+
+### 2026-12-16 续跑来源与清理归属
+
+同世代的显式副本可能缺少待答现场。若只比较世代，这份副本可从空帧直接结束并清除原档。准入、领取、条件清理和嵌套回执因此共同核对存档内容。JSON 对象键可以重排，数字按原文保留，数组保留次序。[领取一致性](../../../compose_v2/checkpointer_conformance/claim_resume.go)
+
+管理器分别记录当前槽的检查基线与已恢复进度的来源。读到迟到的旧子档不会取得清理权。领取后按领取结果核对出口，成功保存下一份可续快照后才更新恢复来源。这样同一管理器可连续回答两个问题，失败写入也不会被当成已经持久化的进度。[连续恢复与冲突回归](../../../compose_v2/resume_owner_test.go)
 
 ### 2026-12-16 部分提交的恢复校验
 
@@ -394,6 +400,8 @@ class CheckpointNotLatest(Exception):
 
 ### 我们相对各家的位置
 
+以下记录 2026 年 7 月调研时的实现。当前常规写入、原子领取和条件清理的分工见[续跑来源与清理归属](#2026-12-16-续跑来源与清理归属)。
+
 - **已有落点**：`Checkpoint.Status`（Pending/Unset）+ `SaveNS` 的 `ErrGraphIDConflict` 写时校验——等于已经有"写时拒绝"的先例和一个能放 version/owner 的位置。eino 连表达 Pending/Done 的字段都没有。
 - **多 ns 的额外风险**：我们生产路径只用 `SaveNS`，**共三个写点**——出口 defer（`graph_loop.go`）+ `Sync` 档每超步写 + `Async` worker（后两者在 `durability.go`）。**三者统一走 `guardedSaveNS`**（世代比对 + mint + 写 + 更新基线）。嵌套子图每层各自独立写，**无跨 ns 原子性**。`Durability=Sync/Async` 下 cp 每超步落盘，**并发覆盖窗口比 `Exit` 档宽得多**。（`SaveBatch` 按 caller 讲仅 conformance 在用，但 `redis/` `sql/` 两个独立 module 有第一方实现。）理论上并发交错可拼出「ns=A 来自 run1、ns=B 来自 run2」的混合树——两个 run 谁都没经历过的状态。eino 单 key 单 blob 在这条轴上反而更鲁棒。**未实证**（构造特定交错未成功），且它是并发 Resume 的次生症状，根因解决即消失。
 - **调研时的进程内保护**：`agui`（`handler.go` 的 busy 条目）和 `a2a/server`（`executor.go` 的 `taskState.busy`）都拒同 threadID/taskID 并发。当时的缺口在业务直接调 `agent_v2` / `compose_v2` 和跨进程两处。
@@ -428,6 +436,8 @@ class CheckpointNotLatest(Exception):
 **落点**：`SaveNS` 已有 `ErrGraphIDConflict` 的写时校验先例（`existing.GraphID != "" && cp.GraphID != "" && existing.GraphID != cp.GraphID`），世代校验照同一模式加。世代标记用**新字段**——`CreatedAt` 语义是时间戳（`Cleanup` 按它排序）不是世代，`SchemaVer` 是 schema 迁移用。
 
 ### 已实现（2026-07-21，cp schema v9）
+
+以下为 Schema 9 当时的实现记录。当前即使未启用写前预查，续跑准入和条件清理仍核对完整存档。已有世代基线时，目标丢失世代也会被识别为变更。[当前并发保护](../../v2/checkpoint.md#6-并发保护)
 
 | API | 作用 |
 |---|---|

@@ -216,11 +216,11 @@ func (h *NestedCompletion) Complete(events any) error {
 }
 
 func (h *NestedCompletion) awaitAgentResult(ctx context.Context, cfg *runOptions, cm *ChannelManager, graphID string) {
-	epoch := cm.CpEpochBaseline()
+	baseline := cm.checkpointBaseline()
 	h.save = func(result json.RawMessage) error {
 		caller := h.caller
 		caller.Result = result
-		cp := &Checkpoint{Status: CPStatusCompleted, SchemaVer: CheckpointSchemaVer, GraphID: graphID, Caller: &caller}
+		cp := &Checkpoint{Status: CPStatusCompleted, SchemaVer: CheckpointSchemaVer, GraphID: graphID, TaskID: cm.TaskID(), Caller: &caller}
 		start := time.Now()
 		err := exitStorageOp(ctx, exitOpWrite, "save nested result", func(c context.Context) error {
 			if err := CheckCheckpointTaskLease(c); err != nil {
@@ -230,7 +230,7 @@ func (h *NestedCompletion) awaitAgentResult(ctx context.Context, cfg *runOptions
 			if err != nil {
 				return err
 			}
-			if current == nil || current.Status != CPStatusResuming || current.Epoch != epoch || current.GraphID != graphID || current.TaskID != cm.TaskID() {
+			if current == nil || current.Status != CPStatusResuming || !sameStoredCheckpoint(current, baseline) || current.GraphID != graphID || current.TaskID != cp.TaskID {
 				return ErrCheckpointStale
 			}
 			cp.ConsumedAnswers = cm.consumedAnswersSnapshot()

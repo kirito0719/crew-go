@@ -263,8 +263,7 @@ func hijackSlot(t *testing.T, cper compose_v2.Checkpointer, sid, ns string) {
 // 变异测试暴露的洞：原有测试全走 `WithResumeFrom`，删掉 auto-load 分支的基线登记
 // 后**四条全绿**——默认路径的正向检测当时是零覆盖。
 //
-// sanity-revert：删 graph_loop auto-load 分支里的 `cm.setCpEpochBaseline(rootCp.Epoch)`
-// → 基线恒空 → 守卫全程跳过 → 本条 FAIL。
+// 自动领取后使用领取结果建立基线。节点执行中更换存档，出口不能用本轮的新问题覆盖它。
 func TestStaleWriteGuard_AutoLoadPathDetects(t *testing.T) {
 	var ranWork atomic.Int32
 	var hijacked atomic.Bool

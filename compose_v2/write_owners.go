@@ -31,7 +31,7 @@ func (cm *ChannelManager) recordMemberWrites(owners map[string]FrontierMember, m
 func (cm *ChannelManager) checkPayloadWriteOwners(owners map[string]FrontierMember, sends []SendDirective) error {
 	var payloadOwners map[string]int
 	for i, d := range sends {
-		if d.Target == "" || d.Target == EndNode {
+		if ignoredSendTarget(d.Target) {
 			continue
 		}
 		owner := FrontierMember{NodeID: d.owner, InstanceID: d.ownerInstanceID}

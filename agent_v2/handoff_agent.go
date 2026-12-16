@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"crew-go/compose_v2"
 	"crew-go/hook"
@@ -121,12 +122,13 @@ func WithHandoffInitial(name string) HandoffOption {
 
 // WithDeterministicReturnTo 在其他候选正常完成且未主动转交时，退回指定候选。
 // 显式转交优先，退回沿用通常的跳数限制、历史视图、存档及 active 提交规则。
-// name 是通过 [HandoffAgent.AddAgent] 注册的候选名，空字符串关闭此策略。
+// name 是通过 [HandoffAgent.AddAgent] 注册的有效 UTF-8 候选名，空字符串关闭此策略。
 func WithDeterministicReturnTo(name string) HandoffOption {
 	return func(h *HandoffAgent) { h.returnTo = name }
 }
 
-// WithHandoffTargets 限定 source 候选可以转交到的注册名。未配置的来源可转交给所有候选，
+// WithHandoffTargets 限定 source 候选可以转交到的注册名。可转交的名称须为有效 UTF-8。
+// 未配置的来源可转交给所有满足此条件的候选。
 // 显式空名单禁止该来源转出。多次设置同一来源时取最后一次，构造选项时即复制名单。
 func WithHandoffTargets(source string, targets ...string) HandoffOption {
 	allowed := make(map[string]bool, len(targets))
@@ -591,9 +593,12 @@ func (h *HandoffAgent) buildComposeGraph(
 	agents := h.agents
 	retryCfg := h.retryCfg
 	// 模型 B：候选集（agents keys）——随授予交给候选，transfer 工具与 HandoffTo 据它验证目标合法性（§6.3）。
+	// 配有按来源的目标名单时，存档身份仍覆盖完整登记表。实际授予只包括可通过 JSON 原样传递的名字。
 	candSet := make(map[string]bool, len(agents))
 	for n := range agents {
-		candSet[n] = true
+		if utf8.ValidString(n) {
+			candSet[n] = true
+		}
 	}
 	stepFn := func(ctx context.Context, input *schema.Message, activeName string) (*schema.Message, error) {
 		ag, ok := agents[activeName]
@@ -635,6 +640,10 @@ func (h *HandoffAgent) buildComposeGraph(
 		allowed := candSet
 		if targets, ok := h.targets[activeName]; ok {
 			allowed = targets
+			if len(candSet) != len(agents) {
+				allowed = maps.Clone(targets)
+				maps.DeleteFunc(allowed, func(name string, _ bool) bool { return !candSet[name] })
+			}
 		}
 		if paused {
 			allowed = nil
@@ -817,6 +826,9 @@ func (h *HandoffAgent) buildComposeGraph(
 }
 
 func (h *HandoffAgent) validateTransferOptions() error {
+	if err := checkHandoffName(h.returnTo); err != nil {
+		return err
+	}
 	if h.returnTo != "" && h.agents[h.returnTo] == nil {
 		return fmt.Errorf("handoff agent %q: return target %q not registered via AddAgent", h.Name(), h.returnTo)
 	}

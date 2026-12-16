@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 // NodeID 是图节点的唯一标识。
@@ -227,7 +228,8 @@ func (g *Graph) HasBreakpoints() bool {
 	return !g.breakBefore.empty() || !g.breakAfter.empty()
 }
 
-// Compile 把 builder 编译为不可变 Graph。
+// Compile 把 builder 编译为不可变 Graph。节点 ID 和通道名必须是非空的有效 UTF-8，
+// 确保 JSON 存档往返后仍指向原节点和通道。
 func (b *GraphBuilder) Compile() (*Graph, error) {
 	if err := b.validate(); err != nil {
 		return nil, err
@@ -487,10 +489,20 @@ func (b *GraphBuilder) validate() error {
 	if b.name != "" && b.identityPrefix != "" {
 		return fmt.Errorf("graph identity: WithName(%q) and WithIdentityPrefix(%q) are mutually exclusive", b.name, b.identityPrefix)
 	}
+	for _, ch := range b.channels {
+		if err := validateChannelName(ch.name()); err != nil {
+			return err
+		}
+	}
 	// audit Round 4 Bug 2 修复：所有 nodeID 必须通过 ns 命名规范校验——不含
 	// "/"（父子分隔符）/ "#"（fan-out 实例）/ "@"（重访实例）/ 不为空，否则 ns 拼装后
 	// SplitNS 错位 → cp 跨 ns 串台 / 子图寻址错乱
 	for id := range b.nodes {
+		// 节点 ID 会以字符串写入存档，非法字节经 JSON 往返可能落到另一节点。
+		// 业务注册名可以按原始字节区分，此限制只适用于实际进入图调度的节点。
+		if !utf8.ValidString(string(id)) {
+			return fmt.Errorf("node ID %q is not valid UTF-8", id)
+		}
 		if err := ValidateNodeIDForNS(string(id)); err != nil {
 			return fmt.Errorf("invalid node ID %q: %w", id, err)
 		}

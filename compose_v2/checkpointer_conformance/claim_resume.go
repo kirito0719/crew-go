@@ -78,11 +78,26 @@ func testClaimResume(t *testing.T, factory CheckpointerFactory) {
 
 	next := *expected
 	next.Epoch = "new-pause"
+	next.InstanceHighWater = 1 << 53
 	if err := store.SaveNS(ctx, sid, ns, &next); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.ClaimResume(ctx, sid, ns, expected, expected); !errors.Is(err, compose_v2.ErrCheckpointStale) {
 		t.Fatalf("旧快照不能领取新一轮: %v", err)
+	}
+	// 同一世代也要核对现场。分别让源快照和准入预期偏离实际存档，两种拒绝都要保留原问题。
+	changed := next
+	changed.CurrentFrontier = []compose_v2.FrontierMember{{NodeID: "other"}}
+	if _, err := store.ClaimResume(ctx, sid, ns, &next, &changed); !errors.Is(err, compose_v2.ErrCheckpointStale) {
+		t.Fatalf("同世代的另一份执行进度不能替换原档: %v", err)
+	}
+	if _, err := store.ClaimResume(ctx, sid, ns, &changed, &changed); !errors.Is(err, compose_v2.ErrCheckpointStale) {
+		t.Fatalf("准入预期的内容必须与实际存档一致: %v", err)
+	}
+	adjacent := next
+	adjacent.InstanceHighWater++
+	if _, err := store.ClaimResume(ctx, sid, ns, &next, &adjacent); !errors.Is(err, compose_v2.ErrCheckpointStale) {
+		t.Fatalf("相邻的 64 位序号不能舍入为同一进度: %v", err)
 	}
 	if _, err := store.ClaimResume(ctx, sid, ns, &next, &next); err != nil {
 		t.Fatalf("新一轮待答档应重新开放: %v", err)

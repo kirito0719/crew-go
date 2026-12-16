@@ -104,6 +104,8 @@ type Hooks interface {
 | **OnAgentEnd** | agent 最外层、图执行**后**（defer）· 每 Run/Resume 1 次 | `AgentOutput.Messages` = 本 Run 累积消息快照 | `ctx`（**无 error**）；不中断 | 一次调用的收尾：trace span 结束 / 在途计数 -- / 审计 |
 | **OnError** | 任一阶段出错时（中断信号 & ctx 取消除外）| `CommError.Code` / `Message` | `ctx`（**无 error**）；不中断 | 错误观测 / 统计 |
 
+`BasicAgent` 在模型返回、`OnModelEnd` 完成和首次采纳 `OnToolStart` 改写时检查工具调用编码。调用 ID、工具名和参数必须是有效 UTF-8，否则返回 `compose_v2.ErrRunAborted`，避免 JSON 解码改变派发目标。续跑已定稿的调用仍沿用原来的名字和参数。[转交实测](../../agent_v2/handoff_resume_identity_test.go)
+
 BasicAgent 的软降落轮只派发框架结构化收尾工具。超出轮次预算的其他模型调用不进入工具开始或结束钩子，历史保留配对的失败结果。AG-UI 按存档中的展示记录，给升级前已展示的调用补发提交后的拒绝结果。
 
 `hook.ChainHooks` 和 `compose_v2.ChainOrchHooks` 在每次回调结束后采纳其上下文。后续钩子看到当前执行的身份和位置，前一个钩子从入参派生的业务值、环境及 deadline 继续传递。返回外部上下文时，框架环境和取消仍取当前执行，只读取外部上下文中的业务值。返回 nil 时沿用当前上下文。事件钩子按观测范围执行。

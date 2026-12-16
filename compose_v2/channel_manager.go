@@ -5,6 +5,7 @@ import (
 	"maps"
 	"reflect"
 	"sync"
+	"unicode/utf8"
 
 	"crew-go/internal/panicerr"
 )
@@ -42,16 +43,18 @@ type ChannelManager struct {
 	// 非子图的 cm 恒为 nil，读路径零开销。
 	baseline map[string]any
 
-	// cpEpochBaseline 是本 Run 的"世代基线"——**我最后一次看到或写入的那一代 cp**。
+	// cpBaseline 是本次执行最近读取、领取或成功写入的只读快照。
 	//
-	// 载入 cp 时设为它的 Epoch；本 Run 每次成功写 cp 后更新为刚写的那一代。
+	// 比较世代和实际内容，避免同世代的另一份进度被本次出口覆盖或删除。
 	// `WithStaleWriteGuard` 拿它跟槽里当前的比：不同 ⟹ 有别人在我不知情时写过。
 	//
 	// **为什么写后要更新**：不更新的话，Durability=Sync/Async 每超步写完，基线就
 	// 停留在 Run 开始那一代，出口比对会把**自己写的**判成别人写的（误报）。
-	cpEpochBaseline string
+	cpBaseline *Checkpoint
+	// 读到旧任务只建立陈旧检查的基线。成功领取或写入后才取得该快照的清理权。
+	cpBaselineOwned bool
 
-	// cpSlotWasEmpty 记「本 Run 载入时槽里什么都没有」——**与 cpEpochBaseline 空串
+	// cpSlotWasEmpty 记「本 Run 载入时槽里什么都没有」——**与 cpBaseline 无世代号
 	// 不是一回事**，这个区分正是守卫能不能保护"会话第一轮"的关键。
 	//
 	// 空基线本来同时表达四种状态，行为却各不相同：
@@ -93,6 +96,10 @@ type ChannelManager struct {
 // executionProgress 只属于当前任务，受 ChannelManager.mu 保护。新开时整份重置，
 // 续跑时由 Restore 一次替换。通道值、导入层、恢复来源和本次探测的存档槽独立管理。
 type executionProgress struct {
+	// graphID 绑定本次运行使用的编译图。只有本图导出的进度能供当前管理器继续恢复。
+	graphID        string
+	exportedOrigin *checkpointRestoreOrigin
+
 	// taskID 是「这次跑的是哪一个任务」的代号——新开时铸、续跑时从载入的 cp 读回。
 	// 喂进中断寻址让跨任务的 ID 不再相等，见 `Checkpoint.TaskID`。
 	taskID string
@@ -227,22 +234,26 @@ func (cm *ChannelManager) GetVisitCount(nodeID NodeID) int {
 	return cm.visitCount[nodeID]
 }
 
-// setCpEpochBaseline 更新世代基线——载入 cp 后、以及本 Run 每次成功写 cp 后调。
-func (cm *ChannelManager) setCpEpochBaseline(epoch string) {
+// setCheckpointBaseline 更新槽的基线。仅在成功发布可续进度时同步转移恢复来源。
+func (cm *ChannelManager) setCheckpointBaseline(cp *Checkpoint, owned bool, published *checkpointRestoreOrigin) {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
-	cm.cpEpochBaseline = epoch
+	if published != nil {
+		cm.restoreOrigin = *published
+	}
+	cm.cpBaseline = cp
+	cm.cpBaselineOwned = owned
 	cm.cpSlotWasEmpty = false // 有了具体世代，不再是"空槽"态
 	cm.cpSlotUnknown = false  // 也不再是"没问出来"态——写成功后确知槽里是这一代
 }
 
 // startFresh 只保留调用方提供的通道和本次入口读到的槽信息。步骤、投递和问题随任务切换。
-func (cm *ChannelManager) startFresh(taskID, inputDigest string) {
+func (cm *ChannelManager) startFresh(graphID, taskID, inputDigest string) {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
 	visits := cm.visitCount
 	clear(visits)
-	cm.executionProgress = executionProgress{taskID: taskID, inputDigest: inputDigest, visitCount: visits}
+	cm.executionProgress = executionProgress{graphID: graphID, taskID: taskID, inputDigest: inputDigest, visitCount: visits}
 }
 
 // TaskID 返本次跑的任务代号（写 cp 时原样带上、算中断寻址 ID 时喂进 hash）。
@@ -254,11 +265,12 @@ func (cm *ChannelManager) TaskID() string {
 
 // markCpSlotEmpty 标记「载入时槽是空的」——auto-load 拿到 nil 时调。
 //
-// 与 setCpEpochBaseline 互斥：载入到 cp 走那个，载入到空槽走这个。
+// 与 setCheckpointBaseline 互斥：载入到 cp 走那个，载入到空槽走这个。
 func (cm *ChannelManager) markCpSlotEmpty() {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
-	cm.cpEpochBaseline = ""
+	cm.cpBaseline = nil
+	cm.cpBaselineOwned = false
 	cm.cpSlotWasEmpty = true
 	cm.cpSlotUnknown = false
 }
@@ -287,22 +299,32 @@ func (cm *ChannelManager) CpSlotWasEmpty() bool {
 	return cm.cpSlotWasEmpty
 }
 
-// CpEpochBaseline 返本 Run 的世代基线（见 cpEpochBaseline 字段）。
+// CpEpochBaseline 返本 Run 的世代基线（见 cpBaseline 字段）。
 // 空串 = 没有基线可比（全新 Run，或载入的是引入 Epoch 之前的旧 cp）。
 func (cm *ChannelManager) CpEpochBaseline() string {
-	cm.mu.RLock()
-	defer cm.mu.RUnlock()
-	return cm.cpEpochBaseline
+	if cp := cm.checkpointBaseline(); cp != nil {
+		return cp.Epoch
+	}
+	return ""
 }
 
-// RegisterChannel 是注册 channel 的用户 API（包级泛型函数，绕开 Go 泛型方法
-// 不能引入新类型参数的限制）。
-//
-// 业务经包级泛型 `compose_v2.WithChannel(b, ch)`（graph.go——**不是**方法形态，
-// Go 泛型方法不支持额外类型参数）注册 channel；本函数是底层入口，
-// builder 路径最终走到这里（API 形式一致）。
-//
-// 必须在 graph 编译期调用——运行时注册理论上 OK 但 PoC 不保证并发安全。
+func (cm *ChannelManager) checkpointBaseline() *Checkpoint {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+	return cm.cpBaseline
+}
+
+func (cm *ChannelManager) cleanupBaseline(start *Checkpoint) *Checkpoint {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+	if cm.cpBaselineOwned {
+		return cm.cpBaseline
+	}
+	return start
+}
+
+// RegisterChannel 在运行或手动恢复前向管理器注册通道。名称必须非空且为有效 UTF-8。
+// 同名同类型的重复注册幂等，类型不一致时返回错误。也可用 [WithChannel] 在图上声明。
 func RegisterChannel[T any](cm *ChannelManager, ch *Channel[T]) error {
 	// audit⁹ HIGH-5 fix: nil 检 — cm nil → 业务 nil deref; ch nil → ch.asAny() nil deref.
 	if cm == nil {
@@ -314,14 +336,25 @@ func RegisterChannel[T any](cm *ChannelManager, ch *Channel[T]) error {
 	return cm.register(ch.asAny())
 }
 
-// register 是内部 anyChannel 注册——不导出避免用户绕过类型保护。
-func (cm *ChannelManager) register(ch anyChannel) error {
-	cm.mu.Lock()
-	defer cm.mu.Unlock()
-	name := ch.name()
+// 通道名同时用作存档映射的键和投递中的字符串。两处都必须能原样通过 JSON 编码。
+func validateChannelName(name string) error {
 	if name == "" {
 		return fmt.Errorf("channel name must not be empty")
 	}
+	if !utf8.ValidString(name) {
+		return fmt.Errorf("channel name %q is not valid UTF-8", name)
+	}
+	return nil
+}
+
+// register 是内部 anyChannel 注册——不导出避免用户绕过类型保护。
+func (cm *ChannelManager) register(ch anyChannel) error {
+	name := ch.name()
+	if err := validateChannelName(name); err != nil {
+		return err
+	}
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
 	if existing, ok := cm.channels[name]; ok {
 		// 同名重复注册：检查类型一致——一致是无害幂等，不一致是 bug
 		if !typesEqual(existing.typeRep(), ch.typeRep()) {

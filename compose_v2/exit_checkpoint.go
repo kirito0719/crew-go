@@ -283,9 +283,8 @@ func flushNote(ctx context.Context, f func(context.Context)) {
 
 // exitStaleCheck 是 Run 出口的陈旧写回检查（开了守卫才有）：读当前档是一次 read 类出口存储调用，判断在读之外，
 // 要记的日志收进 notes。读报错（含宽限到点）按读失败放行（judgeStale）；检查没做成（预算用完没发、读档 panic）
-// 时返回 notDone，调用方记一条告警、照常写档或清档（见不变量 2）。ownEpoch 非空时，槽里是这一代就认作
-// 自己写的（见 judgeStale）。
-func exitStaleCheck(ctx context.Context, cfg *runOptions, cm *ChannelManager, op, ownEpoch string, notes *exitNotes) (staleErr, notDone error) {
+// 时返回 notDone，调用方记一条告警、照常写档或清档（见不变量 2）。attempt 记录结果未确认的本次写入。
+func exitStaleCheck(ctx context.Context, cfg *runOptions, cm *ChannelManager, op string, attempt *Checkpoint, notes *exitNotes) (staleErr, notDone error) {
 	need, note := staleProbe(cfg, cm, op)
 	notes.add(note)
 	if !need {
@@ -305,7 +304,7 @@ func exitStaleCheck(ctx context.Context, cfg *runOptions, cm *ChannelManager, op
 	if err != nil {
 		cur, loadErr = nil, err // 读报错（带着宽限到点的标注）
 	}
-	staleErr, note = judgeStale(cfg, cm, op, cur, loadErr, ownEpoch)
+	staleErr, note = judgeStale(cfg, cm, op, cur, loadErr, attempt)
 	notes.add(note)
 	return staleErr, nil
 }
@@ -329,7 +328,7 @@ func persistTerminalCheckpoint(ctx context.Context, cfg *runOptions, cm *Channel
 		needCheck, note := staleProbe(cfg, cm, "save-terminal")
 		notes.add(note)
 		if needCheck {
-			err, note = judgeStale(cfg, cm, "save-terminal", current, nil, "")
+			err, note = judgeStale(cfg, cm, "save-terminal", current, nil, nil)
 			notes.add(note)
 		}
 	}
@@ -383,10 +382,10 @@ func (p *exitPurge) failure() error {
 }
 
 // purgeExitSlot 核对当前分区及存档世代后条件清档。可选的陈旧探测用尽预算时，
-// 后端仍需在删除前核对完整子树。ownEpoch 指本次出口结果未确认的写档世代。
-func purgeExitSlot(ctx context.Context, cfg *runOptions, cm *ChannelManager, reason, staleOp, ownEpoch string, verifyOnly bool) *exitPurge {
+// 后端仍需在删除前核对完整子树。attempt 指本次出口结果未确认的写档快照。
+func purgeExitSlot(ctx context.Context, cfg *runOptions, cm *ChannelManager, reason, staleOp string, attempt *Checkpoint, verifyOnly bool) *exitPurge {
 	p := &exitPurge{reason: reason}
-	staleErr, notDone := exitStaleCheck(ctx, cfg, cm, staleOp, ownEpoch, &p.notes)
+	staleErr, notDone := exitStaleCheck(ctx, cfg, cm, staleOp, attempt, &p.notes)
 	if staleErr != nil {
 		p.staleErr = staleErr
 		return p
@@ -400,7 +399,7 @@ func purgeExitSlot(ctx context.Context, cfg *runOptions, cm *ChannelManager, rea
 	}
 	if verifyOnly {
 		p.staleErr = exitStorageOp(ctx, exitOpRead, "verify deferred checkpoint cleanup", func(c context.Context) error {
-			_, err := checkpointCleanupScope(c, cfg, cm, ownEpoch)
+			_, err := checkpointCleanupScope(c, cfg, cm, attempt)
 			return err
 		})
 		if p.staleErr != nil && !errors.Is(p.staleErr, ErrCheckpointStale) && !errors.Is(p.staleErr, ErrTaskLeaseLost) {
@@ -411,7 +410,7 @@ func purgeExitSlot(ctx context.Context, cfg *runOptions, cm *ChannelManager, rea
 	p.deleted = true
 	p.delErr = exitStorageOp(ctx, exitOpDelete, "checkpoint purge", func(c context.Context) error {
 		var err error
-		p.count, p.duration, err = deleteCpSubtree(c, cfg, cm, ownEpoch)
+		p.count, p.duration, err = deleteCpSubtree(c, cfg, cm, attempt)
 		return err
 	})
 	switch {

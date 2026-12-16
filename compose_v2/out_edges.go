@@ -85,7 +85,7 @@ func evalOutEdges(ctx context.Context, g *Graph, from NodeID, chs Channels, ph c
 	return targets, nil
 }
 
-// validateSendDirectives 校验成员 from 经 SendFrom 发出的目标与私有输入。目标必须是图里注册过的节点（EndNode 与空串
+// validateSendDirectives 校验成员 from 经 SendFrom 发出的目标、共享写入名与私有输入。目标必须是图里注册过的节点（EndNode 与空串
 // 跳过不投递）。跟条件边返回的目标同一条判据、同一个处置——图里没有的节点、起点 sentinel 是图定义错，重跑必然一样
 // ⟹ `%w ErrRunAborted`（不重试 + Run 出口清 cp 子树），算在这个成员名下、在提交之前。
 //
@@ -93,13 +93,22 @@ func evalOutEdges(ctx context.Context, g *Graph, from NodeID, chs Channels, ph c
 // 跑不动的目标，每次续跑原地再炸（实测）。
 func validateSendDirectives(g *Graph, cm *ChannelManager, from NodeID, directives []SendDirective) error {
 	for i, d := range directives {
-		if d.Target == "" || d.Target == EndNode {
+		if ignoredSendTarget(d.Target) {
 			continue
 		}
 		if _, ok := g.nodes[d.Target]; !ok {
 			return fmt.Errorf(
 				"%w: node %q 的第 %d 条 SendFrom 投递目标 %q 不是图里注册过的节点（StartNode 入口 sentinel 也不能作投递目标; graph nodes: %d）",
 				ErrRunAborted, from, i, d.Target, len(g.nodes))
+		}
+		// 共享写入到下一超步才归并，名字却可能先落档。不能让 JSON 转码改变写入目标。
+		for _, w := range d.Payload {
+			if w == nil {
+				continue
+			}
+			if err := validateChannelName(w.channelName()); err != nil {
+				return fmt.Errorf("%w: node %q send %d to %q payload: %w", ErrRunAborted, from, i, d.Target, err)
+			}
 		}
 		if len(d.Input) > 0 {
 			if err := cm.validateSendInput(d.Input); err != nil {

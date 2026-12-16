@@ -28,7 +28,13 @@ func hasResumeAdmission(ctx context.Context, sid, ns, taskID string) bool {
 // 保留存档供诊断或显式放弃。它同时匹配 [ErrCheckpointNotResumable]。
 var ErrCheckpointResumeUnconfirmed = fmt.Errorf("%w: previous resume outcome is unconfirmed", ErrCheckpointNotResumable)
 
-// PrepareResumeCheckpoint 核对当前档和准入预期，并为目标槽生成新世代。
+// 已有工作不能被其他来源接管。同一世代的副本也必须完整一致，无论缺少进度的是哪一侧。
+func mustMatchResumeSource(current, source *Checkpoint) bool {
+	return current.HasResumableWork() || current != nil && source != nil && current.Epoch != "" && current.Epoch == source.Epoch
+}
+
+// PrepareResumeCheckpoint 核对当前档和准入预期的完整内容，并为目标槽生成新世代。
+// 目标仍有工作或与来源共用非空世代时，还会核对来源与目标是否相同。
 // 提交时仍须确保当前档未被改变。空预期允许在空槽中恢复导出的快照。
 func PrepareResumeCheckpoint(sid, ns string, current, expected, source *Checkpoint) (*Checkpoint, error) {
 	if sid == "" {
@@ -49,7 +55,7 @@ func PrepareResumeCheckpoint(sid, ns string, current, expected, source *Checkpoi
 	if current != nil && current.GraphID != "" && source.GraphID != "" && current.GraphID != source.GraphID {
 		return nil, ErrGraphIDConflict
 	}
-	if current.HasResumableWork() && !sameStoredCheckpoint(current, source) {
+	if mustMatchResumeSource(current, source) && !sameStoredCheckpoint(current, source) {
 		return nil, ErrCheckpointStale
 	}
 	claimed := *source

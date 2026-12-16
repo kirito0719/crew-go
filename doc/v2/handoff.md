@@ -486,7 +486,9 @@ h := agent_v2.NewHandoffAgent(
 
 ### 8.2 按来源限定目标与按次暂停
 
-`WithHandoffTargets("front", "billing", "support")` 将 front 的出站目标限定为 billing 和 support。`WithHandoffTargets("billing")` 让 billing 接手后自行作答。来源和目标使用 `AddAgent` 的注册名。未配置的来源可转向所有已注册成员。模型候选还需通过 `WithHandoffTransfer()` 启用框架工具。[配置与校验](../../agent_v2/handoff_agent.go)
+配置 `WithHandoffTargets` 后，策略身份按完整注册名单的原始字节计算。实际接手的名字必须是有效 UTF-8，避免 JSON 存档、转交信号或跨轮状态把名字改成另一个候选。框架从授予名单和工具枚举中排除无法原样保存的名字。合法的 `U+FFFD` 和等价 JSON 转义仍可用于转交。[断点、续跑与转交回归](../../agent_v2/handoff_resume_identity_test.go)
+
+`WithHandoffTargets("front", "billing", "support")` 将 front 的出站目标限定为 billing 和 support。`WithHandoffTargets("billing")` 让 billing 接手后自行作答。来源和目标使用 `AddAgent` 的注册名。未配置名单的来源可转向注册名为有效 UTF-8 的所有成员。模型候选还需通过 `WithHandoffTransfer()` 启用框架工具。[配置与校验](../../agent_v2/handoff_agent.go)
 
 `h.Run(ctx, session, input, agent_v2.WithHandoffPaused())` 暂停这次调用的新转交。续跑时用 `agent_v2.WithResumeHandoffPaused()`。暂停或空名单会隐藏模型转交工具、拒绝程序化转交，并跳过确定性退回。已提交到工具账的转交仍会投递，接手者的新决定继续受本次暂停约束。并发会话可各自选择是否暂停。[冷续跑与并发回归](../../agent_v2/handoff_policy_test.go)
 

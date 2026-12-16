@@ -348,29 +348,14 @@ func WithFreshRun() RunOption {
 	}
 }
 
-// WithStaleWriteGuard 开启**陈旧写回检测**：Run 载入 cp 后、写回前，先确认槽里
-// 的 cp 仍是自己载入的那一代；若已被别人推进，返 ErrCheckpointStale 而不是覆盖。
+// WithStaleWriteGuard 在常规写档前检查槽的世代和内容。目标已被推进或替换时，
+// 返回 [ErrCheckpointStale]。默认关闭。续跑领取和条件清理始终核对存档，不依赖这个选项。
 //
-// **解决什么**：同一 sessionID 被并发 Run/Resume（两个进程副本同时处理同一会话）
-// 时，双方各自载入同一份 cp、各自执行、各自写回——后写的静默覆盖先写的，**两边
-// 都返回成功**，事后无从察觉。开启后至少有一方拿到明确错误。
+// 自动载入时，空槽也会建立基线。显式导入到空槽按空槽检查。使用 [WithFreshRun]
+// 或读到没有世代号的旧档时，领取或写入前没有可比世代。成功领取或写入后以新快照为基线。
 //
-// **它不阻止副作用双跑**（这一点必须清楚）：检测发生在写回时，那时两个副本都已
-// 执行完毕，有副作用的节点该跑的都跑了。它只把最坏的"静默"变成"可见"。真要不
-// 双跑，得在调用方保证同一 sessionID 串行——会话亲和路由 / 分布式锁 / 队列。
-//
-// **检测非原子**：框架在 SaveNS 前读一次比对，读与写之间仍有窗口，理论上两个副本
-// 可能都通过检测。这把静默覆盖的概率大幅压低但不为零；要真原子需要 Checkpointer
-// 后端支持条件写（`UPDATE ... WHERE epoch = ?`），那是 backend 的能力、不在本
-// option 范围内。
-//
-// **默认关闭**：不开时框架照常写 Epoch 字段但不读取，行为与引入前完全一致。
-//
-// **新开的 Run 没有基线**：基线是这次 Run 载入（续跑 / auto-load）的那一代；带「新开」信号的 Run
-// （[WithFreshRun]、`agent_v2` 的顶层 Run 恒如此）没有载入，守卫要等本次第一次写成功、基线推到自己写的那一代
-// 之后才生效，第一次写本身不校验。于是默认的 exit 档（只在出口写一次）下新开的 Run 全程不受保护——成功清理时还会
-// 把槽里别人的挂起档一并删掉；sync / async 档从本次第二次写起受保护。同一个 sid 上两个任务并发本身违反「一枚
-// RunID 只服务一个任务」的契约，这个边界正落在那里。
+// 写前检查和 SaveNS 是两次调用，读写之间仍有竞争窗口。读取失败时也可能放行。
+// 需要避免重复执行副作用时，应串行调度同一任务并为下游操作设置幂等键。
 //
 // **本 RunOption 只作用于直接调 `compose_v2.Run` 的场景**——`agent_v2` 的 9 编排各自
 // 内部拼 `[]compose_v2.RunOption`，不透传业务的 option，那条路要用
@@ -426,7 +411,8 @@ func WithRestoreSource(observe func(*Checkpoint)) RunOption {
 
 // WithResumeFrom 从带当前图存档身份的快照恢复执行。手动导出使用
 // [ChannelManager.SnapshotForGraph]，同一身份下也可复制到空的目标槽。
-// Run 在恢复前检查快照和已有的可续目标档，再注册 channel 和恢复 frontier。
+// 若目标仍有可续工作，或与来源持有相同的非空世代，内容必须一致。
+// Run 在启动钩子前确定实际使用的快照。传入的快照及存储返回值应当按只读使用。
 // 已完成且没有待答或未结算调度进度的快照以成功结束。
 func WithResumeFrom(cp *Checkpoint) RunOption {
 	return func(o *runOptions) {
@@ -831,7 +817,7 @@ func Run(ctx context.Context, g *Graph, cm *ChannelManager, opts ...RunOption) (
 			}
 			return fmt.Errorf("session %q namespace %q: %w", cfg.sessionID, cfg.graphNS, identityErr)
 		}
-		if cfg.resumeFrom != nil && rootCp.HasResumableWork() && !sameStoredCheckpoint(cfg.resumeFrom, rootCp) {
+		if cfg.resumeFrom != nil && mustMatchResumeSource(rootCp, cfg.resumeFrom) && !sameStoredCheckpoint(cfg.resumeFrom, rootCp) {
 			return fmt.Errorf("explicit resume snapshot differs from the current checkpoint: %w", ErrCheckpointStale)
 		}
 		cfg.checkpointStart = rootCp
@@ -839,6 +825,19 @@ func Run(ctx context.Context, g *Graph, cm *ChannelManager, opts ...RunOption) (
 	}
 	if err := checkResumeIdentity(); err != nil {
 		return err
+	}
+	// 校验后只使用持久层交出的只读现场，或本次导入的独立副本。启动和事件钩子
+	// 可以持有调用方的对象，不能让它们在校验后改变实际执行的队列或绕开领取。
+	if cfg.resumeFrom != nil {
+		if mustMatchResumeSource(rootCp, cfg.resumeFrom) {
+			cfg.resumeFrom = rootCp
+		} else if !cfg.checkedResumeTarget {
+			source, err := copyCheckpoint(cfg.resumeFrom)
+			if err != nil {
+				return fmt.Errorf("%w: copy resume source: %w", ErrCheckpointNotResumable, err)
+			}
+			cfg.resumeFrom = source
+		}
 	}
 	// 重开可回收进入本分区前已有的子档。启动钩子和节点执行期间新出现的档不在许可里。
 	bareFresh := readsCheckpoint && !checkpointScopeManaged && IsFreshRunCtx(ctx) && cfg.resumeFrom == nil
@@ -1029,12 +1028,12 @@ func Run(ctx context.Context, g *Graph, cm *ChannelManager, opts ...RunOption) (
 			if cfg.staleWriteGuard && readsCheckpoint && rootCp == nil {
 				cm.markCpSlotEmpty()
 			} else {
-				cm.setCpEpochBaseline(cfg.resumeFrom.Epoch)
+				cm.setCheckpointBaseline(cfg.resumeFrom, false, nil)
 			}
 		case !autoLoad:
-			cm.setCpEpochBaseline("")
+			cm.setCheckpointBaseline(nil, false, nil)
 		case rootCp != nil:
-			cm.setCpEpochBaseline(rootCp.Epoch)
+			cm.setCheckpointBaseline(rootCp, false, nil)
 		default:
 			cm.markCpSlotEmpty()
 		}
@@ -1121,7 +1120,7 @@ func Run(ctx context.Context, g *Graph, cm *ChannelManager, opts ...RunOption) (
 				// **陈旧执行者不许删别人的子树**：我基于过时状态跑出的终局失败，
 				// 不构成删掉别人成果的理由。保留 ErrRunAborted 不换成 stale——
 				// "终局失败别重试"对 caller 更要紧，陈旧只是附注。
-				purge := purgeExitSlot(ctx, cfg, cm, "abort", "purge-abort", "", false)
+				purge := purgeExitSlot(ctx, cfg, cm, "abort", "purge-abort", nil, false)
 				switch {
 				case purge.staleErr != nil:
 					// 双 %w：ErrRunAborted（"别重试"）和 ErrCheckpointStale（"你的账没记上"）
@@ -1158,7 +1157,7 @@ func Run(ctx context.Context, g *Graph, cm *ChannelManager, opts ...RunOption) (
 				}
 				runErr = np
 				if np.aborted {
-					purge := purgeExitSlot(ctx, cfg, cm, "abort", "purge-not-persisted", "", false)
+					purge := purgeExitSlot(ctx, cfg, cm, "abort", "purge-not-persisted", nil, false)
 					np.recordPurge(purge)
 					purge.report(ctx, cfg)
 				}
@@ -1203,7 +1202,7 @@ func Run(ctx context.Context, g *Graph, cm *ChannelManager, opts ...RunOption) (
 			// 陈旧写回检查与写档各是一次出口存储调用（各有各的宽限）；检查要记的日志等结论定下之后再记。
 			var notes exitNotes
 			var saveStart time.Time
-			saveErr, checkNotDone := exitStaleCheck(ctx, cfg, cm, "save", "", &notes)
+			saveErr, checkNotDone := exitStaleCheck(ctx, cfg, cm, "save", nil, &notes)
 			if checkNotDone != nil {
 				// 写档前的检查没做成：放行（拦下会丢自己的档），记一条告警
 				notes.add(func(c context.Context) {
@@ -1258,7 +1257,7 @@ func Run(ctx context.Context, g *Graph, cm *ChannelManager, opts ...RunOption) (
 			if np.aborted {
 				// 写档结果不明（宽限到点）时槽里可能就是这次写的那一代——snapshot.Epoch 在写之前铸好，清档前的检查认它
 				// 作自己的；没走到写（被检查拦下、预算用完没发）时它是空的。
-				purge = purgeExitSlot(ctx, cfg, cm, "abort", "purge-not-persisted", snapshot.Epoch, false)
+				purge = purgeExitSlot(ctx, cfg, cm, "abort", "purge-not-persisted", snapshot, false)
 				np.recordPurge(purge)
 			}
 			notes.flush(ctx)
@@ -1291,7 +1290,7 @@ func Run(ctx context.Context, g *Graph, cm *ChannelManager, opts ...RunOption) (
 		// 删除失败（含后端 panic，exitStorageOp 已记带栈的日志）只记日志，不改成功的结局（见上）；清档前的检查没做成
 		// 照常清（见不变量 2）。
 		deferred := commitRoot && cfg.graphNS == "" && defersRootCheckpointCleanup(ctx, cfg.sessionID, cfg.checkpointer)
-		purge := purgeExitSlot(ctx, cfg, cm, "success", "purge-success", "", deferred)
+		purge := purgeExitSlot(ctx, cfg, cm, "success", "purge-success", nil, deferred)
 		if purge.staleErr != nil {
 			runErr = purge.staleErr
 		} else if errors.Is(purge.delErr, ErrTaskLeaseLost) {
@@ -1696,7 +1695,7 @@ func Run(ctx context.Context, g *Graph, cm *ChannelManager, opts ...RunOption) (
 		if taskID == "" {
 			taskID = newEpoch()
 		}
-		cm.startFresh(taskID, cfg.inputDigest)
+		cm.startFresh(g.CheckpointIdentity(), taskID, cfg.inputDigest)
 		progressReady = true
 		if restartCandidate && !partitionChanged && rootCp == nil && GetOwner(ctx) == owner {
 			ctx = withCheckpointRestartScope(ctx, ctx, cfg, restartSlots)
@@ -1758,7 +1757,7 @@ func Run(ctx context.Context, g *Graph, cm *ChannelManager, opts ...RunOption) (
 			}
 			cfg.resumeClaimed, cfg.resumeInProgress = true, true
 			ctx = withResumeAdmission(ctx, cfg.sessionID, cfg.graphNS, cm.TaskID())
-			cm.setCpEpochBaseline(claimed.Epoch)
+			cm.setCheckpointBaseline(claimed, true, nil)
 		}
 		restoreRejected = false
 		progressReady = true
@@ -2103,7 +2102,7 @@ func Run(ctx context.Context, g *Graph, cm *ChannelManager, opts ...RunOption) (
 			next.frontier, isEnd = assembleFrontier(append(targets, joinTargets...))
 			// 先前已提交的成员先投递，按已经校验的顺序折叠共享 payload。
 			for _, d := range sends {
-				if d.Target == "" || d.Target == EndNode {
+				if ignoredSendTarget(d.Target) {
 					continue
 				}
 				next.frontier = append(next.frontier, FrontierMember{NodeID: d.Target, InstanceID: d.instanceID})

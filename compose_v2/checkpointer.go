@@ -124,16 +124,9 @@ type Checkpoint struct {
 	// 优先删掉。业务直接写时需自填。
 	CreatedAt int64 `json:"created_at,omitempty"`
 
-	// Epoch 是本次写入的**世代标记**——框架每次 SaveNS 前换一个新的随机 token。
-	//
-	// **用途**：`WithStaleWriteGuard()` 开启后，Run 在载入 cp 时记下它的 Epoch，
-	// 写回前比对槽里的是否仍是同一个；不是则说明**另一个副本在这中间推进过**，
-	// 返 ErrCheckpointStale 而不是静默覆盖它的成果。
-	//
-	// 世代只需判断是否变化。使用随机值可避免重启后递增计数器从头开始。
-	//
-	// **不开 guard 时它只是被写入、不被读取**——业务 backend 照常序列化即可，
-	// 无需理解它的语义。
+	// Epoch 标记一次写入。框架领取续跑或写档时生成新的随机世代，任务 ID 保持不变。
+	// 后端须原样往返。续跑准入和条件清理始终核对存档，世代相同也要比对内容。
+	// [WithStaleWriteGuard] 还会在常规写入前检查基线。
 	Epoch string `json:"epoch,omitempty"`
 
 	// TaskID 标识**这份存档属于哪一次任务**——「新开」时铸一枚，此后随存档一路带下去
@@ -478,19 +471,11 @@ func (*graphIDConflictError) Error() string { return "graph_id conflict" }
 // NonRetryable 实现 [NonRetryable]——身份冲突重跑必然一样。
 func (*graphIDConflictError) NonRetryable() {}
 
-// ErrCheckpointStale 表示**写回时发现 cp 已被别人推进**——`WithStaleWriteGuard()`
-// 开启时才可能返回。
+// ErrCheckpointStale 表示待领取、写回或清理的存档与预期不符。
+// 显式续跑、原子领取和条件清理都可能返回该错误。[WithStaleWriteGuard] 额外开启写前检查。
 //
-// 含义：本次 Run 载入 cp 后、写回前，另一个执行者（通常是并发 Resume 同一
-// sessionID 的另一个进程副本）已经写过这个槽。本次的结果**没有被写入**，因为
-// 覆盖上去会让对方的成果静默消失。
-//
-// **它不代表副作用没发生**：本次 Run 已经执行完了，有副作用的节点该跑的都跑了。
-// 拿到这个错误意味着"你和别人重复干了同一份活，且你的账没记上"——业务应据此
-// 补偿 / 告警 / 人工介入，而不是简单重试（重试只会再跑一遍副作用）。
-//
-// 根因是同一 sessionID 被并发 Run/Resume。正确的解法在**调用方**：会话亲和路由、
-// 分布式锁、或串行队列。本守卫只负责让这件事**不再静默**。
+// 来源不符可能在图启动前就被拒绝。写回或清理时才发现冲突，则可能已经产生副作用。
+// 调用方应重新核对目标任务与下游回执，避免直接重试。
 var ErrCheckpointStale = errors.New("checkpoint stale: concurrently advanced by another writer")
 
 // StaleWriteError 是 `ErrCheckpointStale` 的**结构化形态**——`errors.As` 取它拿到

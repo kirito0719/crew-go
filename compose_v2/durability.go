@@ -44,7 +44,7 @@ const (
 	// 捕获一致态后交给单 worker 后台 SaveNS，不阻塞下一超步执行（重叠 compute 与 I/O）。
 	// 单 worker + FIFO 队列保证 cp_N 先于 cp_N+1 落盘。快 + 扛崩；后台写失败经下次 submit
 	// 或 Run 出口 join 浮现并 abort（cp 写失败必须终止 run，不 swallow）。见 asyncCpWriter。
-	// **跨 goroutine 共享态有两处**：firstErr（自带 mu）+ cm.cpEpochBaseline（受 cm.mu，
+	// **跨 goroutine 共享态有两处**：firstErr（自带 mu）+ cm.cpBaseline（受 cm.mu，
 	// 由 guardedSaveNS 在 worker 里更新）——cp 本身仍是不可变快照。
 	DurabilityAsync Durability = "async"
 )
@@ -203,9 +203,9 @@ func emitCpCleanupRejected(ctx context.Context, cfg *runOptions, reason string, 
 }
 
 // deleteCpSubtree 先确认子树归属，再交给已绑定的后端原子核对整棵子树。
-func deleteCpSubtree(ctx context.Context, cfg *runOptions, cm *ChannelManager, ownEpoch string) (int32, time.Duration, error) {
+func deleteCpSubtree(ctx context.Context, cfg *runOptions, cm *ChannelManager, attempt *Checkpoint) (int32, time.Duration, error) {
 	start := time.Now()
-	scope, err := checkpointCleanupScope(ctx, cfg, cm, ownEpoch)
+	scope, err := checkpointCleanupScope(ctx, cfg, cm, attempt)
 	if err != nil {
 		return 0, time.Since(start), err
 	}
@@ -214,7 +214,7 @@ func deleteCpSubtree(ctx context.Context, cfg *runOptions, cm *ChannelManager, o
 }
 
 // checkpointCleanupScope 核对出口所见的子树是否属于已经取得存档槽的执行。
-func checkpointCleanupScope(ctx context.Context, cfg *runOptions, cm *ChannelManager, ownEpoch string) ([]NSCheckpoint, error) {
+func checkpointCleanupScope(ctx context.Context, cfg *runOptions, cm *ChannelManager, attempt *Checkpoint) ([]NSCheckpoint, error) {
 	expected, err := loadCheckpointSubtree(ctx, cfg.checkpointer, cfg.sessionID, cfg.graphNS)
 	if err != nil {
 		return nil, err
@@ -229,10 +229,8 @@ func checkpointCleanupScope(ctx context.Context, cfg *runOptions, cm *ChannelMan
 			continue
 		}
 		if slot.NS == cfg.graphNS {
-			baseline := cm.CpEpochBaseline()
-			writtenHere := cp.Epoch != "" && (cp.Epoch == ownEpoch || cp.Epoch == baseline &&
-				(cfg.resumeClaimed || taskID != "" && cp.TaskID == taskID && cfg.resumeFrom == nil))
-			if writtenHere || sameStoredCheckpoint(cfg.checkpointStart, cp) {
+			baseline := cm.cleanupBaseline(cfg.checkpointStart)
+			if sameStoredCheckpoint(baseline, cp) || attempt != nil && attempt.Epoch != "" && sameStoredCheckpoint(attempt, cp) {
 				continue
 			}
 		} else {
@@ -454,23 +452,8 @@ func (w *asyncCpWriter) closeAndJoin() error {
 	return w.firstErr
 }
 
-// checkStale 判本 Run 的世代基线是否仍与槽里一致——**写和删共用**。
-//
-// 返非 nil 即「这个槽已经不归本次 Run 负责了」，caller 应放弃本次操作。
-//
-// 判据只有一条——**「我载入时看到的那一代，现在还在吗」**，写和删一视同仁：
-//   - 守卫未开 ⟹ 恒 nil（opt-in，默认零成本）
-//   - **有**基线：拿槽里当前 cp 比世代，不同就拒。`cur == nil` 也算冲突——基线非空
-//     证明载入时槽里有东西、现在没了 ⟹ 有人删过，那正是「被推进」的一种形态（且删比
-//     覆盖更具破坏性）
-//   - **无**基线：本次比不了 ⟹ 放行。注意「载入时槽是空的」**不算**无基线——那种情况
-//     下「槽变非空」本身就是冲突信号，照样走比对（守卫能不能保护会话第一轮全看这个区分）
-//
-// ⚠️ 无基线时曾对**删除**单独拒绝过，已撤——那条极性假设「这个槽可能不归我」，而
-// `RunSession.RunID` 的契约（一枚 sid 只服务一个任务）把它定死成「归我」。理由与实测
-// 见函数体里那段和 `TestStaleWriteGuard_NoBaselineDoesNotBlockCleanup`。
-//
-// **非原子**：读与写/删之间有窗口，两个执行者可能都通过。见 WithStaleWriteGuard。
+// checkStale 为同步和异步超步写入执行可选预查。出口经 exitStaleCheck 使用同一判据。
+// 预查与 SaveNS 之间仍有竞争窗口。条件清理还要独立确认归属，由后端原子核对整棵子树。
 func checkStale(ctx context.Context, cfg *runOptions, cm *ChannelManager, op string) error {
 	need, note := staleProbe(cfg, cm, op)
 	if note != nil {
@@ -480,7 +463,7 @@ func checkStale(ctx context.Context, cfg *runOptions, cm *ChannelManager, op str
 		return nil
 	}
 	cur, curErr := cfg.checkpointer.LoadNS(ctx, cfg.sessionID, cfg.graphNS)
-	staleErr, note := judgeStale(cfg, cm, op, cur, curErr, "")
+	staleErr, note := judgeStale(cfg, cm, op, cur, curErr, nil)
 	if note != nil {
 		note(ctx)
 	}
@@ -494,31 +477,8 @@ func staleProbe(cfg *runOptions, cm *ChannelManager, op string) (needLoad bool, 
 		return false, nil
 	}
 	if cm.CpEpochBaseline() == "" && !cm.CpSlotWasEmpty() {
-		// **没有基线 ⟹ 本次比不了，写和删都放行。**
-		//
-		// 没基线 = 本 Run 既没载过这个槽、也没往里写过。这在正常路径上是**常态不是异常**：
-		// `agent_v2` 的新任务判定让每个顶层 Run 恒 `WithFreshRun`（任务隔离
-		// 要的），而 fresh run 刻意不载入。
-		//
-		// ⚠️ **这里曾经对删除单独拒绝过（「没凭据就别动别人的东西」），已撤**——那条
-		// 极性建立在「这个槽可能不归我」上，而 `RunSession.RunID` 的契约把这件事定死了：
-		// **一枚 sid 只服务一个任务，槽就是归本次 Run 的**。于是那道拒绝拒掉的全是合法
-		// 调用：实测开了守卫之后，同一个 sess 上但凡有过一次被放弃的中断，此后**每一个
-		// 完全跑成功的任务**都返 `ErrCheckpointStale`，而且不自愈。
-		//
-		// 撤掉它还有两条独立理由：
-		//   - **它在自己声称的用例上就不成立**。它要防的是「别抹掉另一个执行者正等着的
-		//     挂起存档」，可同一处境下的**写**是 fail-open 的——实测守卫开着时，A 的挂起
-		//     提问照样被 B 的写覆盖掉。拦住删、拦不住写，保不了任何东西。
-		//   - **它是「你的意图 vs 我发现的状态」型守卫**。调用方要让它不报错，得先知道
-		//     「这个 sid 底下有没有别人的挂起档」——那是框架的私有知识，而它给的出路
-		//     （换 sid / 别开守卫）调用方在开守卫那一刻并不知道该走哪条。
-		//
-		// 剩下的暴露面是「两个任务共用一枚 sid」，那是**违反契约**，框架分辨不出来
-		// （合法的崩溃恢复长得一模一样）。真解在契约那一侧：`sess.NextTask()`。
-		//
-		// **注意这里不含「载入时槽是空的」**——那种情况下「槽变非空」本身就是冲突信号，
-		// 走下面的比对分支（守卫能不能保护会话第一轮，全看这个区分）。
+		// 尚未领取或写入时，显式新开和无世代的旧档缺少可比世代。
+		// 此处只跳过预查。清理仍需确认归属。已知空槽有自己的基线，不能跳过。
 		if cfg.checkpointer == nil || cfg.sessionID == "" {
 			return false, nil
 		}
@@ -531,10 +491,8 @@ func staleProbe(cfg *runOptions, cm *ChannelManager, op string) (needLoad bool, 
 	return true, nil
 }
 
-// judgeStale 判读到的当前档（cur、curErr 是那次 LoadNS 的结果）是不是被别的执行推进过。ownEpoch 非空时，槽里
-// 是这一代就认作自己写的：Run 出口写档结果不明（宽限到点，可能已经写进去）之后清档前的检查用它，不然自己刚写的
-// 档会被当成别人写的。note 同 staleProbe。
-func judgeStale(cfg *runOptions, cm *ChannelManager, op string, cur *Checkpoint, curErr error, ownEpoch string) (staleErr error, note func(context.Context)) {
+// judgeStale 比较当前槽与本次基线。出口写档结果不明时，也允许匹配本次尝试写入的完整快照。
+func judgeStale(cfg *runOptions, cm *ChannelManager, op string, cur *Checkpoint, curErr error, attempt *Checkpoint) (staleErr error, note func(context.Context)) {
 	if curErr != nil {
 		// **fail-open 并 log**：读不到当前状态不代表有冲突。守卫是护栏不是主链路，
 		// 因一次读抖动把正常 Run 拦下来（HITL 存档直接丢）比放行更糟。
@@ -543,7 +501,11 @@ func judgeStale(cfg *runOptions, cm *ChannelManager, op string, cur *Checkpoint,
 				"session", cfg.sessionID, "ns", cfg.graphNS, "op", op, "err", curErr)
 		}
 	}
-	baseline := cm.CpEpochBaseline()
+	expected := cm.checkpointBaseline()
+	var baseline string
+	if expected != nil {
+		baseline = expected.Epoch
+	}
 	slotWasEmpty := cm.CpSlotWasEmpty()
 	if cur == nil {
 		if slotWasEmpty {
@@ -563,8 +525,8 @@ func judgeStale(cfg *runOptions, cm *ChannelManager, op string, cur *Checkpoint,
 			Detail: "槽已空 — 另一个执行者删掉了它（跑完清理或终局失败清子树）",
 		}, nil
 	}
-	if ownEpoch != "" && cur.Epoch == ownEpoch {
-		return nil, nil // 槽里是这次出口刚尝试写的那一代：写进去了，是自己的
+	if attempt != nil && attempt.Epoch != "" && sameStoredCheckpoint(cur, attempt) {
+		return nil, nil
 	}
 	if slotWasEmpty {
 		// 我载入时槽是空的，现在有东西了 ⟹ 在我执行期间有人写进来了。
@@ -576,18 +538,18 @@ func judgeStale(cfg *runOptions, cm *ChannelManager, op string, cur *Checkpoint,
 				"本次结果未落盘，副作用可能已重复发生",
 		}, nil
 	}
-	if cur.Epoch != "" && cur.Epoch != baseline {
+	if !sameStoredCheckpoint(cur, expected) {
 		return &StaleWriteError{
 			Op: op, SessionID: cfg.sessionID, NS: cfg.graphNS,
 			Baseline: baseline, Current: cur.Epoch,
-			Detail: "槽已被推进 — 另一个执行者在本次 Run 期间写过；" +
+			Detail: "槽的世代或内容已变更 — 另一个执行者在本次 Run 期间写过；" +
 				"本次结果未落盘，副作用可能已重复发生",
 		}, nil
 	}
 	return nil, nil
 }
 
-// guardedSaveNS（与它的写入那一半 writeCp）是**所有** cp 写入的统一入口——负责世代标记的判-换-写-记。
+// guardedSaveNS 为每次超步写档执行预查，再由 writeCp 写入并更新基线。
 //
 // **每个写点都要判，不只出口**：Durability=Sync/Async 每超步都写，中途那些写同样
 // 会覆盖别人的 cp。只在出口判的话，最后一次超步写已经把别人的成果盖掉了，出口那次
@@ -609,18 +571,18 @@ func guardedSaveNS(ctx context.Context, cfg *runOptions, cm *ChannelManager, cp 
 }
 
 // writeCp 是 guardedSaveNS 的写入那一半：mint 世代 + SaveNS + 更新基线，不做陈旧写回检查、不发事件。返回写入
-// 开始的时刻（发事件算耗时用）。cp.Epoch 在调用 SaveNS 之前就铸好了：写档结果不明时，槽里是不是这一代说明它
-// 写没写进去（见 judgeStale 的 ownEpoch）。
+// 开始的时刻（发事件算耗时用）。调用 SaveNS 前补齐槽的元数据，结果不明确时按完整内容核对。
 func writeCp(ctx context.Context, cfg *runOptions, cm *ChannelManager, cp *Checkpoint) (time.Time, error) {
 	if cp.Caller == nil {
 		cp.Caller = cfg.nestedCaller
 	}
-	cp.Epoch = newEpoch()
-	// **任务代号原样带过去，不重铸**——它标的是「哪一次任务」，而 Epoch 标的是
-	// 「第几次写」。混淆两者会让中断 ID 在同一次 Run 内跨超步漂（sync 档每超步写一次）。
-	if cp.TaskID == "" {
-		cp.TaskID = cm.TaskID()
+	cp.ID, cp.NS = cfg.sessionID, cfg.graphNS
+	if cp.ParentNS == "" {
+		cp.ParentNS = ParentNS(cfg.graphNS)
 	}
+	cp.Epoch = newEpoch()
+	// 任务代号由进度、终局标记或回执的生产者决定。入口就被终止时可能尚未选中任务，
+	// 此时管理器仍属于上一次运行，不能用它的代号补空值。
 	// 时间戳跟世代标记一起盖。`Cleanup`（保留最近 N 个会话）按 CreatedAt 排序，
 	// 而 `Snapshot` 产的 cp **从不带时间**——不在这盖的话它在框架路径下退化成排序
 	// 键恒等，落到 sid 字典序 tie-break；而 sid 通常是 `RunSession.RunID`（UUIDv4），
@@ -635,10 +597,14 @@ func writeCp(ctx context.Context, cfg *runOptions, cm *ChannelManager, cp *Check
 	if cp.CreatedAt == 0 {
 		cp.CreatedAt = time.Now().UnixNano()
 	}
+	nextOrigin, err := cm.publishedCheckpointOrigin(cp)
+	if err != nil {
+		return time.Now(), fmt.Errorf("identify saved checkpoint: %w", err)
+	}
 	saveStart := time.Now()
 	saveErr := cfg.checkpointer.SaveNS(ctx, cfg.sessionID, cfg.graphNS, cp)
 	if saveErr == nil {
-		cm.setCpEpochBaseline(cp.Epoch) // 我写的这代成为新基线
+		cm.setCheckpointBaseline(cp, true, nextOrigin)
 		if cfg.slotClaim != nil {
 			cfg.slotHasWork.Store(cp.HasResumableWork())
 		}

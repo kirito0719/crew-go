@@ -10,7 +10,9 @@
 
 ### 存档与历史
 
-- **升级到 Schema 27 前**，检查挂起或失败的图存档。旧版若还有 `DeferredSends`，先在原版本完成该任务，或在业务确认放弃后显式终止。旧档缺少 `deferred_send_min`，新版会返回 `compose_v2.ErrCheckpointNotResumable` 并保留原档。不要用待验队列自行补填下限。没有延迟投递的旧档不受这项限制。
+- **升级到 Schema 27 前**，检查挂起或失败的图存档。旧版 `DeferredSends` 若仍有实际投递，先在原版本完成该任务，或在业务确认放弃后显式终止。旧档缺少 `deferred_send_min`，新版会返回 `compose_v2.ErrCheckpointNotResumable` 并保留原档。不要用待验队列自行补填下限。没有延迟投递或只含空目标、`EndNode` 的旧档不受这项限制。
+- **显式续跑请传完整快照。** 目标仍有待办或两侧共用非空 `Epoch` 时，删减活动帧、待答问题或其他进度会导致拒绝。请重新读取目标档，用寻址答案续跑。自定义后端在领取和条件删除时也要核对完整内容。[快照与恢复](../v2/checkpoint.md#快照与恢复的边界)
+- **检查 UTF-8 编码。** 图节点 ID、通道名、落档的 `string` 通道值和实际接手的 Handoff 成员名都要能原样通过 JSON。模型和钩子提供的工具名及参数也要使用有效 UTF-8。已有存档若曾把非法字节替换成 `U+FFFD`，请对照原始业务记录核实目标。
 - 自定义 Checkpointer 须用整数保存 `deferred_send_min`，并把投递的发出者、目标实例、私有输入、已完成成员和后继完整往返。上线前运行 [RunCheckpointerTests](../../compose_v2/checkpointer_conformance/conformance.go)。回退前先用新版处理仍含延迟投递的任务，旧版无法核对下限。[部分提交和延迟投递](../v2/checkpoint.md#部分提交和延迟投递)
 - 顺序复用 `ChannelManager` 新开任务时，旧问题、步骤回执、待投递项和访问计数会清空，业务通道值保留。需要继续原进度时用存档恢复。需要独立数据时为每次运行创建新管理器。
 

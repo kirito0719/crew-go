@@ -3,10 +3,16 @@ package compose_v2
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"sync"
 
 	"crew-go/internal/panicerr"
 )
+
+// 空目标和结束标记不生成实例，也不消费输入或共享写入。旧存档中可能仍有这类记录。
+func ignoredSendTarget(id NodeID) bool {
+	return id == "" || id == EndNode
+}
 
 // SendDirective 节点运行时动态产生的 fan-out 指令（运行时动态 map-reduce）。
 //
@@ -65,34 +71,11 @@ type SendDirective struct {
 	// 暂停时 Input 随实例存档。值遵守 channel 的不可变约定和存档类型注册要求。
 	Input []ChannelWrite
 
-	// owner 发出本指令的节点 ID——**框架在节点 return 后 drain sink 时无条件盖写**
-	// （不导出：业务构造 SendDirective 时既填不了也不该填，伪造无效）。
-	//
-	// **为什么必须有**：部分失败超步的成功成员 A 的 sends 会存进 cp.DeferredSends
-	// 等 Resume 重放（PA-H1）。若 A 之后被降级为重跑目标（自己的 cond 报错 +
-	// CondFailRerunFrom），A 重跑会再产一份同样的 sends——框架得靠 owner 认出
-	// "哪条旧 deferred 是 A 的"并清掉，否则 Target 被调度两次（issue-95#1）。
-	owner NodeID
-
-	// ownerInstanceID **发出者自己**的实例身份（ISSUE-96）——与 owner 配对。
-	//
-	// **为什么 owner 光有 NodeID 不够**：purge"重跑成员的旧 send"用的 rerun 是个
-	// **实例集合**（`map[FrontierMember]struct{}`，成员带实例身份）——completed 那半
-	// 天然按成员匹配，deferred 这半要用同一个集合，就得能拼出完整的成员身份：
-	// owner 的 NodeID + 发出者自己的实例。少了本字段，匹配键恒是 {NodeID, ""}，
-	// 跟带身份的 rerun 成员**永远匹配不上** ⟹ 重跑成员的旧 send 一条都清不掉，
-	// Resume 时旧 send 重放叠上重跑新产 = Target 双发（实测 W 从 2 变 4）。
-	//
-	// 静态边节点发出的 send：空串（它们恒单实例，rerun 里的成员同样是 {NodeID, ""}，
-	// 匹配照样精确）。
+	// 成员提交后按发出者和实例核对延迟投递。静态发出者没有实例号。
+	owner           NodeID
 	ownerInstanceID string
 
-	// instanceID 本指令派生出的目标节点实例的**身份**（ISSUE-96）——同样由框架在
-	// drainSendSink 无条件 mint，业务填不了。
-	//
-	// **为什么 mint 在这里而不是"target 进 frontier"那一刻**：deferred send 从 cp
-	// 重放回来时**不该换新身份**——它代表的还是同一次投递。身份跟着 directive 走、
-	// 随 cp 持久化，"重跑产新的"才换新 token（那正是代际语义的来源）。
+	// instanceID 是本次投递的目标实例号，投递成功发号后随存档重放。
 	instanceID string
 }
 
@@ -111,6 +94,7 @@ type sendSink struct {
 // **必须从 NodeFunc 内调用**——否则 ctx 没有 sendSink，调用静默 noop（不报错——
 // 业务复用 NodeFunc 在框架外测试时不应崩）。
 //
+// 空目标与 EndNode 直接跳过。调用时复制 Payload 和 Input 切片，写入值本身仍需保持不可变。
 // 成功提交时框架按声明顺序调度，收尾目标在普通工作排空后执行。重复 Target 不去重
 // （caller 想要 N 个并发 worker 时按 N 次调用）。
 //
@@ -124,7 +108,11 @@ func SendFrom(ctx context.Context, directives ...SendDirective) {
 	}
 	sink.mu.Lock()
 	for _, directive := range directives {
-		directive.Input = append([]ChannelWrite(nil), directive.Input...)
+		if ignoredSendTarget(directive.Target) {
+			continue
+		}
+		directive.Input = slices.Clone(directive.Input)
+		directive.Payload = slices.Clone(directive.Payload)
 		sink.directives = append(sink.directives, directive)
 	}
 	sink.mu.Unlock()

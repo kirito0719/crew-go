@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"slices"
 	"sync"
+	"unicode/utf8"
 
 	"crew-go/internal/panicerr"
 )
@@ -122,6 +123,14 @@ func marshalValue(v any) (taggedValue, error) {
 	return taggedValue{Type: tn.(string), Data: data}, nil
 }
 
+// 通道可能在第一个节点执行前就因断点落档，不能依赖消费节点检查字符串是否可往返。
+func marshalChannelValue(v any) (taggedValue, error) {
+	if text, ok := v.(string); ok && !utf8.ValidString(text) {
+		return taggedValue{}, fmt.Errorf("channel string is not valid UTF-8")
+	}
+	return marshalValue(v)
+}
+
 // unmarshalValue 把 taggedValue 解码为 any。
 // 类型未注册返 error。
 func unmarshalValue(tv taggedValue) (any, error) {
@@ -234,9 +243,7 @@ func UnmarshalTagged(data []byte) (any, error) {
 //     + SerializedSend 的 OwnerInstanceID / InstanceID。前者让重跑成员的旧记录能按
 //     实例精确 purge，后者让 deferred send 重放出的实例保住各自身份。
 //     Restore 后按"全静态成员"工作 = 本字段引入前的语义
-//   - v9：加 Epoch——每次写 cp 换新的世代标记，供 `WithStaleWriteGuard` 判"我载入
-//     的那一代是否已被别人推进"。**向后兼容**：不开守卫时只写不读；旧 cp 无此字段
-//     时守卫读到空值即跳过比对（退化为引入前行为）
+//   - v9 加入 Epoch，每次写档生成新的世代。当前续跑准入和条件清理也核对存档内容。
 //   - v10：**frontier 成员身份内联**——`CurrentFrontier` / `CompletedFrontier` 从
 //     `[]NodeID` 改成 `[]FrontierMember{node_id, instance_id}`；
 //     `FrontierInstanceIDs` 已删（本版起不存在此字段）
@@ -347,7 +354,10 @@ func marshalChannelWrites(writes []ChannelWrite) ([]SerializedWrite, error) {
 		if w == nil {
 			continue // 对齐 ApplyAll 对 nil write 的 skip 语义
 		}
-		tv, err := marshalValue(w.valueAny())
+		if err := validateChannelName(w.channelName()); err != nil {
+			return nil, err
+		}
+		tv, err := marshalChannelValue(w.valueAny())
 		if err != nil {
 			return nil, fmt.Errorf("channel %q: %w", w.channelName(), err)
 		}
@@ -363,6 +373,9 @@ func unmarshalChannelWrites(sws []SerializedWrite) ([]ChannelWrite, error) {
 	}
 	out := make([]ChannelWrite, 0, len(sws))
 	for _, sw := range sws {
+		if err := validateChannelName(sw.Channel); err != nil {
+			return nil, err
+		}
 		v, err := unmarshalValue(taggedValue{Type: sw.Type, Data: sw.Data})
 		if err != nil {
 			return nil, fmt.Errorf("channel %q: %w", sw.Channel, err)
@@ -380,6 +393,10 @@ func unmarshalSendDirectives(sds []SerializedSend) ([]SendDirective, error) {
 	}
 	out := make([]SendDirective, 0, len(sds))
 	for _, sd := range sds {
+		// 旧版在调度时才跳过这类目标，恢复也不应解码或校验其未使用的写入。
+		if ignoredSendTarget(sd.Target) {
+			continue
+		}
 		d := SendDirective{Target: sd.Target, owner: sd.Owner, ownerInstanceID: sd.OwnerInstanceID, instanceID: sd.InstanceID}
 		var err error
 		if d.Payload, err = unmarshalChannelWrites(sd.Payload); err != nil {
@@ -398,7 +415,7 @@ func unmarshalSendDirectives(sds []SerializedSend) ([]SendDirective, error) {
 // 快照包含存档版本、任务身份、通道值和执行进度。需要用 [WithResumeFrom] 恢复时，
 // 使用 [ChannelManager.SnapshotForGraph] 绑定图身份。SaveNS 自动填 ID、NS 和 ParentNS。
 //
-// 类型未注册的 channel value 返 error——避免静默丢失。
+// 未注册类型的通道值或含非法 UTF-8 的 string 通道值会导致快照失败。
 //
 // 快照独立持有挂起问题和节点私有态的字节。将快照提交给 [Checkpointer] 后，
 // 仍需遵守后端的只读约定。
@@ -421,7 +438,7 @@ func (cm *ChannelManager) Snapshot() (*Checkpoint, error) {
 		InputDigest: cm.inputDigest,
 	}
 	for name, v := range cm.values {
-		tv, err := marshalValue(v)
+		tv, err := marshalChannelValue(v)
 		if err != nil {
 			return nil, fmt.Errorf("snapshot channel %q: %w", name, err)
 		}
@@ -608,7 +625,8 @@ func (cm *ChannelManager) Snapshot() (*Checkpoint, error) {
 
 // SnapshotForGraph 创建带编译图存档身份的快照，供 [WithResumeFrom] 恢复。
 // GraphID 填 [Graph.CheckpointIdentity]，有 frontier 或待答内容时标为 [CPStatusPending]。
-// 已完成的快照保持 [CPStatusUnset]。裸 [ChannelManager.Snapshot] 用于诊断和状态导出。
+// 已完成的快照保持 [CPStatusUnset]。同一管理器可顺序恢复本次进度的最新导出，
+// 导出不会替换已落盘的恢复来源。裸 [ChannelManager.Snapshot] 用于诊断和状态导出。
 //
 // 业务跨进程恢复时，在生产存档的一侧绑定当时的图身份：
 //
@@ -633,7 +651,76 @@ func (cm *ChannelManager) SnapshotForGraph(g *Graph) (*Checkpoint, error) {
 	if cp.HasResumableWork() {
 		cp.Status = CPStatusPending
 	}
+	if g != nil {
+		if err := cm.rememberExport(cp); err != nil {
+			return nil, err
+		}
+	}
 	return cp, nil
+}
+
+// rememberExport 只登记由本次进度导出的快照。保留原始来源，避免一次查看替换存储槽的身份。
+func (cm *ChannelManager) rememberExport(cp *Checkpoint) error {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	if !cm.hasRestored || cm.mixedRestores || cm.graphID != cp.GraphID || cm.taskID != cp.TaskID {
+		return nil
+	}
+	origin, err := checkpointRestoreOriginOf(cp)
+	if err != nil {
+		return fmt.Errorf("identify exported checkpoint: %w", err)
+	}
+	cm.exportedOrigin = &origin
+	return nil
+}
+
+// 显式快照可以直接在内存中构造。复制或比较它之前要核对所有参与写入的通道名，
+// 否则 JSON 编码会先把非法字节替换成另一个已注册的名字。
+func (cp *Checkpoint) validateChannelNames() error {
+	for name := range cp.Channels {
+		if err := validateChannelName(name); err != nil {
+			return err
+		}
+	}
+	for name := range cp.CompletedWriteOwners {
+		if err := validateChannelName(name); err != nil {
+			return err
+		}
+	}
+	check := func(writes []SerializedWrite) error {
+		for _, w := range writes {
+			if err := validateChannelName(w.Channel); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for _, writes := range cp.FrontierInputs {
+		if err := check(writes); err != nil {
+			return err
+		}
+	}
+	for _, send := range cp.DeferredSends {
+		if ignoredSendTarget(send.Target) {
+			continue
+		}
+		if err := check(send.Input); err != nil {
+			return err
+		}
+		if err := check(send.Payload); err != nil {
+			return err
+		}
+	}
+	return check(cp.PendingSendWrites)
+}
+
+// copyCheckpoint 复制整个存档，包括映射、节点状态和嵌套问题。
+func copyCheckpoint(cp *Checkpoint) (*Checkpoint, error) {
+	raw, err := MarshalCheckpoint(cp)
+	if err != nil {
+		return nil, err
+	}
+	return UnmarshalCheckpoint(raw)
 }
 
 // MarshalCheckpoint 把 cp 编码为 JSON bytes——用户存盘 / 网络传输用。
@@ -743,8 +830,10 @@ func (cm *ChannelManager) Restore(cp *Checkpoint) (err error) {
 	maps.Copy(visits, cp.NodeVisits)
 
 	// 此处以后不再调用业务解码器，也不再有可失败的校验。
+	mixed := cm.hasRestored && !cm.matchesRestoreOriginHeld(origin)
 	cm.values = values
 	cm.executionProgress = executionProgress{
+		graphID:              cp.GraphID,
 		taskID:               cp.TaskID,
 		inputDigest:          cp.InputDigest,
 		visitCount:           visits,
@@ -766,7 +855,7 @@ func (cm *ChannelManager) Restore(cp *Checkpoint) (err error) {
 		frontierInputs:       inputs,
 		instanceHighWater:    highWater,
 	}
-	cm.mixedRestores = cm.mixedRestores || (cm.hasRestored && cm.restoreOrigin != origin)
+	cm.mixedRestores = mixed
 	cm.restoreOrigin = origin
 	cm.hasRestored = true
 	return nil

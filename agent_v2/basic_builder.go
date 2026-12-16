@@ -904,11 +904,14 @@ func (b *BasicAgentBuilder) WithTurnGates(gates []TurnGateFunc, maxVetoes int) *
 	return b
 }
 
-// JSON 存档会把非法 UTF-8 字节替换为 U+FFFD，使审批和工具结果在冷续跑时换成另一个身份。
-func validateToolCallIDs(msg *schema.Message) error {
-	for i, call := range schema.GetToolCalls(msg) {
+// JSON 存档或参数解码会把非法 UTF-8 替换为 U+FFFD，改变调用身份、工具名或批准的参数。
+func validateToolCallEncoding(calls []schema.ToolCall) error {
+	for i, call := range calls {
 		if !utf8.ValidString(call.ID) {
 			return fmt.Errorf("%w: tool call %d (%q) has a non-UTF-8 ID", compose_v2.ErrRunAborted, i, call.Function.Name)
+		}
+		if !utf8.ValidString(call.Function.Name) || !utf8.ValidString(call.Function.Arguments) {
+			return fmt.Errorf("%w: tool call %d has a non-UTF-8 function name or arguments", compose_v2.ErrRunAborted, i)
 		}
 	}
 	return nil
@@ -1150,7 +1153,7 @@ func (b *BasicAgentBuilder) Compile() (*compose_v2.Graph, error) {
 				sink := &toolSelection{binding: &toolBinding{}}
 				out, err = model(withToolBindingSink(callCtx, sink), modelIn.Preamble, msgs)
 				if err == nil && out != nil {
-					err = validateToolCallIDs(out)
+					err = validateToolCallEncoding(schema.GetToolCalls(out))
 					if err == nil {
 						err = sink.bindCalls(out)
 					}
@@ -1247,7 +1250,7 @@ func (b *BasicAgentBuilder) Compile() (*compose_v2.Graph, error) {
 				return err
 			}
 			if hasModelHooks {
-				if err := validateToolCallIDs(out); err != nil {
+				if err := validateToolCallEncoding(schema.GetToolCalls(out)); err != nil {
 					hooks.OnError(callCtx, info, &schema.CommError{Code: "model_end_error", Message: err.Error()})
 					return fmt.Errorf("OnModelEnd: %w", err)
 				}
@@ -1479,6 +1482,9 @@ func (b *BasicAgentBuilder) Compile() (*compose_v2.Graph, error) {
 		if redispatched {
 			copy(toolCalls, fixedContent)
 		} else {
+			if err := validateToolCallEncoding(toolCalls); err != nil {
+				return nil, err
+			}
 			saveToolCallContent(ctx, toolCalls, schema.GetToolCalls(last))
 			if useToolMemo {
 				var err error

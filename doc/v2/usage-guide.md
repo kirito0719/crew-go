@@ -295,49 +295,26 @@ events, err := agent.Run(ctx, sess, input)
 
 ### 并发写回检测（同 sid 被两个副本处理，可选）
 
-同一 sessionID 被**并发** Run/Resume（会话被路由到两台机器 / 用户狂点两次）时：双方各自载入同一份 cp、各自执行、各自写回 —— 后写者静默覆盖先写者，**两边都返回 `err=nil`**，事后无从察觉。
+常规写入可启用 `WithStaleWriteGuard`。引擎在写档前读取目标槽，对照本次的检查基线。已有世代的目标被推进、内容被替换，或者先前的空槽已有新档，都会触发 `ErrCheckpointStale`。
 
 ```go
 err := compose_v2.Run(ctx, g, cm,
     compose_v2.WithCheckpointer(cper),
     compose_v2.WithSessionID("task-1"),
-    compose_v2.WithStaleWriteGuard(),      // 开启
+    compose_v2.WithStaleWriteGuard(),
 )
-
-// agent_v2 9 编排：**必须走 ctx**（编排内部自拼 RunOption，不透传业务的）
-ctx = compose_v2.WithStaleWriteGuardCtx(ctx)   // 嵌套子图也靠它继承
-events, err := agent.Run(ctx, sess, input)
-// ⚠️ 顶层 agent.Run 恒是「新开」，没有世代基线：默认 exit 档下这次 Run 全程不受保护
-// （成功清理时还会删掉槽里别人的挂起档）；sync / async 档从第二次写入起才受保护。
-// 两个 Run 并发撞同一 sid 本身违反 RunID 契约，真解是调用方串行化
-
-// 消费：引擎出口写档撞上陈旧写回时返 ErrCheckpointNotPersisted，中断不在链上——两者不会同时出现
 if errors.Is(err, compose_v2.ErrCheckpointStale) {
-    // 本次结果没落盘。**副作用可能已经重复发生**——补偿 / 告警 / 人工介入，
-    // 不要简单重试（重试只会再跑一遍副作用）
+    // 核对目标任务及下游回执，再决定如何处理。
 }
+
+// agent_v2 编排和嵌套图通过上下文继承写前检查。
+ctx = compose_v2.WithStaleWriteGuardCtx(ctx)
+events, err := agent.Run(ctx, sess, input)
 ```
 
-**它做什么、不做什么**（别当成"开了就安全"）：
-
-| | |
-|---|---|
-| ✅ 做到 | 让**同一 ns 内**"我读到那代之后被人推进过"不再静默——至少一方拿到明确错误 |
-| ❌ 做不到 | **阻止副作用双跑**。检测在写回时，那时两个副本都执行完了 |
-| ❌ 做不到 | **原子**。read-then-write 有窗口，两副本可能都通过 |
-| ❌ 做不到 | **跨层看见冲突**。多层编排每层各自载入、各自比对，子层的基线就是它**刚读到的那代**——检测窗口只覆盖本层"读到写"这一段。父层被拒时子层已落盘的也不回滚（盘上会留下父子来自不同副本的组合）|
-| ❌ 做不到 | **管 cp 以外的写**。判定点全在 cp 上；Handoff 的控制权转交、StoreMemory 的记忆都经 `store.Store` 在**图内**落盘，早于出口判定——Run 返 stale 时它们可能已经生效了 |
-
-**真解在调用方**：会话亲和路由 / 分布式锁 / 串行队列。上层 `agui` 和 `a2a/server` 已各自拒绝同 threadID/taskID 并发，走那两条路通常不需要本 option。
-
-**其它要点**：
-- **默认关闭**；`Checkpoint.Epoch` 世代标记**无条件写入**（不开时只写不读）。业务自研 backend 照常序列化即可，**漏了守卫会静默失效**（conformance 有断言把关）。
-- **覆盖 5 个判定点**：3 个 cp 写点（出口 + `Durability=Sync` 每超步 + Async worker）+ 成功清理前 + 终局失败清子树前。删比覆盖更不可逆——删掉的可能是另一个执行者的 HITL 存档。
-- ⚠️ **开了之后，一个跑成功、无中断、无业务错的 Run 也可能返 stale**（成功清理时发现槽被推进）：本次执行整个建立在过时状态上，"成功"本身就可疑。
-- **`WithFreshRun` 会让守卫整个失效**（两者同开时）：freshRun 刻意不载入，没有基线可比，写回一路放行。打在**已占用**的 sid 上就是静默覆盖别人的存档——而那恰恰是守卫号称要防的后果。要"重头跑"又要防冲突，先 `DeleteSubtree` 清干净再跑。
-- **`WithResumeFrom` fork 到的目标 sid 必须是干净的**。槽里已经有别人的 cp 时，基线（caller 给的那代）跟槽里那代对不上 → 判 stale + 本次不落盘。fork 前先 `DeleteSubtree`，或换一个没用过的 sid。
-- **拿到 stale 之后别 Resume**。`Resume` 会载入盘上那份（也就是**对方**的）状态接着跑，产出一个混合结果而且 `err=nil`——比原来的静默覆盖更难察觉。要么补偿后重开会话，要么人工介入。
-- **三条静默失效路径**（都有 log）：无基线（全新 Run 正常；Resume 时可能是旧 cp 无 Epoch 或 backend 漏序列化）/ 槽里 Epoch 为空（对手跑旧代码）/ `LoadNS` 报错时 fail-open（护栏不是主链路，因一次读抖动拦掉 HITL 存档更糟）。
+- **常规写入**默认关闭写前检查。自动载入空槽也有基线。显式新开或读取无世代旧档时，成功领取或写档后才有可比世代。预查失败可能放行，检查和写入之间仍有竞争窗口。
+- **续跑和清理**始终核对存档。显式快照与目标不匹配时，图可能在任何节点执行前就返回 `ErrCheckpointStale`。原子领取或条件清理也可能返回这个错误。即使 `Epoch` 相同，也要核对内容。
+- **冲突处置**先确认当前任务、挂起问题和下游回执。出口才发现冲突时，副作用可能已经发生。请串行调度同一任务，为外部写入设置幂等键。自定义后端需要完整保存 `Epoch` 及执行状态。[并发保护](checkpoint.md#6-并发保护)
 
 ### 工具执行审批（HITL 权限层，BasicAgent，可选）
 

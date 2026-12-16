@@ -3,6 +3,7 @@ package agent_v2
 import (
 	"context"
 	"fmt"
+	"unicode/utf8"
 
 	"crew-go/compose_v2"
 	"crew-go/hook"
@@ -143,7 +144,15 @@ func (b *HandoffAgentBuilder) WithAgentHooks(h hook.Hooks) *HandoffAgentBuilder 
 	return b
 }
 
-// Compile 编译为 compose_v2.Graph。
+// 注册名单可以逐字节区分。选中的接手者会写入信号、存档和跨轮状态，必须能原样通过 JSON。
+func checkHandoffName(name string) error {
+	if !utf8.ValidString(name) {
+		return fmt.Errorf("%w: handoff target %q is not valid UTF-8", compose_v2.ErrRunAborted, name)
+	}
+	return nil
+}
+
+// Compile 编译为 compose_v2.Graph。每跳实际接手的成员名必须是有效 UTF-8。
 func (b *HandoffAgentBuilder) Compile() (*compose_v2.Graph, error) {
 	if b.stepFn == nil {
 		return nil, fmt.Errorf("handoff_agent: step fn required (call WithStepFn)")
@@ -194,6 +203,9 @@ func (b *HandoffAgentBuilder) Compile() (*compose_v2.Graph, error) {
 		// compose_v2.WithInitialWrites 写 active=持久值/initial（doc/v2/handoff.md §7 入口路由）。
 		if active == "" {
 			active = b.initialName
+		}
+		if err := checkHandoffName(active); err != nil {
+			return nil, err
 		}
 		// **模型 B**：每跳 input 恒为原始用户输入——转交后新 active 靠共享 session 历史
 		// 看前序处理（doc/v2/handoff.md §8 input 语义）。模型 A 的"上一跳 output 接力"已删。
@@ -255,6 +267,9 @@ func (b *HandoffAgentBuilder) Compile() (*compose_v2.Graph, error) {
 			// 跳数耗尽 → exhausted
 			writes = append(writes, compose_v2.Write(handoffAgentExhaustedCh, true))
 			return writes, nil
+		}
+		if err := checkHandoffName(nextTarget); err != nil {
+			return nil, err
 		}
 		writes = append(writes,
 			compose_v2.Write(handoffAgentActiveCh, nextTarget),

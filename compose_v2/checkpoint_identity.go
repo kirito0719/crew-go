@@ -1,8 +1,10 @@
 package compose_v2
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 )
@@ -184,6 +186,9 @@ func (g *Graph) CheckCheckpointIdentity(cp *Checkpoint) error {
 	if err := g.validateCheckpointSchedule(cp); err != nil {
 		return checkpointTargetRejection(err, cp)
 	}
+	if err := cp.validateChannelNames(); err != nil {
+		return checkpointTargetRejection(fmt.Errorf("%w: namespace %q: %w", ErrCheckpointNotResumable, cp.NS, err), cp)
+	}
 	if _, err := validateCheckpointInstances(cp); err != nil {
 		return checkpointTargetRejection(err, cp)
 	}
@@ -246,36 +251,88 @@ func cloneCheckpointQuestions(pending []*AskQuery) []*AskQuery {
 	return out
 }
 
-type checkpointRestoreOrigin struct {
+type checkpointCoordinates struct {
 	graphID, taskID, epoch, runID, namespace string
-	snapshot                                 [sha256.Size]byte
+}
+
+func (cp *Checkpoint) coordinates() checkpointCoordinates {
+	return checkpointCoordinates{graphID: cp.GraphID, taskID: cp.TaskID, epoch: cp.Epoch, runID: cp.ID, namespace: cp.NS}
+}
+
+type checkpointRestoreOrigin struct {
+	checkpointCoordinates
+	snapshot [sha256.Size]byte
+}
+
+// 数据库可以重排 JSON 对象，尤其是响应约束和节点状态中的原始 JSON。
+// 对象键排序，数组保留次序。保留数字原文，不能把相邻的 64 位序号舍入成同一个值。
+func checkpointDigest(data []byte) ([sha256.Size]byte, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var value any
+	if err := dec.Decode(&value); err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	canonical, err := json.Marshal(value)
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	return sha256.Sum256(canonical), nil
 }
 
 func checkpointRestoreOriginOf(cp *Checkpoint) (checkpointRestoreOrigin, error) {
-	origin := checkpointRestoreOrigin{
-		graphID: cp.GraphID, taskID: cp.TaskID, epoch: cp.Epoch, runID: cp.ID, namespace: cp.NS,
+	data, err := MarshalCheckpoint(cp)
+	if err != nil {
+		return checkpointRestoreOrigin{}, err
 	}
-	// 手工导出的快照可能没有后端写入世代，同一任务可导出多份内容。
-	if cp.Epoch == "" {
-		data, err := MarshalCheckpoint(cp)
-		if err != nil {
-			return checkpointRestoreOrigin{}, err
-		}
-		origin.snapshot = sha256.Sum256(data)
-	}
-	return origin, nil
+	digest, err := checkpointDigest(data)
+	return checkpointRestoreOrigin{checkpointCoordinates: cp.coordinates(), snapshot: digest}, err
 }
 
 func sameCheckpointSnapshot(before, after *Checkpoint) bool {
-	if before == nil || after == nil {
-		return before == after
+	// 后端交出的快照按只读使用。自动载入时经常就是同一个对象。
+	if before == after {
+		return true
 	}
-	first, err := checkpointRestoreOriginOf(before)
+	if before == nil || after == nil || before.coordinates() != after.coordinates() {
+		return false
+	}
+	first, err := MarshalCheckpoint(before)
 	if err != nil {
 		return false
 	}
-	second, err := checkpointRestoreOriginOf(after)
-	return err == nil && first == second
+	second, err := MarshalCheckpoint(after)
+	if err != nil {
+		return false
+	}
+	if bytes.Equal(first, second) {
+		return true
+	}
+	left, err := checkpointDigest(first)
+	if err != nil {
+		return false
+	}
+	right, err := checkpointDigest(second)
+	return err == nil && left == right
+}
+
+// 已恢复的管理器可以接管自己发布的下一份可续进度。终局标记、子图回执和执行中的
+// 领取记录只更新本次写入基线。调用方在存储成功后才提交此来源。
+func (cm *ChannelManager) publishedCheckpointOrigin(cp *Checkpoint) (*checkpointRestoreOrigin, error) {
+	if !cp.Status.Resumable() {
+		return nil, nil
+	}
+	cm.mu.RLock()
+	track := cm.hasRestored && !cm.mixedRestores
+	cm.mu.RUnlock()
+	if !track {
+		return nil, nil
+	}
+	origin, err := checkpointRestoreOriginOf(cp)
+	if err != nil {
+		return nil, err
+	}
+	return &origin, nil
 }
 
 func (cm *ChannelManager) checkRestoreOrigin(cp *Checkpoint) error {
@@ -288,10 +345,20 @@ func (cm *ChannelManager) checkRestoreOrigin(cp *Checkpoint) error {
 	if err != nil {
 		return RejectCheckpointIdentity(cp, "cannot verify channel manager restore origin")
 	}
-	if cm.mixedRestores || cm.restoreOrigin != origin {
+	if !cm.matchesRestoreOriginHeld(origin) {
+		if !cm.mixedRestores && origin.epoch != "" && origin.checkpointCoordinates == cm.restoreOrigin.checkpointCoordinates {
+			return checkpointTargetRejection(fmt.Errorf("%w: checkpoint contents changed within epoch %q in namespace %q",
+				ErrCheckpointNotResumable, origin.epoch, origin.namespace), cp)
+		}
 		return RejectCheckpointIdentity(cp, "channel manager already contains state restored from a different checkpoint")
 	}
 	return nil
+}
+
+// 手工预载与 Run 准入使用同一判据。调用方持有读锁或写锁。导出副本不替换最近的落盘来源。
+func (cm *ChannelManager) matchesRestoreOriginHeld(origin checkpointRestoreOrigin) bool {
+	return !cm.mixedRestores && (cm.restoreOrigin == origin ||
+		cm.exportedOrigin != nil && *cm.exportedOrigin == origin)
 }
 
 // appendCheckpointIdentityRejections 只收图身份拒绝，避免其他分支的中断或终局信号改写冲突语义。

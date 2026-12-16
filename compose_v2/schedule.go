@@ -204,7 +204,7 @@ func (g *Graph) validateCheckpointSchedule(cp *Checkpoint) error {
 		return err
 	}
 	for _, send := range cp.DeferredSends {
-		if send.Target == "" || send.Target == EndNode {
+		if ignoredSendTarget(send.Target) {
 			continue
 		}
 		if err := checkNode(send.Target); err != nil {

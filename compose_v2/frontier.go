@@ -230,7 +230,9 @@ func validateCheckpointInstances(cp *Checkpoint) (uint64, error) {
 	// 带图身份的存档可直接进入执行器，省略版本也必须验证来源和目标。
 	// 无图身份的早期手工快照可单独还原供诊断，Schema 8 起已有实例字段。
 	requireDelivery := cp.GraphID != "" || cp.SchemaVer >= 8
+	hasDelivery := false
 	for _, sd := range cp.DeferredSends {
+		hasDelivery = hasDelivery || !ignoredSendTarget(sd.Target)
 		if requireDelivery {
 			completed := static[sd.Owner]
 			if sd.OwnerInstanceID != "" {
@@ -258,7 +260,8 @@ func validateCheckpointInstances(cp *Checkpoint) (uint64, error) {
 	}
 	// 已离队的旧号一定早于本批最小号，即便当前帧全为静态节点也能识别。
 	// 不能从待验的队列补填丢失的下限。无图身份的旧快照仍可单独解码作诊断。
-	if cp.GraphID != "" || cp.SchemaVer >= 27 || cp.DeferredSendMin != 0 {
+	// 旧版只含空目标或结束标记时，没有要重放的实例。仍保留上面核对过的发号水位。
+	if (cp.GraphID != "" && hasDelivery) || cp.SchemaVer >= 27 || cp.DeferredSendMin != 0 {
 		if first := minDeferredSendInstance(cp.DeferredSends); first != cp.DeferredSendMin {
 			return 0, fmt.Errorf("%w: namespace %q deferred send minimum %d does not match saved sequence %d",
 				ErrCheckpointNotResumable, cp.NS, first, cp.DeferredSendMin)
