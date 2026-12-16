@@ -44,7 +44,13 @@ CREW_TEST_PROVIDER=openai go test -count=1 -tags=integration -v -timeout=15m -ru
 CREW_TEST_PROVIDER=onepaas go test -count=1 -tags=integration -v -timeout=15m -run '^TestAdv_' ./example/tutorial ./example/decision/trajectory_eval
 ```
 
-这次复核的 15 项真模型用例包括 12 个教学场景和 3 项业务对照。以下命令在本机运行对应的场景和断言，并模拟 TLS 握手期间断连、HTTP 403 和响应截断，无需模型凭据。
+上面两个包涵盖 12 个真模型教学场景、6 组对照评测和 1 个 [Handoff 连续恢复用例](../../example/decision/trajectory_eval/handoff_resume_live_test.go)。单独复查 Checkpoint 和 Resume 时，显式选用 `onepaas` 或 `openai`。用例在审批和选择区域时各关闭一次 SQLite，重新打开后按原问题 ID 补答。日志应显示转交模型调用 1 次、专员模型调用 2 次。工具先提问、再接收答案，实际读取 1 次，获批调用与回执在送模时配对 1 次。结束后该会话应无残留存档。
+
+```bash
+CREW_TEST_PROVIDER=onepaas go test -race -count=1 -tags=integration -v -timeout=4m -run '^TestAdv_HandoffApprovalResume$' ./example/decision/trajectory_eval
+```
+
+以下命令无需凭据，覆盖教学 mock、编排、Code Mode 和记忆纠错的本地对照，以及 TLS 握手断连、HTTP 403 和响应截断。真模型用例的结果单独记录。
 
 ```bash
 go test -count=1 -race -tags=integration -run '(_Mock$|^TestAdv_Transport|^Test(OrchestrationComparison|CodeModeComparison|MemoryCorrectionComparison)$)' ./example/tutorial ./example/decision/trajectory_eval ./example/internal/testllm
@@ -208,7 +214,7 @@ CLAUDE.md 已明：**不引入 mock 框架**（gomock / mockery 等都不用）�
 
 ### 当前覆盖
 
-主要分两层（按 [smoke-test-recipes.md](./smoke-test-recipes.md)）：
+除了下列单元测试和[本地冒烟](./smoke-test-recipes.md)，[真模型集成测试](#使用-openai-和-onepaas-跑真模型用例)还覆盖 Handoff 转交后连续两次从 SQLite 恢复。单跑 `make test` 不会触发模型调用。
 
 **单元测试**（`agent_v2/*_test.go` + `compose_v2/*_test.go`）：
 - `agent_v2/sequential_agent_test.go::TestSequentialAgent_HITLResume` — Continue + 单 entry + Sequential + ask_user
