@@ -267,6 +267,9 @@ type checkpointRestoreOrigin struct {
 // 数据库可以重排 JSON 对象，尤其是响应约束和节点状态中的原始 JSON。
 // 对象键排序，数组保留次序。保留数字原文，不能把相邻的 64 位序号舍入成同一个值。
 func checkpointDigest(data []byte) ([sha256.Size]byte, error) {
+	if ordered, ok := orderedCheckpoint(data); ok {
+		return sha256.Sum256(ordered), nil
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
 	var value any

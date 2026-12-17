@@ -105,9 +105,10 @@ crew-go/
 ```bash
 make test              # 根模块及 redis、sql、a2a/zk 的默认测试
 make test-integration  # 启用 integration 标签，运行 example 下匹配 TestAdv 的测试
+make test-live         # 严格验收真模型，默认使用 OnePaaS，需提前配置网关和密钥
 ```
 
-默认测试无需外部服务，部分用例使用本地监听端口。`go test ./...` 在仓库根目录只覆盖根模块。`make test-integration` 也会运行匹配的 mock 测试，真模型用例需要相应凭据。
+默认测试无需外部服务，部分用例使用本地监听端口。`go test ./...` 在仓库根目录只覆盖根模块。`make test-integration` 包含 mock，未指定服务时允许部分用例跳过。需要逐项确认真模型确实有响应时，使用 [`make test-live`](doc/description/testing-conventions.md#使用-openai-和-onepaas-跑真模型用例)。
 
 - [冒烟测试速查 smoke-test-recipes](doc/description/smoke-test-recipes.md)
 - [测试规约 testing-conventions](doc/description/testing-conventions.md)

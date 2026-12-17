@@ -37,9 +37,9 @@ func TestMain(m *testing.M) {
 }
 
 // requireAPIKey 使用明确指定的测试服务，默认优先千问，其次 DeepSeek。
-func requireAPIKey(t *testing.T) string {
+func requireAPIKey(t *testing.T) testllm.Factory {
 	t.Helper()
-	return testllm.Provider(t)
+	return testllm.LiveFactory(t, testllm.Provider(t))
 }
 
 // ctx60s 返回 60 秒超时的 context。
@@ -59,10 +59,10 @@ func ctx300s(t *testing.T) context.Context {
 }
 
 // newLLM 为当前教学用例创建真实客户端。
-func newLLM(provider string) model.ChatModel { return testllm.New(provider, 0) }
+func newLLM(provider testllm.Factory) model.ChatModel { return provider(0) }
 
 // newBasicAgentV2 快速创建只带 system prompt 的 v2 BasicAgent。
-func newBasicAgentV2(provider, name, system string) agent_v2.Agent {
+func newBasicAgentV2(provider testllm.Factory, name, system string) agent_v2.Agent {
 	return basicAgentWithModel(newLLM(provider), name, system)
 }
 

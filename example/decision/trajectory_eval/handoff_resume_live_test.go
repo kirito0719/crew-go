@@ -6,7 +6,6 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,8 +16,6 @@ import (
 	"crew-go/schema"
 	"crew-go/tool"
 )
-
-const ticketReceipt = "RCP-8731"
 
 // 只在模型入口观察，避免把钩子执行或恢复旧答复算成新请求。
 type handoffTrace struct {
@@ -41,34 +38,29 @@ func (m handoffModel) WithTools(tools []*schema.ToolInfo) (model.ChatModel, erro
 }
 
 func (m handoffModel) Stream(ctx context.Context, in []*schema.Message, opts ...model.Option) (*schema.StreamReader[*schema.Message], error) {
-	m.trace.observe(in)
+	if err := m.trace.observe(in); err != nil {
+		return nil, err
+	}
 	return m.ChatModel.Stream(ctx, in, opts...)
 }
 
 func (m handoffModel) Generate(ctx context.Context, in []*schema.Message, opts ...model.Option) (*schema.Message, error) {
-	m.trace.observe(in)
+	if err := m.trace.observe(in); err != nil {
+		return nil, err
+	}
 	return m.ChatModel.Generate(ctx, in, opts...)
 }
 
-func (p *handoffTrace) observe(in []*schema.Message) {
+func (p *handoffTrace) observe(in []*schema.Message) error {
 	p.calls.Add(1)
 	if p.approvedID == "" {
-		return
+		return nil
 	}
-	found := false
-	for _, msg := range in {
-		if msg == nil {
-			continue
-		}
-		for _, call := range schema.GetToolCalls(msg) {
-			if call.ID == p.approvedID && call.Function.Name == "lookup_ticket" {
-				found = true
-			}
-		}
-		if found && msg.Role == schema.RoleTool && schema.GetToolResultID(msg) == p.approvedID && strings.Contains(schema.MessageText(msg), ticketReceipt) {
-			p.paired.Add(1)
-		}
+	if err := checkTicketPair(in, p.approvedID); err != nil {
+		return err
 	}
+	p.paired.Add(1)
+	return nil
 }
 
 // TestAdv_HandoffApprovalResume 让真模型先转交，再发起工单查询。审批和选区各暂停一次。
@@ -158,8 +150,8 @@ func TestAdv_HandoffApprovalResume(t *testing.T) {
 	if entries.Load() != 2 || reads.Load() != 1 || desk.paired.Load() != 1 || front.calls.Load() != 1 || desk.calls.Load() != 2 {
 		t.Fatal("模型调用、工单查询或回执配对次数错误")
 	}
-	if final == nil || !strings.Contains(schema.MessageText(final), ticketReceipt) {
-		t.Fatalf("续跑重复执行或未交付原工单回执，终答 %v", final)
+	if final == nil || final.Role != schema.RoleAssistant || !correctTicketReceipt(schema.MessageText(final)) {
+		t.Fatalf("续跑未原样交付唯一工单回执，终答 %q", schema.MessageText(final))
 	}
 	if slots, err := store.LoadAllInSession(ctx, sid); err != nil || len(slots) != 0 {
 		t.Fatalf("完成后残留 %d 个存档，错误 %v", len(slots), err)

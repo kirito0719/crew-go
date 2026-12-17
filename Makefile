@@ -3,11 +3,12 @@
 # 测试分两层：
 #   - test-unit         运行各模块的默认测试，无需外部服务，部分用例监听本机端口。
 #   - test-integration  开启 integration tag，运行 example 下匹配 TestAdv 的用例（含 mock）。
-#                       真模型用例按各自要求读取 API key，缺失时跳过。
+#                       未选择服务时部分用例会跳过。显式指定的服务要求配置可用。
+#   - test-live         真模型验收，跳过或缺少成功响应均返回非零。
 #
 # 详细规约见 doc/description/testing-conventions.md。
 
-.PHONY: test test-unit test-integration test-all build vet lint cover tag
+.PHONY: test test-unit test-integration test-live test-all build vet lint cover tag
 
 # 默认 test 对应 GitLab CI 的 test job。
 test: test-unit
@@ -23,6 +24,10 @@ test-unit:
 # 总超时 600s 容纳 PlanAgent / ReflectAgent 等多轮场景累积耗时。
 test-integration:
 	go test -tags=integration -v -run TestAdv -timeout 600s ./example/...
+
+# 显式真模型验收。默认 OnePaaS，每个指定用例都必须实际请求模型并通过。
+test-live:
+	go run ./example/internal/livetest
 
 # 组合运行默认测试和教学集成测试。
 test-all: test-unit test-integration

@@ -37,14 +37,21 @@ CREW_SQL_MYSQL_DSN='crew_test:crew_test@tcp(127.0.0.1:3306)/crew_test?parseTime=
 
 示例自动加载 crew-go 根目录的 `.env`，已导出的环境变量优先。已有其他项目的可用配置时，可在测试进程中注入所选服务对应的密钥及原网关地址。Qwen 真模型验收优先显式指定 `CREW_TEST_PROVIDER=onepaas`，使用 `PAAS_API_KEY` 和 `PAAS_BASE_URL`。需要核对百炼官方端点时另跑 `CREW_TEST_PROVIDER=qwen`，使用 `QWEN_API_KEY`。直连返回 `AllocationQuota.FreeTierOnly` 时，将额度问题记在直连项下，继续通过 OnePaaS 验证 Qwen。
 
-从仓库根目录运行下面两条命令，可分别看到两个服务的结果。`-count=1` 禁用 Go 测试结果缓存。每个服务内，编排对照的三组使用相同模型和相同的单次试验预算。教学包也包含名称带 `Mock` 的独立回归。
+**真模型验收用 `make test-live`**。从仓库根目录运行，未指定服务时使用 OnePaaS。仅支持 `onepaas` 和 `openai`。以下命令分别演示全量、单项和指定服务的选跑方式，实际调用会消耗模型额度。
 
 ```bash
-CREW_TEST_PROVIDER=openai go test -count=1 -tags=integration -v -timeout=15m -run '^TestAdv_' ./example/tutorial ./example/decision/trajectory_eval
-CREW_TEST_PROVIDER=onepaas go test -count=1 -tags=integration -v -timeout=15m -run '^TestAdv_' ./example/tutorial ./example/decision/trajectory_eval
+make test-live
+CREW_LIVE_CASES=TestAdv_HandoffApprovalResume make test-live
+CREW_TEST_PROVIDER=openai CREW_LIVE_CASES=TestAdv_06_HandoffAgent,TestAdv_HandoffApprovalResume make test-live
 ```
 
-上面两个包涵盖 12 个真模型教学场景、6 组对照评测和 1 个 [Handoff 连续恢复用例](../../example/decision/trajectory_eval/handoff_resume_live_test.go)。单独复查 Checkpoint 和 Resume 时，显式选用 `onepaas` 或 `openai`。用例在审批和选择区域时各关闭一次 SQLite，重新打开后按原问题 ID 补答。日志应显示转交模型调用 1 次、专员模型调用 2 次。工具先提问、再接收答案，实际读取 1 次，获批调用与回执在送模时配对 1 次。结束后该会话应无残留存档。
+[验收清单](../../example/internal/livetest/main.go)包含 12 个教学场景、6 组对照评测和 1 个 [Handoff 连续恢复用例](../../example/decision/trajectory_eval/handoff_resume_live_test.go)。`CREW_LIVE_CASES` 接受以逗号分隔的完整顶层测试名，未设置或为空时运行全部。入口启用 `-count=1 -race`，覆盖 `GOFLAGS` 中的 `-run` 和 `-skip`。每个顶层用例都要开始并通过，且[模型客户端](../../example/internal/testllm/provider_integration.go)至少收到一次 HTTP 200。计数按顶层用例汇总，同一组内的固定对照可以不调用模型。此清单不含 A2A 等独立冒烟。
+
+跳过用例或其子测试（`SKIP`）、缺项（`MISSING`）、无终态（`INCOMPLETE`）、通过但没有成功响应记录（`NO_RESPONSE`）和失败（`FAIL`）均使命令返回非零。缺少必要配置时报告 `BLOCKED`。用例失败、没有 HTTP 200 且至少一次请求遇到传输错误、无响应或 HTTP 401、403、429 时也标为 `BLOCKED`。构建失败或测试进程异常同样返回非零。
+
+`make test-integration` 仍包含 mock，未指定服务时允许部分用例跳过。直接运行编排对照和连续恢复用例时，显式指定不受支持的服务会报错。仅在支持直连的教学用例和冒烟中使用 `qwen` 或 `deepseek`。
+
+连续恢复用例在审批和选择区域时各关闭一次 SQLite，重新打开后按原问题 ID 补答。转交模型调用 1 次、专员模型调用 2 次。工具先提问、再接收答案，实际读取 1 次。送模时核对工单号、获批调用 ID、结果顺序和唯一回执，终答去掉首尾空白后应精确等于该编号。结束后该会话应无残留存档。以下命令可单独查看 Go 测试日志。
 
 ```bash
 CREW_TEST_PROVIDER=onepaas go test -race -count=1 -tags=integration -v -timeout=4m -run '^TestAdv_HandoffApprovalResume$' ./example/decision/trajectory_eval
@@ -249,8 +256,17 @@ done
 
 核对授权生效和撤销时机、快照与原对象的隔离、失败恢复前后的进度、实例号的规范编码和取值范围、不同调用的答复归属、分批作答后的真实执行次数以及私有态的分层。发现可复现输入后，先用生成的种子单独验证，再将触发条件保留为回归。
 
+### Checkpoint 摘要一致性和性能
+
+[差分测试和基准](../../compose_v2/checkpoint_digest_internal_test.go)把合成 JSON 嵌入实际存档，比较原有标准库算法与当前算法的摘要、是否报错及输入是否保持不变。基准中的 `origin` 覆盖序列化和摘要计算，`restore` 包含新建通道管理器、注册通道和恢复。两者都不含数据库和网络开销。
+
+```bash
+go test ./compose_v2 -run '^$' -fuzz '^FuzzCheckpointDigest$' -fuzztime=60000x -parallel=3
+go test ./compose_v2 -run '^$' -bench '^BenchmarkCheckpointOrigin$' -benchmem -benchtime=400ms -count=3
+```
+
 ## 参考
 
 - CLAUDE.md "测试" / "交付纪律" 段落（本文档为其细化版）
 - ISSUE-51 / ISSUE-52（推动本规约成文的两个 issue）
-- Makefile `test-unit` / `test-integration` 两个 target
+- [Makefile](../../Makefile) 的 `test-unit`、`test-integration` 和 `test-live`

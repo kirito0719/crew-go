@@ -68,7 +68,8 @@ func TestAdv_TransportHTTPAndBodyEOF(t *testing.T) {
 	defer s.Close()
 	tr := s.Client().Transport.(*http.Transport).Clone()
 	defer tr.CloseIdleConnections()
-	client := &http.Client{Transport: handshakeTransport{tr}, Timeout: 5 * time.Second}
+	probe := &responseCounter{base: tr}
+	client := &http.Client{Transport: handshakeTransport{probe}, Timeout: 5 * time.Second}
 	res, err := client.Get(s.URL + "/status")
 	if err != nil {
 		t.Fatal(err)
@@ -89,5 +90,9 @@ func TestAdv_TransportHTTPAndBodyEOF(t *testing.T) {
 	_, err = client.Get(s.URL + "/headers")
 	if !isEOF(err) || strings.Contains(err.Error(), "tls handshake") {
 		t.Fatalf("握手成功后的断连被误归因：%v", err)
+	}
+	// 403 和响应头前的断连各阻塞一次。正文截断已收到 200，仍由模型用例判定失败。
+	if probe.responses.Load() != 1 || probe.blocked.Load() != 2 {
+		t.Fatalf("响应计数错误，HTTP 200 为 %d，阻塞为 %d", probe.responses.Load(), probe.blocked.Load())
 	}
 }

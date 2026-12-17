@@ -19,11 +19,14 @@ func liveComparisonClient(t *testing.T) (string, string, model.ChatModel) {
 	t.Helper()
 	envloader.Load()
 	switch strings.TrimSpace(os.Getenv("CREW_TEST_PROVIDER")) {
-	case "", "qwen", "deepseek":
+	case "":
 		t.Skip("指定 CREW_TEST_PROVIDER=openai 或 onepaas 运行真模型编排对照")
+	case "openai", "onepaas":
+	default:
+		t.Fatalf("真模型编排对照不支持 CREW_TEST_PROVIDER=%q，请使用 openai 或 onepaas", os.Getenv("CREW_TEST_PROVIDER"))
 	}
 	provider := testllm.Provider(t)
-	llm := testllm.New(provider, trialOutputTokens)
+	llm := testllm.LiveFactory(t, provider)(trialOutputTokens)
 	config := model.RequestConfig(llm)
 	if config == nil || config.ModelName == "" {
 		t.Fatal("缺少对照实验使用的模型名")
