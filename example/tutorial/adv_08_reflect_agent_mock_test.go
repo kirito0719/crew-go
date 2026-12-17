@@ -52,13 +52,13 @@ func TestAdv_08_ReflectAgent_Mock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run 失败: %v", err)
 	}
-	out := agent_v2.FinalMessage(events)
+	out := agent_v2.FinalMessageByAgent(events, "proposal_review")
 	if out == nil {
 		t.Fatal("nil")
 	}
 	hit, _ := sess.GetValue("eval_hit")
 	t.Logf("关键词: %v 最终: %.200s", hit, out.Content)
-	if !strings.Contains(out.Content, "选型") || !strings.Contains(out.Content, "监控") {
+	if hit != "5/5" || actorStub.calls != 2 || out.Annotations["reflect_goal_matched"] != true || out.Annotations["reflect_rounds"] != 2 || !strings.Contains(out.Content, "选型") || !strings.Contains(out.Content, "监控") {
 		t.Errorf("最终方案应含完整关键词，实际 %q", out.Content)
 	}
 }
@@ -101,5 +101,77 @@ func TestAdv_SimulationReflectReviewCost(t *testing.T) {
 			}
 			t.Logf("模型调用 %d，每次 1 单位；人工复核 %d，每次 5 单位；合计 %d", calls, reviews, calls+5*reviews)
 		})
+	}
+}
+
+func TestProposalReview(t *testing.T) {
+	const proposal = "架构分层，选型 Go，数据模型订单，接口 REST，QPS 10000，监控延迟，灾备双活"
+	rejected := schema.AssistantMessage("approved")
+	rejected.Annotations = map[string]any{"goal_matched": false}
+	for _, tc := range []struct {
+		name            string
+		drafts, reviews []*schema.Message
+		reason          string
+	}{
+		{"通过", []*schema.Message{schema.AssistantMessage(proposal)}, []*schema.Message{schema.AssistantMessage("approved")}, ""},
+		{"改进", []*schema.Message{schema.AssistantMessage("初稿"), schema.AssistantMessage(proposal)}, []*schema.Message{schema.AssistantMessage("缺少技术选型"), schema.AssistantMessage("approved")}, ""},
+		{"一直未通过", []*schema.Message{schema.AssistantMessage(proposal)}, []*schema.Message{schema.AssistantMessage("缺少细节")}, "not approved"},
+		{"结构化否决", []*schema.Message{schema.AssistantMessage(proposal)}, []*schema.Message{rejected}, "not approved"},
+		{"目标数字后缀", []*schema.Message{schema.AssistantMessage(strings.Replace(proposal, "10000", "100000", 1))}, []*schema.Message{schema.AssistantMessage("approved")}, "proposal missing target QPS"},
+		{"未经核对就通过", []*schema.Message{schema.AssistantMessage("未完成")}, []*schema.Message{schema.AssistantMessage("approved")}, "proposal missing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repeated := func(outputs []*schema.Message) *stubModel {
+				i := 0
+				return &stubModel{reply: func(_, _ string, _ []*schema.Message) *schema.Message {
+					m := *outputs[min(i, len(outputs)-1)]
+					i++
+					return &m
+				}}
+			}
+			actor, reviewer, coach := repeated(tc.drafts), repeated(tc.reviews), repeated([]*schema.Message{schema.AssistantMessage("给出量化数据和选型依据")})
+			err := runProposal(ctx60sMock(t), actor, reviewer, coach)
+			if tc.reason == "" && err != nil || tc.reason != "" && (err == nil || !strings.Contains(err.Error(), tc.reason)) {
+				t.Fatalf("评审结果不符 %v", err)
+			}
+			want := len(tc.drafts)
+			if tc.reason == "not approved" {
+				want = 4
+			}
+			if actor.calls != want || reviewer.calls != want || coach.calls != want-1 {
+				t.Fatalf("实际轮数 %d、%d、%d", actor.calls, reviewer.calls, coach.calls)
+			}
+		})
+	}
+}
+
+func TestProposalEvidence(t *testing.T) {
+	const goal = "订单系统"
+	const draft = "架构选型、数据模型、接口、监控、灾备 QPS 10000"
+	final := schema.AssistantMessage(draft)
+	final.Annotations = map[string]any{"reflect_goal_matched": true, "reflect_rounds": 2}
+	const review = "原始目标：订单系统\n\n待评估方案：\n" + draft + "\n\n请评估"
+	writer := &modelTurns{inputs: []string{goal, "原始目标：订单系统\n\n上一轮你的回答：\n" + draft + "\n\n评审反馈：\n监控\n\n请改进"}, outputs: []string{draft, draft}}
+	reviewer := &modelTurns{inputs: []string{review, review}, outputs: []string{"选型", "approved"}}
+	coach := &modelTurns{inputs: []string{"原始目标：订单系统\n\n待改进方案：\n" + draft + "\n\n评审意见：\n选型\n\n请改进"}, outputs: []string{"监控"}}
+	check := func() error { return checkProposal(goal, writer, reviewer, coach, final) }
+	if err := check(); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"reflect_goal_matched", "reflect_rounds"} {
+		original := final.Annotations[key]
+		delete(final.Annotations, key)
+		if err := check(); err == nil {
+			t.Errorf("缺少 %s 仍通过", key)
+		}
+		final.Annotations[key] = original
+	}
+	for _, input := range []*string{&writer.inputs[1], &coach.inputs[0]} {
+		original := *input
+		*input = review
+		if err := check(); err == nil {
+			t.Error("把草稿本身的关键词当作了反馈")
+		}
+		*input = original
 	}
 }

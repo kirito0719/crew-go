@@ -51,6 +51,10 @@ CREW_TEST_PROVIDER=openai CREW_LIVE_CASES=TestAdv_06_HandoffAgent,TestAdv_Handof
 
 [教学用例](../../example/tutorial/)还会核对实际执行过程。退款用例核对查单、库存、退款三步以及取消原因和唯一回执。翻译检查三份分支产出和合并结果。循环检查 Go 代码块内有可解析的非空 `sum` 函数，并核对末行整数评分与会话记录。路由检查数据库专家的答复，转交检查前台、分诊、急诊的顺序和接收回执。钩子用例用本地工具模拟网关探测，核对首个工具的目标、执行次数和生命周期。以上检查不评价译文质量，也不会执行模型生成的 Go 代码。
 
+[顺序编排](../../example/tutorial/adv_02_sequential_agent_test.go)检查后两阶段收到的标注和原文，以及最终报告中的两条结论。[候选描述和工具路由](../../example/tutorial/adv_05_routing_checks_test.go)同时核对分类器看到的候选和专家收到的原问题。[Graph](../../example/tutorial/adv_09_graph_agent_test.go)核对准备节点的指令、助手消息角色、整数结果和父图交付。
+
+[Plan](../../example/tutorial/adv_07_plan_agent_test.go) 只为本次 Run 保存开发计划，要求 4 到 6 步覆盖架构、开发、测试和部署。每步完成后检查专家的助手答复。[Reflect](../../example/tutorial/adv_08_reflect_agent_test.go) 核对每轮稿件、评审和改进意见，最后一稿必须得到明确的 `approved`，且父图的 `reflect_goal_matched` 为真、`reflect_rounds` 与实际轮数相同。评审用完预算时也可能返回正文，不能仅凭正文判断通过。
+
 `make test-integration` 仍包含 mock，未指定服务时允许部分用例跳过。直接运行编排对照和连续恢复用例时，显式指定不受支持的服务会报错。仅在支持直连的教学用例和冒烟中使用 `qwen` 或 `deepseek`。
 
 连续恢复用例在审批和选择区域时各关闭一次 SQLite，重新打开后按原问题 ID 补答。转交模型调用 1 次、专员模型调用 2 次。工具先提问、再接收答案，实际读取 1 次。送模时核对工单号、获批调用 ID、结果顺序和唯一回执，终答去掉首尾空白后应精确等于该编号。结束后该会话应无残留存档。以下命令可单独查看 Go 测试日志。

@@ -1,5 +1,3 @@
-//go:build integration
-
 package tutorial_test
 
 // ──────────────────────────────────────────────────────────────────
@@ -26,12 +24,6 @@ import (
 	"crew-go/model"
 	"crew-go/schema"
 )
-
-func TestAdv_09_GraphAgent(t *testing.T) {
-	if err := runGraphQuestion(t, newLLM(requireAPIKey(t))); err != nil {
-		t.Fatal(err)
-	}
-}
 
 func TestAdv_09_GraphAgent_Mock(t *testing.T) {
 	llm := &stubModel{reply: func(_ string, user string, _ []*schema.Message) *schema.Message {
@@ -63,7 +55,9 @@ func runGraphQuestion(t *testing.T, llm model.ChatModel) error {
 	t.Helper()
 
 	// 节点内被调的真 LLM sub-agent：强制锚定输出格式
+	var turns modelTurns
 	answerer := agent_v2.NewBasicAgent(
+		agent_v2.WithHooks(&turns),
 		agent_v2.WithName("graph_answerer"),
 		agent_v2.WithSystemPrompt(`回答用户问题。回答必须以 "ANSWER: " 开头（大写、半角冒号、一个空格），后接计算得出的整数，不要单位或解释。`),
 		agent_v2.WithModel(llm),
@@ -93,9 +87,9 @@ func runGraphQuestion(t *testing.T, llm model.ChatModel) error {
 		if err != nil {
 			return nil, err
 		}
-		final := agent_v2.FinalMessage(events)
-		if final == nil {
-			final = schema.AssistantMessage("")
+		final := agent_v2.FinalMessageByAgent(events, "graph_answerer")
+		if final == nil || final.Role != schema.RoleAssistant {
+			return nil, fmt.Errorf("missing graph answerer response")
 		}
 		return []compose_v2.ChannelWrite{compose_v2.Write(outputCh, final)}, nil
 	})
@@ -122,17 +116,27 @@ func runGraphQuestion(t *testing.T, llm model.ChatModel) error {
 	defer cancel()
 	events, err := ga.Run(ctx, agent_v2.NewRunSession(), schema.UserMessage("2 加 3 等于几？"))
 	if err != nil {
-		t.Fatalf("GraphAgent.Run: %v", err)
+		return fmt.Errorf("graph run: %w", err)
 	}
-	final := agent_v2.FinalMessage(events)
-	if final == nil || strings.TrimSpace(final.Content) == "" {
-		t.Fatal("无终答")
+	if err := turns.oneInput("graph_answerer", "请只用一句话回答下面的问题，并在答案里写出计算结果数字：2 加 3 等于几？"); err != nil {
+		return err
+	}
+	final := agent_v2.FinalMessageByAgent(events, "adv09_graph")
+	if final == nil || final.Role != schema.RoleAssistant || schema.MessageText(final) != turns.outputs[0] {
+		return fmt.Errorf("graph did not deliver answerer output")
 	}
 	t.Logf("=== [GraphAgent 终答] ===\n%s", final.Content)
 
 	// 对最终交付的完整算式结果判分，避免其他整数或小数也含数字 5。
-	if strings.TrimRight(final.Content, " \t\r\n") != "ANSWER: 5" {
+	if strings.TrimRight(schema.MessageText(final), " \t\r\n") != "ANSWER: 5" {
 		return fmt.Errorf("需要 ANSWER: 前缀和正确的整数结果，收到 %q", final.Content)
 	}
 	return nil
+}
+
+func TestGraphRejectsUserEcho(t *testing.T) {
+	llm := toolScenario(schema.UserMessage("ANSWER: 5"))
+	if err := runGraphQuestion(t, llm); err == nil || !strings.Contains(err.Error(), "missing assistant response") || llm.calls != 1 {
+		t.Fatalf("用户回显未被正确拒绝，调用 %d 次，错误 %v", llm.calls, err)
+	}
 }

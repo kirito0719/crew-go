@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"crew-go/agent_v2"
+	"crew-go/hook"
 	"crew-go/schema"
 )
 
@@ -43,46 +44,84 @@ func newDevelopmentAgent(plannerAgent agent_v2.Agent, experts map[string]agent_v
 	return agent_v2.NewPlanAgent(
 		newDevelopmentPlanner(plannerAgent, experts),
 		agent_v2.PlanName("feature_dev_pipeline"),
+		agent_v2.WithPlanHooks(developmentHook{}),
 		agent_v2.WithSubAgents(experts),
 		agent_v2.WithExecInputBuilder(execInputBuilder),
 	).SetExecutor(experts["developer"])
 }
 
+// 这条教学流程只在单次 Run 内重用计划。并发调用同一 Agent 时，
+// 各自的 plan 节点只能读取本次调用解析成功的步骤。
+type developmentHook struct{ hook.NoOpHooks }
+type developmentKey struct{}
+type developmentRun struct{ steps []agent_v2.PlanStep }
+
+func (developmentHook) OnAgentStart(ctx context.Context, _ *hook.AgentInfo, _ *hook.AgentInput) (context.Context, error) {
+	return context.WithValue(ctx, developmentKey{}, &developmentRun{}), nil
+}
+
 func newDevelopmentPlanner(plannerAgent agent_v2.Agent, experts map[string]agent_v2.Agent) agent_v2.Planner {
-	var cachedSteps []agent_v2.PlanStep
 	return func(ctx context.Context, sess *agent_v2.RunSession, input string, executed []agent_v2.ExecutedStep) ([]agent_v2.PlanStep, string, error) {
+		run, ok := ctx.Value(developmentKey{}).(*developmentRun)
+		if !ok {
+			return nil, "", errors.New("missing development run")
+		}
 		if len(executed) == 0 {
-			events, err := plannerAgent.Run(ctx, sess, schema.UserMessage(input))
+			events, err := agent_v2.RunSubAgent(ctx, "planner", plannerAgent, schema.UserMessage(input))
 			if err != nil {
 				return nil, "", fmt.Errorf("planner: %w", err)
 			}
-			msg := agent_v2.FinalMessage(events)
-			if msg == nil {
-				return nil, "", errors.New("planner nil")
+			msg := agent_v2.FinalMessageByAgent(events, plannerAgent.Name())
+			if msg == nil || msg.Role != schema.RoleAssistant {
+				return nil, "", errors.New("missing development plan")
 			}
-			cachedSteps = cachedSteps[:0]
-			for _, line := range strings.Split(msg.Content, "\n") {
-				line = strings.TrimSpace(line)
-				if line == "" {
-					continue
-				}
-				body, tagged := strings.CutPrefix(line, "[")
-				role, desc, closed := strings.Cut(body, "]")
-				role, desc = strings.TrimSpace(role), strings.TrimSpace(desc)
-				if !tagged || !closed || experts[role] == nil || desc == "" {
-					return nil, "", fmt.Errorf("invalid development step %q", line)
-				}
-				cachedSteps = append(cachedSteps, agent_v2.PlanStep{Description: desc, SubAgentName: role})
+			steps, err := parseDevelopmentSteps(schema.MessageText(msg), experts)
+			if err != nil {
+				return nil, "", err
 			}
-			if len(cachedSteps) < 4 || len(cachedSteps) > 6 {
-				return nil, "", fmt.Errorf("expected four to six development steps, got %d", len(cachedSteps))
-			}
+			run.steps = steps
 		}
 		for i, step := range executed {
-			if i >= len(cachedSteps) || step.Agent != cachedSteps[i].SubAgentName || step.Step != cachedSteps[i].Description || strings.TrimSpace(step.Result) == "" {
+			if i >= len(run.steps) || step.Agent != run.steps[i].SubAgentName || step.Step != run.steps[i].Description || strings.TrimSpace(step.Result) == "" {
 				return nil, "", fmt.Errorf("unexpected development step result at position %d: %+v", i+1, step)
 			}
 		}
-		return cachedSteps[len(executed):], "", nil
+		// ExecutedStep 只保留结果文本。在安排下一步之前，核对刚完成的专家实际交付的角色和正文。
+		if len(executed) > 0 {
+			last := executed[len(executed)-1]
+			reply := agent_v2.FinalMessageByAgent(sess.Events(), last.Agent)
+			if reply == nil || reply.Role != schema.RoleAssistant || schema.MessageText(reply) != last.Result {
+				return nil, "", fmt.Errorf("missing assistant result from %q", last.Agent)
+			}
+		}
+		return run.steps[len(executed):], "", nil
 	}
+}
+
+func parseDevelopmentSteps(text string, experts map[string]agent_v2.Agent) ([]agent_v2.PlanStep, error) {
+	steps := make([]agent_v2.PlanStep, 0, 6)
+	assigned := make(map[string]bool, len(experts))
+	for line := range strings.SplitSeq(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		body, tagged := strings.CutPrefix(line, "[")
+		role, desc, closed := strings.Cut(body, "]")
+		role, desc = strings.TrimSpace(role), strings.TrimSpace(desc)
+		if !tagged || !closed || experts[role] == nil || desc == "" {
+			return nil, fmt.Errorf("invalid development step %q", line)
+		}
+		assigned[role] = true
+		steps = append(steps, agent_v2.PlanStep{Description: desc, SubAgentName: role})
+	}
+	if len(steps) < 4 || len(steps) > 6 {
+		return nil, fmt.Errorf("expected four to six development steps, got %d", len(steps))
+	}
+	for _, name := range []string{"architect", "developer", "tester", "devops"} {
+		if !assigned[name] {
+			return nil, fmt.Errorf("development plan missing role %q", name)
+		}
+	}
+	return steps, nil
 }

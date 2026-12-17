@@ -62,14 +62,6 @@ func newBasicAgentV2(provider testllm.Factory, name, system string) agent_v2.Age
 	return basicAgentWithModel(newLLM(provider), name, system)
 }
 
-func basicAgentWithModel(llm model.ChatModel, name, system string) agent_v2.Agent {
-	return agent_v2.NewBasicAgent(
-		agent_v2.WithName(name),
-		agent_v2.WithSystemPrompt(system),
-		agent_v2.WithModel(llm),
-	)
-}
-
 // mustFinalMessageV2 从 v2 事件列表提取最终消息，失败则 t.Fatal。
 func mustFinalMessageV2(t *testing.T, events []*agent_v2.AgentEvent) *schema.Message {
 	t.Helper()
@@ -78,12 +70,4 @@ func mustFinalMessageV2(t *testing.T, events []*agent_v2.AgentEvent) *schema.Mes
 		t.Fatal("FinalMessage 返回 nil")
 	}
 	return out
-}
-
-// minInt 返回两个整数中的较小值。
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }

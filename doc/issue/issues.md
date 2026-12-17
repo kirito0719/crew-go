@@ -1074,9 +1074,9 @@ eino 走全量注入（赌 LLM attention），crew-go 现状是两头不靠的�
 
 ### A 已实现（2026-04-18）
 
-- [compose/plan.go](../../compose/plan.go)：`Planner` 新签名带 `executed` 入参；图结构 `plan ↔ exec` 循环；conditional edge 在 plan 节点判断 `Done` 路由 END
-- [compose/llm_planner.go](../../compose/llm_planner.go)：内置 `NewLLMPlanner(model, ...)`，借 `plan` / `respond` 两个信号 tool 通过 tool_call 强制结构化输出（对齐 eino，`tool_choice=required` 禁止裸文本）
-- 想退化"一次规划 + 线性"的用户：在 Planner 闭包里缓存首次结果按 executed 切片返剩余（零 LLM 成本），`example/orchestration/plan_chat/main.go` 和 `example/adv_07_plan_agent_test.go` 都用此模式
+- [PlanAgent](../../agent_v2/plan_agent.go) 每步完成后把 `executed` 交给 `Planner`，只派发剩余计划的第一步。返回空计划时[结束循环](../../agent_v2/plan_builder.go)。
+- [内置规划器](../../agent_v2/llm_planner.go)通过 `plan` 和 `respond` 工具区分规划与最终答复。
+- [一次规划后逐步执行](issue-45-plan-step-deps-and-auto-compact.md#只生成一次计划并逐步执行)时，每次 Run 独立保存计划。共享可变闭包会让并发任务错用对方的步骤。
 - 不再考虑 `PlanStep.DependsOn []int`：依赖由 LLM 在下一次 replan 时根据 executed 动态决定，无需前置 DAG 声明
 
 ### B 临时落地（2026-04-17）

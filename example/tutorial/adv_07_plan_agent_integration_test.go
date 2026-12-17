@@ -21,7 +21,7 @@ func TestAdv_07_PlanAgent(t *testing.T) {
 				"示例：\n"+
 				"[architect] 设计用户认证模块的数据模型和接口\n"+
 				"[developer] 实现 JWT Token 生成和验证逻辑\n"+
-				"只输出步骤列表，一步一行。",
+				"四种角色每种至少安排一步。只输出步骤列表，一步一行。",
 		),
 		agent_v2.WithModel(newLLM(provider)),
 	)
@@ -43,6 +43,9 @@ func TestAdv_07_PlanAgent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PlanAgent 运行失败: %v", err)
 	}
-	out := mustFinalMessageV2(t, events)
+	out := agent_v2.FinalMessageByAgent(events, "feature_dev_pipeline")
+	if out == nil || out.Role != schema.RoleAssistant || schema.MessageText(out) == "" {
+		t.Fatal("未收到开发计划交付结果")
+	}
 	t.Logf("开发计划执行结果（前 600 字符）: %.600s", out.Content)
 }

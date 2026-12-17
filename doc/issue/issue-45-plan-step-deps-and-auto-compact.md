@@ -4,7 +4,7 @@ title: PlanAgent replan-每步 + MaxHistoryPairs token-based 自适应压缩
 status: ✅ 已实现（A.replan-每步，2026-04-18）/ 🔲 待设计（B.token-based compact）
 priority: 中
 created: 2026-04-17
-updated: 2026-04-18
+updated: 2026-12-17
 depends: ISSUE-44
 ---
 
@@ -148,30 +148,18 @@ plan := compose.NewLLMPlanner(model,
 这两个 tool 是"信号 tool"，不真正执行——只借 tool_call schema 让 provider 替我们
 强校验结构化输出。
 
-### 想退化成"一次规划 + 线性推进"
+### 只生成一次计划并逐步执行
 
-不需要框架 flag。用户在 Planner 闭包里缓存首次结果，后续调用按 `executed` 长度切片
-返剩余（零额外 LLM 调用）：
+框架每完成一步都会再调用 `Planner`。如果只想首次调用规划模型，可以在本次 Run 内保存步骤，逐次核对 `executed` 中的角色、任务和结果，再返回尚未执行的部分。
 
-```go
-var cached []PlanStep
-func(ctx, sess, original, executed) ([]PlanStep, string, error) {
-    if len(executed) == 0 {
-        cached = runInitialPlanning(...)
-    }
-    if len(executed) >= len(cached) {
-        return nil, "", nil
-    }
-    return cached[len(executed):], "", nil
-}
-```
+[多专家开发示例](../../example/tutorial/adv_07_plan_agent_test.go)通过 `WithPlanHooks` 安装启动钩子，在 `OnAgentStart` 返回的上下文中为每次 Run 分配独立计划。把步骤放进同一 Agent 共用的可变闭包会串单。两次调用第一步相同时，后写入的计划可能通过第一步校验，随后被另一个任务执行。[并发回归](../../example/tutorial/adv_07_plan_agent_mock_test.go)让两个任务在第一步重叠，检查各自交付。
 
-`example/orchestration/plan_chat/main.go` 和 `example/adv_07_plan_agent_test.go` 用的都是这个模式。
+这份临时计划仅在当前调用内有效。需要重建进程后继续执行时，应从持久化的任务记录恢复计划，或根据已提交的步骤重新规划。[plan_chat](../../example/orchestration/plan_chat/main.go) 每步重新调用规划器，保存上次步骤仅用于显示计划差异。
 
 ### 非目标
 
 - 不引入完整 DAG 拓扑 API（已经有 Graph 层做这个），Plan 保持 list of steps 形态
-- 不提供 `WithReplanEnabled(bool)` 开关——plan-once 由用户在 Planner 闭包里缓存实现
+- 规划模型的调用频率由业务规划器控制。
 - 不提供 `PlannerAgent` / `ReplannerAgent` 拆分 API——单一 `Planner func` 覆盖所有场景
 
 ---
