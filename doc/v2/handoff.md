@@ -532,8 +532,8 @@ msgs 汇合层统一剥离悬空 tool_call（`dropDanglingToolCalls`——重建
   默认 Rewrite，看重"前接对话保原样 role"才 opt-in Raw。
 
 > **教训**（保留，仍有效）：mock 测试 Raw pass（stub 不调真 API），真实 qwen 才暴露 400——
-> 跨层 feature 必须真实 LLM 端到端验证（`example/tutorial/adv_06_handoff_agent_test.go`），
-> 纯 mock + audit reasoning 会得出错误结论（这次 audit agent 选 Raw 即被真实 LLM 推翻）。
+> 跨层转交需要[真模型端到端验证](../../example/tutorial/adv_06_handoff_agent_integration_test.go)。[分诊示例](../../example/tutorial/adv_06_handoff_agent_test.go)通过 `WithHandoffTargets` 限定前台只能转给分诊，分诊再选择科室。
+> [本地回归](../../example/tutorial/adv_06_handoff_agent_mock_test.go)还验证了越级请求被拒后能重选，连续越级不会执行其他成员。
 
 ### 历史视图的调用范围
 

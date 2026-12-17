@@ -1,16 +1,12 @@
-//go:build integration
-
 package tutorial_test
 
 import (
-	"testing"
-
 	"crew-go/agent_v2"
-	"crew-go/schema"
+	"crew-go/model"
 )
 
 // ──────────────────────────────────────────────────────────────────
-// 6. HandoffAgent（进阶）— 医院四级分诊流程（模型 B：transfer_to_agent 工具自主转交）
+// 6. HandoffAgent（进阶）— 医院分诊流程（模型 B：transfer_to_agent 工具自主转交）
 //
 // **模型 B**（doc/v2/handoff.md）：sub-agent 配 WithHandoffTransfer() 后，LLM 调
 // transfer_to_agent({agent_name}) 工具自主发起转交 → return-direct 短路当前 agent →
@@ -21,9 +17,8 @@ import (
 // orthopedics）。reception/triage 配 transfer 工具（能转交）；科室是终点（不配）。
 // ──────────────────────────────────────────────────────────────────
 
-func TestAdv_06_HandoffAgent(t *testing.T) {
-	provider := requireAPIKey(t)
-
+func newHospitalTriage(modelFor func(name string) model.ChatModel) *agent_v2.HandoffAgent {
+	// 两轮可调用转交工具，允许一次重选。预算耗尽时框架另给一轮禁用工具的收尾。
 	reception := agent_v2.NewBasicAgent(
 		agent_v2.WithName("reception"),
 		agent_v2.WithSystemPrompt(
@@ -31,8 +26,9 @@ func TestAdv_06_HandoffAgent(t *testing.T) {
 				"（参数 agent_name=\"triage\"），不要自己评估病情。仅当患者咨询纯行政事务"+
 				"（停车、探视时间等）才直接回答。",
 		),
-		agent_v2.WithModel(newLLM(provider)),
+		agent_v2.WithModel(modelFor("reception")),
 		agent_v2.WithHandoffTransfer(),
+		agent_v2.WithMaxRounds(2),
 	)
 	triage := agent_v2.NewBasicAgent(
 		agent_v2.WithName("triage"),
@@ -43,52 +39,30 @@ func TestAdv_06_HandoffAgent(t *testing.T) {
 				"- 骨骼/关节问题 → 参数 agent_name=\"orthopedics\"\n"+
 				"必须调用工具转交，不要自己处置。",
 		),
-		agent_v2.WithModel(newLLM(provider)),
+		agent_v2.WithModel(modelFor("triage")),
 		agent_v2.WithHandoffTransfer(),
+		agent_v2.WithMaxRounds(2),
 	)
 	// 科室是转交链终点——不配 transfer 工具，处理完即回复（done）。
-	emergency := newBasicAgentV2(provider, "emergency",
-		"你是急诊科医生。患者情况紧急，立即给出处置指导，告知安排绿色通道，预计等待 < 5 分钟。")
-	internalMed := newBasicAgentV2(provider, "internal_medicine",
-		"你是内科医生。详细询问症状持续时间，给出初步诊断建议和检查项目。")
-	ortho := newBasicAgentV2(provider, "orthopedics",
-		"你是骨科医生。评估骨骼关节问题，建议是否需要 X 光检查。")
+	department := func(name, label string) agent_v2.Agent {
+		return agent_v2.NewBasicAgent(
+			agent_v2.WithName(name),
+			agent_v2.WithSystemPrompt("这是模拟分诊。你是"+label+"接待员，只回复“"+label+"已接收”，不提供医疗建议。"),
+			agent_v2.WithModel(modelFor(name)),
+		)
+	}
 
-	ha := agent_v2.NewHandoffAgent(
+	// 候选名单同时约束送模的工具参数和实际派发，防止前台绕过分诊。
+	return agent_v2.NewHandoffAgent(
 		agent_v2.WithHandoffName("hospital_triage"),
 		agent_v2.WithHandoffInitial("reception"),
+		agent_v2.WithHandoffTargets("reception", "triage"),
+		agent_v2.WithHandoffTargets("triage", "emergency", "internal_medicine", "orthopedics"),
 		agent_v2.WithHandoffMaxHops(6),
 	).
 		AddAgent("reception", reception).
 		AddAgent("triage", triage).
-		AddAgent("emergency", emergency).
-		AddAgent("internal_medicine", internalMed).
-		AddAgent("orthopedics", ortho)
-
-	events, err := ha.Run(ctx300s(t), nil,
-		schema.UserMessage("我突然感到左胸剧烈疼痛，已经持续 10 分钟，伴有左臂麻木"))
-	if err != nil {
-		t.Fatalf("HandoffAgent 运行失败: %v", err)
-	}
-
-	final := mustFinalMessageV2(t, events)
-	t.Logf("分诊最终响应: %s", final.Content)
-	if final.Content == "" {
-		t.Error("输出不应为空")
-	}
-
-	// **模型 B 核心断言**：真实 LLM 通过 transfer_to_agent 工具完成转交链——
-	// 转交必须到达某科室（emergency/internal_medicine/orthopedics 之一），证明
-	// reception/triage 真的调了 transfer 工具自主转交。若转交未生效（模型 A
-	// annotation-only 纯 LLM 不可用），科室不被调 → reachedDept=false → fail。
-	reachedDept := ""
-	for _, dept := range []string{"emergency", "internal_medicine", "orthopedics"} {
-		if f := agent_v2.FinalMessageByAgent(events, dept); f != nil {
-			reachedDept = dept
-			t.Logf("✓ 转交链到达科室 %q: %s", dept, f.Content)
-		}
-	}
-	if reachedDept == "" {
-		t.Error("转交链未到达任何科室——模型 B 真实 LLM 自主转交未生效（reception/triage 未调 transfer_to_agent）")
-	}
+		AddAgent("emergency", department("emergency", "急诊科")).
+		AddAgent("internal_medicine", department("internal_medicine", "内科")).
+		AddAgent("orthopedics", department("orthopedics", "骨科"))
 }

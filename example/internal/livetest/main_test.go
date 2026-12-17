@@ -26,7 +26,7 @@ func TestSelection(t *testing.T) {
 		t.Fatalf("单项选择 %v，错误 %v", cases, err)
 	}
 	args := cases.args()
-	for _, arg := range []string{"-count=1", "-skip=", "-fullpath=false", "-json", "^(" + handoff + ")$", "crew-go/example/decision/trajectory_eval"} {
+	for _, arg := range []string{"-count=1", "-cpu=", "-skip=", "-fullpath=false", "-json", "^(" + handoff + ")$", "crew-go/example/decision/trajectory_eval"} {
 		if !slices.Contains(args, arg) {
 			t.Errorf("缺少 %s，参数 %v", arg, args)
 		}
@@ -56,6 +56,7 @@ func TestLiveVerdict(t *testing.T) {
 		events     []event
 	}{
 		{"完整", "PASS", []event{run, childPass, proof, pass}},
+		{"重复执行", "REPEATED", []event{run, proof, pass, run, proof, pass}},
 		{"缺项", "MISSING", nil}, {"无开始", "MISSING", []event{proof, pass}},
 		{"跳过", "SKIP", []event{run, skip}}, {"部分跳过", "SKIP", []event{run, childSkip, proof, pass}},
 		{"有答复但断言失败", "FAIL", []event{run, proof, fail}},
@@ -80,6 +81,9 @@ func TestLiveVerdict(t *testing.T) {
 			}
 			if err := selected.consume("onepaas", &stream, io.Discard); err != nil {
 				t.Fatal(err)
+			}
+			if got := selected[handoff].responses; tc.want == "REPEATED" && got != 6 {
+				t.Errorf("重复执行的 HTTP 200 总数 %d，期望 6", got)
 			}
 			if got := selected[handoff].status(); got != tc.want {
 				t.Errorf("结果 %s，期望 %s", got, tc.want)

@@ -68,8 +68,8 @@ func TestAdv_05_RoutingAgent(t *testing.T) {
 	out := mustFinalMessageV2(t, events)
 	t.Logf("路由后专家回复: %s", out.Content)
 
-	if out.Content == "" {
-		t.Error("输出不应为空")
+	if err := checkDelivery(events, "database", "tech_support_router"); err != nil {
+		t.Fatal(err)
 	}
 }
 

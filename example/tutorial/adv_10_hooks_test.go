@@ -1,15 +1,17 @@
-//go:build integration
-
 package tutorial_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"crew-go/agent_v2"
 	"crew-go/hook"
+	"crew-go/model"
 	"crew-go/schema"
 	"crew-go/tool"
 )
@@ -20,13 +22,12 @@ import (
 // 自定义 Hook 三步走：
 //
 //	第一步：定义结构体，嵌入 hook.NoOpHooks
-//	        NoOpHooks 已将接口的 9 个方法全部实现为空操作，
+//	        NoOpHooks 已将接口的 8 个方法全部实现为空操作，
 //	        嵌入后只需覆盖关心的那几个，其余保持 NoOp 即可。
 //
 //	第二步：覆盖需要的回调方法
-//	        框架提供的 9 个回调点：
+//	        框架提供的 8 个回调点：
 //	          OnAgentStart      — Agent.Run 进入时，任何逻辑执行前
-//	          OnAgentStart     — 首轮 LLM 请求前，可读取输入消息
 //	          OnAgentEnd       — Agent.Run 返回前，可读取全部输出
 //	          OnModelStart     — 每轮 LLM 请求发出前
 //	          OnModelEnd       — 每轮 LLM 响应返回后，可读取 Token 用量
@@ -43,7 +44,7 @@ import (
 // ──────────────────────────────────────────────────────────────────
 
 // errorCaptureHook 捕获运行期错误，只需覆盖 OnError 一个方法。
-// 其余 8 个方法通过嵌入的 hook.NoOpHooks 继承为空操作。
+// 其余 7 个方法通过嵌入的 hook.NoOpHooks 继承为空操作。
 type errorCaptureHook struct {
 	hook.NoOpHooks
 	mu      sync.Mutex
@@ -62,7 +63,7 @@ func (h *errorCaptureHook) OnError(ctx context.Context, info *hook.AgentInfo, er
 }
 
 // lifecycleLogHook 记录 Agent 生命周期事件，覆盖 OnAgentStart 和 OnAgentEnd。
-// 其余 7 个方法通过嵌入的 hook.NoOpHooks 继承为空操作。
+// 其余 6 个方法通过嵌入的 hook.NoOpHooks 继承为空操作。
 type lifecycleLogHook struct {
 	hook.NoOpHooks
 	mu  sync.Mutex
@@ -85,14 +86,15 @@ func (h *lifecycleLogHook) OnAgentEnd(ctx context.Context, info *hook.AgentInfo,
 	return ctx
 }
 
-func TestAdv_10_Hooks(t *testing.T) {
+func runDiagnostics(ctx context.Context, t *testing.T, llm model.ChatModel) error {
+	t.Helper()
 	// 本 Demo 完整演示"自定义 Hook"的三步用法：
 	//   第一步：定义各 Hook 结构体（见本节开头的类型定义）
 	//   第二步：ChainHooks 串联，框架按注册顺序依次触发每个 Hook
 	//   第三步：WithHooks 注册给 Agent，此后框架全权负责调用，业务代码无感
-	provider := requireAPIKey(t)
 
 	// 网络诊断工具包
+	var targetPings, executed atomic.Int32
 	pingTool := tool.NewFuncTool(
 		"ping",
 		"检测目标主机的网络连通性，返回延迟和丢包率",
@@ -104,7 +106,11 @@ func TestAdv_10_Hooks(t *testing.T) {
 			"required": []string{"host"},
 		},
 		func(_ context.Context, args map[string]any) (*tool.Result, error) {
+			executed.Add(1)
 			host, _ := args["host"].(string)
+			if host == "192.168.1.1" {
+				targetPings.Add(1)
+			}
 			results := map[string]string{
 				"8.8.8.8":     "延迟: 12ms，丢包率: 0%",
 				"192.168.1.1": "延迟: 1ms，丢包率: 0%",
@@ -128,6 +134,7 @@ func TestAdv_10_Hooks(t *testing.T) {
 			"required": []string{"host"},
 		},
 		func(_ context.Context, args map[string]any) (*tool.Result, error) {
+			executed.Add(1)
 			host, _ := args["host"].(string)
 			return tool.Success(fmt.Sprintf(
 				"路由追踪到 %s: 本机→网关(1ms)→ISP(5ms)→骨干网(20ms)→目标(45ms)", host,
@@ -146,6 +153,7 @@ func TestAdv_10_Hooks(t *testing.T) {
 			"required": []string{"domain"},
 		},
 		func(_ context.Context, args map[string]any) (*tool.Result, error) {
+			executed.Add(1)
 			domain, _ := args["domain"].(string)
 			return tool.Success(fmt.Sprintf("%s A记录: 93.184.216.34，TTL: 3600s", domain)), nil
 		},
@@ -173,23 +181,26 @@ func TestAdv_10_Hooks(t *testing.T) {
 		agent_v2.WithName("network_diagnostics"),
 		agent_v2.WithSystemPrompt(
 			"你是网络诊断专家。当用户报告网络问题时：\n"+
-				"1. 用 ping 检测连通性\n"+
+				"1. 必须先用 ping 检测用户报告的网关 IP 的连通性，网关只测一次\n"+
 				"2. 若超时则用 traceroute 定位断点\n"+
 				"3. 若是域名问题则用 dns_lookup 查询解析\n"+
 				"综合工具结果给出专业诊断报告，包括问题根因和修复建议。",
 		),
-		agent_v2.WithModel(newLLM(provider)),
+		agent_v2.WithModel(llm),
 		agent_v2.WithToolkit(tk),
 		agent_v2.WithHooks(chainedHooks), // 注册后框架全权负责调用，业务代码无需感知
 		agent_v2.WithMaxRounds(6),
 	)
 
-	events, err := netDiagAgent.Run(ctx300s(t), nil,
+	events, err := netDiagAgent.Run(ctx, nil,
 		schema.UserMessage("我无法访问 example.com，ping 192.168.1.1 也超时，请帮我诊断"))
 	if err != nil {
-		t.Fatalf("网络诊断 Agent 失败: %v", err)
+		return fmt.Errorf("run diagnostic: %w", err)
 	}
-	out := mustFinalMessageV2(t, events)
+	out := agent_v2.FinalMessage(events)
+	if strings.TrimSpace(schema.MessageText(out)) == "" {
+		return fmt.Errorf("empty final response")
+	}
 
 	// 以下数据均由框架自动触发 Hook 回调填充，无需业务代码主动上报
 	t.Logf("=== 可观测性统计（由 Hook 自动采集）===")
@@ -205,7 +216,17 @@ func TestAdv_10_Hooks(t *testing.T) {
 	errHook.mu.Unlock()
 	t.Logf("诊断报告: %s", out.Content)
 
-	if th.modelCalls == 0 {
-		t.Error("期望至少一次模型调用")
+	var first struct {
+		Host string `json:"host"`
 	}
+	if th.firstName != "ping" || json.Unmarshal([]byte(th.firstArgs), &first) != nil || first.Host != "192.168.1.1" || targetPings.Load() != 1 {
+		return fmt.Errorf("expected one target ping first, got %s %s, target calls %d", th.firstName, th.firstArgs, targetPings.Load())
+	}
+	if th.modelCalls < 2 || th.toolStarts != executed.Load() {
+		return fmt.Errorf("unexpected diagnostic calls, models %d, tool starts %d, executed %d", th.modelCalls, th.toolStarts, executed.Load())
+	}
+	if len(errHook.records) != 0 || len(lcHook.log) != 2 || !strings.HasPrefix(lcHook.log[0], "START agent=network_diagnostics ") || !strings.HasPrefix(lcHook.log[1], "END   agent=network_diagnostics ") {
+		return fmt.Errorf("unexpected diagnostic hooks, lifecycle %v, errors %v", lcHook.log, errHook.records)
+	}
+	return nil
 }

@@ -32,9 +32,10 @@ var suites = map[string][]string{
 }
 
 type result struct {
-	pkg                              string
-	started, passed, failed, skipped bool
-	responses, blocked               int
+	pkg                     string
+	runs                    int
+	passed, failed, skipped bool
+	responses, blocked      int
 }
 
 func (r *result) status() string {
@@ -45,8 +46,10 @@ func (r *result) status() string {
 		return "FAIL"
 	case r.skipped:
 		return "SKIP"
-	case !r.started:
+	case r.runs == 0:
 		return "MISSING"
+	case r.runs != 1:
+		return "REPEATED"
 	case !r.passed:
 		return "INCOMPLETE"
 	case r.responses <= 0:
@@ -94,8 +97,9 @@ func (r report) args() []string {
 	slices.Sort(tests)
 	// GOFLAGS 的 -skip 能在创建子测试之前过滤样本，不产生 skip 事件。
 	// 专用入口的执行范围完全由清单和 CREW_LIVE_CASES 指定。
+	// -count=1 仍会按 -cpu 列表重复执行付费请求。清空列表只跑默认并行度。
 	// 固定日志来源为短文件名，避免 -fullpath 使响应计数失配。
-	return append([]string{"test", "-count=1", "-race", "-tags=integration", "-timeout=15m", "-json",
+	return append([]string{"test", "-count=1", "-cpu=", "-race", "-tags=integration", "-timeout=15m", "-json",
 		"-fullpath=false", "-skip=", "-run", "^(" + strings.Join(tests, "|") + ")$"}, pkgs...)
 }
 
@@ -111,7 +115,7 @@ func (r report) record(provider string, e event) {
 	switch e.Action {
 	case "run":
 		if !sub {
-			tc.started = true
+			tc.runs++
 		}
 	case "pass":
 		if !sub {
@@ -132,8 +136,8 @@ func (r report) record(provider string, e event) {
 		var source string
 		var responses, blocked int
 		if _, err := fmt.Sscanf(record, "provider=%s responses=%d blocked=%d", &source, &responses, &blocked); err == nil && source == provider {
-			tc.responses = responses
-			tc.blocked = blocked
+			tc.responses += responses
+			tc.blocked += blocked
 		}
 	}
 }

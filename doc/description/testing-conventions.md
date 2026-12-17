@@ -45,9 +45,11 @@ CREW_LIVE_CASES=TestAdv_HandoffApprovalResume make test-live
 CREW_TEST_PROVIDER=openai CREW_LIVE_CASES=TestAdv_06_HandoffAgent,TestAdv_HandoffApprovalResume make test-live
 ```
 
-[验收清单](../../example/internal/livetest/main.go)包含 12 个教学场景、6 组对照评测和 1 个 [Handoff 连续恢复用例](../../example/decision/trajectory_eval/handoff_resume_live_test.go)。`CREW_LIVE_CASES` 接受以逗号分隔的完整顶层测试名，未设置或为空时运行全部。入口启用 `-count=1 -race`，覆盖 `GOFLAGS` 中的 `-run` 和 `-skip`。每个顶层用例都要开始并通过，且[模型客户端](../../example/internal/testllm/provider_integration.go)至少收到一次 HTTP 200。计数按顶层用例汇总，同一组内的固定对照可以不调用模型。此清单不含 A2A 等独立冒烟。
+[验收清单](../../example/internal/livetest/main.go)包含 12 个教学场景、6 组对照评测和 1 个 [Handoff 连续恢复用例](../../example/decision/trajectory_eval/handoff_resume_live_test.go)。`CREW_LIVE_CASES` 接受以逗号分隔的完整顶层测试名，未设置或为空时运行全部。入口启用 `-count=1 -race`，覆盖 `GOFLAGS` 中的 `-run`、`-skip` 和 `-cpu`。例如，设置 `GOFLAGS=-cpu=1,2` 后，普通 Go 测试会按两个并行度分别执行，验收入口用 `-cpu=` 清空该列表。每个选中的顶层用例都要恰好启动一次并通过，且[模型客户端](../../example/internal/testllm/provider_integration.go)至少收到一次 HTTP 200。计数按顶层用例汇总，同一组内的固定对照可以不调用模型。此清单不含 A2A 等独立冒烟。
 
-跳过用例或其子测试（`SKIP`）、缺项（`MISSING`）、无终态（`INCOMPLETE`）、通过但没有成功响应记录（`NO_RESPONSE`）和失败（`FAIL`）均使命令返回非零。缺少必要配置时报告 `BLOCKED`。用例失败、没有 HTTP 200 且至少一次请求遇到传输错误、无响应或 HTTP 401、403、429 时也标为 `BLOCKED`。构建失败或测试进程异常同样返回非零。
+跳过用例或其子测试（`SKIP`）、缺项（`MISSING`）、顶层用例重复启动（`REPEATED`）、无终态（`INCOMPLETE`）、通过但没有成功响应记录（`NO_RESPONSE`）和失败（`FAIL`）均使命令返回非零。缺少必要配置时报告 `BLOCKED`。用例失败、没有 HTTP 200 且至少一次请求遇到传输错误、无响应或 HTTP 401、403、429 时也标为 `BLOCKED`。构建失败或测试进程异常同样返回非零。
+
+[教学用例](../../example/tutorial/)还会核对实际执行过程。退款用例核对查单、库存、退款三步以及取消原因和唯一回执。翻译检查三份分支产出和合并结果。循环检查 Go 代码块内有可解析的非空 `sum` 函数，并核对末行整数评分与会话记录。路由检查数据库专家的答复，转交检查前台、分诊、急诊的顺序和接收回执。钩子用例用本地工具模拟网关探测，核对首个工具的目标、执行次数和生命周期。以上检查不评价译文质量，也不会执行模型生成的 Go 代码。
 
 `make test-integration` 仍包含 mock，未指定服务时允许部分用例跳过。直接运行编排对照和连续恢复用例时，显式指定不受支持的服务会报错。仅在支持直连的教学用例和冒烟中使用 `qwen` 或 `deepseek`。
 

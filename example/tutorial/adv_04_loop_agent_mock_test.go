@@ -11,7 +11,6 @@ package tutorial_test
 import (
 	"context"
 	"fmt"
-	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -25,7 +24,7 @@ func TestAdv_04_LoopAgent_Mock(t *testing.T) {
 		reply: func(_, _ string, _ []*schema.Message) *schema.Message {
 			n := atomic.AddInt32(&round, 1)
 			score := 2 + 2*int(n) // 4, 6, 8
-			return schema.AssistantMessage(fmt.Sprintf("优化后代码 v%d\nQUALITY:%d", n, score))
+			return schema.AssistantMessage(fmt.Sprintf("```go\nfunc sum(nums []int) int { var s int; for _, n := range nums { s += n }; return s }\n```\nQUALITY:%d", score))
 		},
 	}
 	optimizer := agent_v2.NewBasicAgent(
@@ -42,14 +41,9 @@ func TestAdv_04_LoopAgent_Mock(t *testing.T) {
 		agent_v2.WithLoopName("code_quality_loop"),
 		agent_v2.WithLoopMaxIterations(5),
 		agent_v2.WithLoopExitCondition(func(_ context.Context, output *schema.Message, r int) (bool, error) {
-			score := 0
-			if output != nil {
-				if idx := strings.LastIndex(output.Content, "QUALITY:"); idx >= 0 {
-					fields := strings.Fields(output.Content[idx:])
-					if len(fields) > 0 {
-						fmt.Sscanf(strings.TrimPrefix(fields[0], "QUALITY:"), "%d", &score)
-					}
-				}
+			score, err := qualityScore(output)
+			if err != nil {
+				return false, err
 			}
 			sess.SetValue(qualityKey, score)
 			roundLog = append(roundLog, fmt.Sprintf("第 %d 轮: %d", r, score))
@@ -61,13 +55,10 @@ func TestAdv_04_LoopAgent_Mock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run 失败: %v", err)
 	}
-	out := agent_v2.FinalMessage(events)
+	out := agent_v2.FinalMessageByAgent(events, "code_quality_loop")
 	finalScore, _ := sess.GetValue(qualityKey)
-	t.Logf("迭代: %v 最终分: %v 最终输出: %.100s", roundLog, finalScore, out.Content)
-	if len(roundLog) < 2 {
-		t.Errorf("期望至少 2 轮（直到 score≥7），实际 %d", len(roundLog))
-	}
-	if score, _ := finalScore.(int); score < 7 {
-		t.Errorf("最终分应 ≥7（达成 ExitCondition），实际 %v", finalScore)
+	score, err := qualityScore(out)
+	if err != nil || score != 8 || finalScore != 8 || len(roundLog) != 3 || stub.calls != 3 {
+		t.Fatalf("迭代 %v，调用 %d 次，末轮分 %d，会话分 %v，错误 %v", roundLog, stub.calls, score, finalScore, err)
 	}
 }

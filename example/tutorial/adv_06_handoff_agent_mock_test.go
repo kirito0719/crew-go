@@ -1,75 +1,73 @@
 package tutorial_test
 
-// adv_06 mock：HandoffAgent 多 agent 转交 reception → triage → emergency
-//
-// 迁移到 agent_v2：
-//   - constructor 改链式：NewHandoffAgent + AddAgent + WithHandoffInitial
-//   - handoff signal 走内置 transfer_to_agent 工具（LLM 自主转交）。
-//     ⚠️ 曾经还能写产出消息的 annotation，那条路已删——它绕过全部三道校验
-//     （有没有被授予 / 目标合不合法 / 这一层有没有人接）。业务自实现的 Agent
-//     （没有 LLM 的那种）改用 agent_v2.HandoffTo。
-
 import (
-	"strings"
+	"errors"
 	"testing"
 
 	"crew-go/agent_v2"
+	"crew-go/compose_v2"
+	"crew-go/model"
 	"crew-go/schema"
 )
 
-// makeHandoffMsg 给 stub 用——target 非空时产出一条 transfer_to_agent 的 tool_call
-// （模型自主转交的真实形状），空则是普通答复。
-func makeHandoffMsg(content, target string) *schema.Message {
-	if target == "" {
-		return schema.AssistantMessage(content)
-	}
-	return schema.AssistantToolCallMessage([]schema.ToolCall{{
-		ID: "tc_" + target, Type: "function",
-		Function: schema.FunctionCall{
-			Name:      agent_v2.HandoffTransferToolName,
-			Arguments: `{"agent_name":"` + target + `"}`,
-		},
-	}})
+func handoffCall(target string) *schema.Message {
+	return tutorialCall("tc_"+target, agent_v2.HandoffTransferToolName, `{"agent_name":"`+target+`"}`)
 }
 
 func TestAdv_06_HandoffAgent_Mock(t *testing.T) {
-	makeAgent := func(name string, resp *schema.Message) agent_v2.Agent {
-		stub := &stubModel{reply: func(_, _ string, _ []*schema.Message) *schema.Message {
-			return resp
-		}}
-		return agent_v2.NewBasicAgent(agent_v2.WithName(name), agent_v2.WithSystemPrompt(name),
-			agent_v2.WithModel(stub),
-			agent_v2.WithHandoffTransfer(), // 允许它把对话交出去（转交的两个必要条件之一）
-		)
+	for _, retry := range []bool{false, true} {
+		frontReplies := []*schema.Message{handoffCall("triage")}
+		if retry {
+			// 模拟真实模型跳过分诊，收到拒绝后改选合法目标。
+			frontReplies = append([]*schema.Message{handoffCall("emergency")}, frontReplies...)
+		}
+		front := toolScenario(frontReplies...)
+		nurse := toolScenario(handoffCall("emergency"))
+		emergency := toolScenario(schema.AssistantMessage("急诊科已接收"))
+		unused := toolScenario(schema.AssistantMessage("其他科室已接收"))
+		ha := newHospitalTriage(func(name string) model.ChatModel {
+			switch name {
+			case "reception":
+				return front
+			case "triage":
+				return nurse
+			case "emergency":
+				return emergency
+			default:
+				return unused
+			}
+		})
+		events, err := ha.Run(ctx60sMock(t), nil, schema.UserMessage("胸痛 + 左臂麻木"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := checkTriage(events); err != nil {
+			t.Fatal(err)
+		}
+		if front.calls != len(frontReplies) || nurse.calls != 1 || emergency.calls != 1 || unused.calls != 0 {
+			t.Fatalf("转交次数错误，前台 %d，分诊 %d，急诊 %d，其他 %d", front.calls, nurse.calls, emergency.calls, unused.calls)
+		}
+		if retry {
+			assertToolInput(t, front.lastSeen, "tc_emergency", "triage")
+		}
 	}
-	reception := makeAgent("reception", makeHandoffMsg("初诊登记完成", "triage"))
-	triage := makeAgent("triage", makeHandoffMsg("胸痛 + 左臂麻木 → 紧急", "emergency"))
-	emergency := makeAgent("emergency", makeHandoffMsg("急诊绿色通道，<5 分钟接诊", ""))
-	internal := makeAgent("internal_medicine", makeHandoffMsg("内科候诊 30 分钟", ""))
-	ortho := makeAgent("orthopedics", makeHandoffMsg("建议 X 光", ""))
+}
 
-	ha := agent_v2.NewHandoffAgent(
-		agent_v2.WithHandoffName("hospital_triage"),
-		agent_v2.WithHandoffInitial("reception"),
-		agent_v2.WithHandoffMaxHops(6),
-	).
-		AddAgent("reception", reception).
-		AddAgent("triage", triage).
-		AddAgent("emergency", emergency).
-		AddAgent("internal_medicine", internal).
-		AddAgent("orthopedics", ortho)
-
-	events, err := ha.Run(ctx60sMock(t), nil,
-		schema.UserMessage("胸痛 + 左臂麻木"))
-	if err != nil {
-		t.Fatalf("Run 失败: %v", err)
+func TestTriageRejectsRepeatedBypass(t *testing.T) {
+	front := &stubModel{reply: func(_, _ string, _ []*schema.Message) *schema.Message { return handoffCall("emergency") }}
+	unused := toolScenario(schema.AssistantMessage("急诊科已接收"))
+	ha := newHospitalTriage(func(name string) model.ChatModel {
+		if name == "reception" {
+			return front
+		}
+		return unused
+	})
+	_, err := ha.Run(ctx60sMock(t), nil, schema.UserMessage("胸痛 + 左臂麻木"))
+	var limit *compose_v2.MaxIterationsError
+	if !errors.As(err, &limit) || limit.Iterations != 3 || front.calls != 3 || unused.calls != 0 {
+		t.Fatalf("持续越级时前台调用 %d 次，其他成员调用 %d 次，错误 %v", front.calls, unused.calls, err)
 	}
-	out := agent_v2.FinalMessage(events)
-	if out == nil {
-		t.Fatal("nil")
-	}
-	t.Logf("最终: %s", out.Content)
-	if !strings.Contains(out.Content, "急诊") {
-		t.Errorf("期望转交到 emergency，实际 %q", out.Content)
+	if front.lastChoice == nil || *front.lastChoice != schema.ToolChoiceNone {
+		t.Fatal("收尾轮未明确禁用转交工具")
 	}
 }

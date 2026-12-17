@@ -75,6 +75,9 @@ func TestAdv_05_RoutingAgent_Mock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run 失败: %v", err)
 	}
+	if err := checkDelivery(events, "database", "tech_support_router"); err != nil {
+		t.Fatal(err)
+	}
 	out := agent_v2.FinalMessage(events)
 	if out == nil {
 		t.Fatal("nil")

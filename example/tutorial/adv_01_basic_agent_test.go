@@ -1,15 +1,17 @@
-//go:build integration
-
 package tutorial_test
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
 
 	"crew-go/agent_v2"
 	"crew-go/hook"
+	"crew-go/model"
 	"crew-go/schema"
 	"crew-go/tool"
 )
@@ -18,14 +20,23 @@ import (
 // 1. BasicAgent（进阶）— 多工具电商客服
 //
 // timingHook / auditHook：Hook 是"框架回调"模式。
-// 用户定义回调方法，框架（reactLoop）在 LLM 调用、工具调用等
+// 用户定义回调方法，框架在 LLM 调用、工具调用等
 // 生命周期节点自动触发对应方法——使用者只需通过
 // agent_v2.WithHooks(h) 注册，无需在业务代码中手动调用。
 // ──────────────────────────────────────────────────────────────────
 
-func TestAdv_01_BasicAgent(t *testing.T) {
-	provider := requireAPIKey(t)
+func runRefund(ctx context.Context, t *testing.T, llm model.ChatModel) error {
+	t.Helper()
 
+	// 只记录进入工具体的操作，和工具钩子的计数分开核实。
+	var mu sync.Mutex
+	var executed []string
+	record := func(name, arg string) {
+		mu.Lock()
+		defer mu.Unlock()
+		executed = append(executed, name+"/"+arg)
+	}
+	const receipt = "退款已受理：订单 ORD-001234 款项将在 3~5 个工作日退回原支付方式"
 	// queryOrder 模拟订单数据库查询
 	queryOrder := tool.NewFuncTool(
 		"query_order",
@@ -39,6 +50,7 @@ func TestAdv_01_BasicAgent(t *testing.T) {
 		},
 		func(_ context.Context, args map[string]any) (*tool.Result, error) {
 			orderID, _ := args["order_id"].(string)
+			record("query_order", orderID)
 			db := map[string]map[string]any{
 				"ORD-001234": {"status": "已取消", "product": "无线键盘", "price": 299.0, "cancel_reason": "仓库库存不足"},
 				"ORD-005678": {"status": "已发货", "product": "机械鼠标", "price": 199.0, "tracking": "SF1234567890"},
@@ -67,6 +79,7 @@ func TestAdv_01_BasicAgent(t *testing.T) {
 		},
 		func(_ context.Context, args map[string]any) (*tool.Result, error) {
 			name, _ := args["product_name"].(string)
+			record("check_inventory", name)
 			type stockInfo struct {
 				qty     int
 				restock string
@@ -99,9 +112,12 @@ func TestAdv_01_BasicAgent(t *testing.T) {
 		},
 		func(_ context.Context, args map[string]any) (*tool.Result, error) {
 			orderID, _ := args["order_id"].(string)
-			return tool.Success(
-				fmt.Sprintf("退款已受理：订单 %s 款项将在 3~5 个工作日退回原支付方式", orderID),
-			), nil
+			record("submit_refund", orderID)
+			reason, _ := args["reason"].(string)
+			if orderID != "ORD-001234" || strings.TrimSpace(reason) == "" {
+				return tool.Failure("bad_refund", "订单或退款原因不匹配"), nil
+			}
+			return tool.Success(receipt), nil
 		},
 	)
 
@@ -120,30 +136,38 @@ func TestAdv_01_BasicAgent(t *testing.T) {
 				"1. 先调用 query_order 查询订单状态\n"+
 				"2. 如果是缺货取消，调用 check_inventory 确认库存\n"+
 				"3. 对于取消订单，自动调用 submit_refund 提交退款\n"+
-				"所有步骤必须通过工具完成，不得凭空回答。最终告知处理结果和预期时间。",
+				"每轮只调用一个工具，收到上一步结果再进行下一步。逐字引用查询到的取消原因，最后单独一行逐字复制退款工具的完整回执，不要加标点或格式。",
 		),
-		agent_v2.WithModel(newLLM(provider)),
+		agent_v2.WithModel(llm),
 		agent_v2.WithToolkit(tk),
 		agent_v2.WithHooks(chainedHook),
 		agent_v2.WithMaxRounds(8),
 	)
 
-	events, err := a.Run(ctx60s(t), nil,
+	events, err := a.Run(ctx, nil,
 		schema.UserMessage("我的订单 ORD-001234 被取消了，能帮我查一下原因并自动申请退款吗？"))
 	if err != nil {
-		t.Fatalf("BasicAgent 运行失败: %v", err)
+		return fmt.Errorf("run refund: %w", err)
 	}
 
-	out := mustFinalMessageV2(t, events)
+	out := agent_v2.FinalMessage(events)
+	if strings.TrimSpace(schema.MessageText(out)) == "" {
+		return fmt.Errorf("empty final response")
+	}
 	t.Logf("模型调用: %d 次，工具调用: %d 次，输入 token: %d，输出 token: %d",
 		th.modelCalls, th.toolStarts, th.totalInputTok, th.totalOutputTok)
-	t.Logf("审计条目: %v", ah.snapshot())
+	entries := ah.snapshot()
+	t.Logf("审计条目: %v", entries)
 	t.Logf("最终回复: %s", out.Content)
 
-	if th.toolStarts == 0 {
-		t.Error("期望至少调用一次工具")
+	want := []string{"query_order/ORD-001234", "check_inventory/无线键盘", "submit_refund/ORD-001234"}
+	if !slices.Equal(executed, want) || th.toolStarts != 3 || th.modelCalls != 4 || len(entries) != 3 {
+		return fmt.Errorf("unexpected refund sequence %v, models %d, tools %d, audit %d", executed, th.modelCalls, th.toolStarts, len(entries))
 	}
-	if out.Content == "" {
-		t.Error("输出不应为空")
+	text := strings.TrimSpace(schema.MessageText(out))
+	reason, ok := strings.CutSuffix(text, "\n"+receipt)
+	if !ok || !strings.Contains(reason, "仓库库存不足") || strings.Contains(reason, "退款已受理：订单") || !strings.HasSuffix(entries[2], receipt) {
+		return fmt.Errorf("missing or duplicate refund receipt in %q", text)
 	}
+	return nil
 }
