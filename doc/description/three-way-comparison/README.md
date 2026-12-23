@@ -1,6 +1,8 @@
 # 三方对照文档（crew-go / LangGraph / eino）
 
-近期发布、生产调查、两仓模拟证据及实验顺序，见 [2026-12-02 crew-go 与 AgentDock 综合调查](industry-survey-20261202.md)。
+最新一轮见 [2026-12-23 Agent 框架和论文增量调查](industry-survey-20261223.md)，重点是压缩与恢复后的决策、工具撤权、任务预算和长历史存储。
+
+生产调查、两仓模拟证据及实验顺序，见 [2026-12-02 crew-go 与 AgentDock 综合调查](industry-survey-20261202.md)。
 
 上轮参考仓同步、框架更新、近期论文及与 crew-go 的对照，见
 [2026-11-23 行业与论文增量调查](industry-survey-20261123.md)。前一轮记录见
@@ -79,6 +81,8 @@ CLAUDE.md 已加：
 | [`industry-survey-2026q3.md`](industry-survey-2026q3.md) | **2026-09-21 增量调查**：运行中插话、回合结束闸门、AG-UI 1.0 和当时的 OTel 快照 | ✅ 已写 | 插话/闸门拍板 |
 | [`industry-survey-2026q4.md`](industry-survey-2026q4.md) | **2026-09-12 至 11-12 增量调查**：逐问恢复、异步子 agent、决策模型、过程评测、流式与观测 | ✅ 已写 | 上游版本和源码快照 |
 | [`industry-survey-20261123.md`](industry-survey-20261123.md) | **2026-11-23 增量调查**，参考仓同步、框架运行语义、上下文与编排论文、crew-go 跟进建议 | ✅ 已写 | 上游提交和论文原文 |
+| [`industry-survey-20261202.md`](industry-survey-20261202.md) | **2026-12-02 综合调查**，生产调查、两仓验收与实验顺序 | ✅ 已写 | 发布记录与两仓证据 |
+| [`industry-survey-20261223.md`](industry-survey-20261223.md) | **2026-12-23 增量调查**，持久执行、工具权限、预算与决策评测 | ✅ 已写 | 发布记录、源码与论文 |
 
 ## 三方源码本地路径
 
