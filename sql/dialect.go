@@ -53,7 +53,8 @@ type Dialect interface {
 	// updateCols: 冲突时要更新的列.
 	//
 	// 内建 SQLite 的 [Checkpointer.SaveNS] 和 [Checkpointer.ClaimResume] 直接使用
-	// INSERT ... ON CONFLICT DO NOTHING 取得写锁，领取时用插入行数识别新槽。
+	// INSERT ... SELECT ... WHERE NOT EXISTS 取得写锁，已有槽不触发插入。
+	// 领取时用插入行数识别新槽。
 	// 其他方言使用此后缀锁定存档行，updateCols 只含一个键列。冲突时须满足两点。
 	//   - 对已有行加写锁并持有到事务结束。值不变的 DO UPDATE 或 ON DUPLICATE KEY UPDATE
 	//     满足要求。PostgreSQL 的 DO NOTHING 不锁住冲突行，两个写入者可能同时通过 GraphID 检查。

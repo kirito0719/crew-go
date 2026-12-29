@@ -6,7 +6,8 @@
 - [x] **存档差异诊断**。[命令行与 API](../v2/checkpoint-storage-profile.md#比较两份存档)可定位任务、待答、已完成分支、子调用回执和父节点交接进度变化。仅输出结构、状态和计数，不输出消息、答案或业务标识符的值。
 - [x] **增量存储与租约复审**。[故障注入](../../sql/checkpointer_chunk_commit_test.go)覆盖写入、领取、清理和租约变更被静默跳过，坏块隔离及包装器访问控制。[接管回归](../../sql/checkpointer_lease_boundary_test.go)覆盖跨表与跨池嵌套、表名别名、图和节点启动钩子。升级分块部署需[重新运行 Setup](../release/next.md#存档与历史)。
 - [x] **分块存储第三轮独立复核**。[完整性回归](../../sql/checkpointer_chunk_integrity_test.go)覆盖错槽、非法身份编码、已有空对象、提交前内容改写、条件清理的兄弟隔离与写锁。另用文件库做 48 轮双连接并发领取，每轮只有一个成功，72 次提交前内容改写均回滚，旧档可读。[行为边界](../v2/checkpoint-storage-profile.md#第三轮复核)
-- [x] **第四轮复核和核验开销优化**。[SQLite 回归](../../sql/checkpointer_sqlite_test.go)覆盖占位行被触发器改写、UTF-16 键混淆、回收残块和末批写回首批。五组用例在 `b0b7672` 上失败，修复后通过。另撤掉额外写入检查时，四种等长改写均被回归测试捕获。[复用条件](../v2/checkpoint-storage-profile.md#第四轮复核)与[五轮基准](../v2/checkpoint-storage-profile.md#第四轮性能对照)。
+- [x] **第四轮复核和核验开销优化**。[SQLite 回归](../../sql/checkpointer_sqlite_test.go)覆盖占位行被触发器改写、UTF-16 键混淆、回收残块和末批写回首批。五组用例在 `b0b7672` 上失败，修复后通过。另撤掉额外写入检查时，四种等长改写均被回归测试捕获。[当时的复用条件](../v2/checkpoint-storage-profile.md#第四轮复核)与[性能基线](../v2/checkpoint-storage-profile.md#第四轮性能对照)。提交核验中的复用已在第五轮撤销。
+- [x] **第五轮复核和冷读优化**。[同连接增量 BLOB 写](../v2/checkpoint-storage-profile.md#第五轮复核)可在计数符合预期时改写旧块。现仅用写前比较减少更新，发布后复查主行和全部块。另修正已有槽触发插入、异常键合并和清理误删。六组回归在 `aab857a` 上失败，修复后通过。[五轮对照](../v2/checkpoint-storage-profile.md#第五轮性能对照)中分块冷读 p95 中位数下降 1.5% 至 4.0%，保存增加 0.092 至 0.713 ms，WAL 增量中位数不变。
 
 本次 P2 属于 12 月调研后新增的工程项。下方编号待办保持原验收条件，Q17 仍需目标数据库读写负载和业务策略。
 

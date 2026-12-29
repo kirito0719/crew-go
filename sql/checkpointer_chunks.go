@@ -13,7 +13,7 @@ import (
 )
 
 // WithSQLiteCheckpointChunks 让 SQLite 把至少 128 KiB 的存档分块，只更新变化的块。
-// 提交前在同一写事务中核对所有块。旧块比较到主行核验之间没有额外写入时，可复用已比对的相同块。
+// 主行写入后在同一事务内重新核对每一块的实际内容，包括未改写的块。
 // 启用前用 [Checkpointer.Setup] 建表。同一张表的读写进程应一起启用，
 // 已有整档仍能读取。未启用的读取方遇到分块档会报错。其他方言不能使用此选项。
 func WithSQLiteCheckpointChunks() CheckpointerOption {
@@ -58,44 +58,36 @@ func nextChunk(data []byte) int {
 	return end
 }
 
-// body 引用原始序列化字节，equal 记录与槽内原块的逐字节比较结果。
-type checkpointBlock struct {
-	body  []byte
-	equal bool
-}
-
-// chunkCheck 只在当前写事务内复用分界和比较结果。
-type chunkCheck struct {
-	blocks          []checkpointBlock
-	expectedChanges int64
-}
-
-func (c *Checkpointer) writeChunks(ctx context.Context, tx *dbsql.Tx, sid, ns string, payload []byte, check *chunkCheck) ([]byte, error) {
+// 分块只引用序列化缓冲区。发布前后都以这份原始快照为准。
+func splitCheckpoint(payload []byte) ([]byte, [][]byte) {
 	if len(payload) < chunkThreshold {
 		return payload, nil
 	}
-	var blocks []checkpointBlock
+	var blocks [][]byte
 	for rest := payload; len(rest) > 0; {
 		end := nextChunk(rest)
-		blocks = append(blocks, checkpointBlock{body: rest[:end]})
+		blocks = append(blocks, rest[:end])
 		rest = rest[end:]
 	}
+	return fmt.Appendf(nil, "%s%x", chunkHeader, sha256.Sum256(payload)), blocks
+}
 
+func (c *Checkpointer) writeChunks(ctx context.Context, tx *dbsql.Tx, sid, ns string, blocks [][]byte) error {
 	// 在锁住槽的事务内先比较再写。若把判等放进 UPSERT 的 WHERE，
 	// 零行受影响就无法区分内容没变与数据库跳过了必要的写入。
-	q := fmt.Sprintf("SELECT pos,body,total_changes() FROM [%s.chunks] WHERE sid=? AND ns=?", c.table)
+	q := fmt.Sprintf("SELECT pos,body FROM [%s.chunks] WHERE sid=? AND ns=?", c.table)
 	rows, err := tx.QueryContext(ctx, q, sid, ns)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer rows.Close()
-	var stale, before int64
-	reused := 0
+	var stale int64
+	equal := make([]bool, len(blocks))
 	for rows.Next() {
 		var rawPos any
 		var body dbsql.RawBytes
-		if err := rows.Scan(&rawPos, &body, &before); err != nil {
-			return nil, err
+		if err := rows.Scan(&rawPos, &body); err != nil {
+			return err
 		}
 		// SQLite 允许非整数占用 INTEGER 列。禁止把文本或 BLOB 位置转换成合法块号。
 		pos, ok := rawPos.(int64)
@@ -103,82 +95,61 @@ func (c *Checkpointer) writeChunks(ctx context.Context, tx *dbsql.Tx, sid, ns st
 			stale++
 			continue
 		}
-		if bytes.Equal(body, blocks[pos].body) {
-			blocks[pos].equal = true
-			reused++
-		}
+		equal[pos] = bytes.Equal(body, blocks[pos])
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return err
 	}
 	q = fmt.Sprintf(`INSERT INTO [%s.chunks](sid,ns,pos,body) VALUES(?,?,?,?)
 		ON CONFLICT(sid,ns,pos) DO UPDATE SET body=excluded.body`, c.table)
 	stmt, err := tx.PrepareContext(ctx, q)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer stmt.Close()
 	for pos, block := range blocks {
-		if block.equal {
+		if equal[pos] {
 			continue
 		}
-		result, err := stmt.ExecContext(ctx, sid, ns, pos, block.body)
+		result, err := stmt.ExecContext(ctx, sid, ns, pos, block)
 		if err == nil {
 			err = expectSQLiteChanges(result, 1)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("write checkpoint chunk %d: %w", pos, err)
+			return fmt.Errorf("write checkpoint chunk %d: %w", pos, err)
 		}
 	}
 	if stale > 0 {
 		q = fmt.Sprintf("DELETE FROM [%s.chunks] WHERE sid=? AND ns=? AND (typeof(pos)<>'integer' OR pos<0 OR pos>=?)", c.table)
 		result, err := tx.ExecContext(ctx, q, sid, ns, len(blocks))
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if err := expectSQLiteChanges(result, stale); err != nil {
-			return nil, fmt.Errorf("trim checkpoint chunks: %w", err)
+			return fmt.Errorf("trim checkpoint chunks: %w", err)
 		}
 	}
-	// 主行必写一次，块的每次必要写入和尾块删除均已独立核对影响行数。
-	// 限制动态 SQL 的参数个数。改动多时直接整槽回读。
-	check.blocks = blocks
-	if updated := len(blocks) - reused; reused > 0 && updated <= 64 {
-		check.expectedChanges = before + stale + int64(updated) + 1
-	}
-	return fmt.Appendf(nil, "%s%x", chunkHeader, sha256.Sum256(payload)), nil
+	return nil
 }
 
-// verifyChunkWrite 核对主行和各块。写锁排除了其他连接的写入。若同连接的
-// total_changes 增量不同于框架已核对的写入数（如有触发器写入），则回读全部块。
-// 计数只用来判断能否复用此前的逐字节比较，所有新写入的字节仍须回读。
-func (c *Checkpointer) verifyChunkWrite(ctx context.Context, tx *dbsql.Tx, sid, ns string, args []any, check chunkCheck) error {
-	q := fmt.Sprintf(`SELECT total_changes() FROM %s WHERE parent_ns=? AND status=? AND schema_ver=?
+// verifySQLiteWrite 在主行和触发器执行完后复查主行和所有块。同一连接的增量 BLOB 写
+// 可能不计入 total_changes()，写前的逐字节比较只能用于跳过不必要的更新。
+func (c *Checkpointer) verifySQLiteWrite(ctx context.Context, tx *dbsql.Tx, sid, ns string, args []any, blocks [][]byte) error {
+	q := fmt.Sprintf(`SELECT 1 FROM %s WHERE parent_ns=? AND status=? AND schema_ver=?
 		AND graph_id=? AND created_at=? AND payload=? AND sid=? AND ns=?`, c.table)
-	var after int64
-	if err := tx.QueryRowContext(ctx, q, args...).Scan(&after); err != nil {
+	var one int
+	if err := tx.QueryRowContext(ctx, q, args...).Scan(&one); err != nil {
 		return fmt.Errorf("verify sqlite checkpoint row: %w", err)
 	}
-	if len(check.blocks) == 0 {
+	if len(blocks) == 0 {
+		present, err := c.hasChunkTable(ctx, tx)
+		if err != nil || !present {
+			return err
+		}
 		return c.checkNoChunks(ctx, tx, " WHERE sid=? AND ns=?", sid, ns)
 	}
-	column := "body"
-	var binds []any
-	reuse := check.expectedChanges > 0 && after == check.expectedChanges
-	if reuse {
-		for pos, block := range check.blocks {
-			if !block.equal {
-				binds = append(binds, pos)
-			}
-		}
-		column = "NULL"
-		if len(binds) > 0 {
-			column = "CASE WHEN pos IN (" + placeholders(c.dialect, 1, len(binds)) + ") THEN body END"
-		}
-	}
-	// 即使所有块都相同也核对完整的位置序列，不能遗漏多余、缺失或非整数位置。
-	q = fmt.Sprintf("SELECT pos,%s FROM [%s.chunks] WHERE sid=? AND ns=? ORDER BY pos", column, c.table)
-	rows, err := tx.QueryContext(ctx, q, append(binds, sid, ns)...)
+	q = fmt.Sprintf("SELECT pos,body FROM [%s.chunks] WHERE sid=? AND ns=? ORDER BY pos", c.table)
+	rows, err := tx.QueryContext(ctx, q, sid, ns)
 	if err != nil {
 		return fmt.Errorf("verify sqlite checkpoint chunks: %w", err)
 	}
@@ -190,11 +161,10 @@ func (c *Checkpointer) verifyChunkWrite(ctx context.Context, tx *dbsql.Tx, sid, 
 		if err := rows.Scan(&pos, &body); err != nil {
 			return err
 		}
-		if pos != int64(count) || count >= len(check.blocks) {
+		if pos != int64(count) || count >= len(blocks) {
 			return fmt.Errorf("invalid sqlite checkpoint chunk position %d", count)
 		}
-		block := check.blocks[count]
-		if (!reuse || !block.equal) && !bytes.Equal(body, block.body) {
+		if !bytes.Equal(body, blocks[count]) {
 			return fmt.Errorf("sqlite checkpoint chunk %d changed during write", count)
 		}
 		count++
@@ -202,7 +172,7 @@ func (c *Checkpointer) verifyChunkWrite(ctx context.Context, tx *dbsql.Tx, sid, 
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	if count != len(check.blocks) {
+	if count != len(blocks) {
 		return errors.New("missing sqlite checkpoint chunks after write")
 	}
 	return nil
@@ -211,8 +181,12 @@ func (c *Checkpointer) verifyChunkWrite(ctx context.Context, tx *dbsql.Tx, sid, 
 // queryChunked 在一条 SELECT 中读主行和所有块，整个结果共用一个 SQLite 快照。
 // 入口传入已限定 sid 的主表查询，外层按槽和位置排序，整档与分块档可以混排。
 func (c *Checkpointer) queryChunked(ctx context.Context, db checkpointQueryer, prefix, q, sid string, args ...any) ([]compose_v2.NSCheckpoint, error) {
-	query := fmt.Sprintf(`SELECT cp.ns, cp.payload, b.pos, b.body FROM (%s) AS cp
-		LEFT JOIN [%s.chunks] AS b ON b.sid=? AND b.ns=cp.ns ORDER BY cp.ns, b.pos`, q, c.table)
+	// 首块才查询这一槽的正文总长。只用作容量提示，限制预分配，不能替代完整性核验。
+	query := fmt.Sprintf(`SELECT cp.ns, cp.payload, cp.key_enc, cp.key_raw, b.pos, b.body,
+		CASE WHEN b.pos=0 THEN (SELECT sum(length(s.body)) FROM [%[2]s.chunks] AS s
+			WHERE s.sid=b.sid AND s.ns=b.ns) ELSE 0 END
+		FROM (%[1]s) AS cp LEFT JOIN [%[2]s.chunks] AS b ON b.sid=? AND b.ns=cp.ns
+		ORDER BY cp.ns, b.pos`, q, c.table)
 	rows, err := db.QueryContext(ctx, query, append(args, sid)...)
 	if err != nil {
 		return nil, fmt.Errorf("query checkpoint chunks: %w", err)
@@ -243,13 +217,18 @@ func (c *Checkpointer) queryChunked(ctx context.Context, db checkpointQueryer, p
 	haveRow := false
 	for rows.Next() {
 		var name, raw string
+		var key sqliteStoredKey
+		var size int64
 		var rawPos any
 		var body dbsql.RawBytes
-		if err := rows.Scan(&name, &raw, &rawPos, &body); err != nil {
+		if err := rows.Scan(&name, &raw, &key.encoding, &key.raw, &rawPos, &body, &size); err != nil {
 			return nil, err
 		}
 		if !compose_v2.IsNSInSubtree(prefix, name) {
 			continue
+		}
+		if !key.matches(name) {
+			return nil, errors.New("invalid sqlite checkpoint namespace encoding")
 		}
 		if haveRow && ns != name {
 			if err := finish(); err != nil {
@@ -262,6 +241,9 @@ func (c *Checkpointer) queryChunked(ctx context.Context, db checkpointQueryer, p
 			pos, ok := rawPos.(int64)
 			if !ok || pos != int64(count) || len(body) == 0 {
 				return nil, errors.New("missing checkpoint chunk")
+			}
+			if count == 0 && size > 0 {
+				data = make([]byte, 0, min(size, 8<<20))
 			}
 			data = append(data, body...)
 			count++

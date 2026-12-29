@@ -43,7 +43,7 @@ func (c *Checkpointer) LoadAllInSession(ctx context.Context, sessionID string) (
 //
 // 按会话内最大的 CreatedAt 降序、会话 ID 升序保留前 keepLastN 个会话，
 // 删除其余会话并返回删除的主行数。keepLastN 非正时清空全部会话。
-// SQLite 在同一事务内核对主行和分块是否已回收，失败时回滚并返回 0。
+// SQLite 在同一事务内核对保留键能否无损往返、主行和分块是否已回收，失败时回滚并返回 0。
 // 保留集合需扫描全表，保留的会话数还受数据库绑定参数上限约束。
 func (c *Checkpointer) Cleanup(ctx context.Context, keepLastN int32) (int32, error) {
 	if _, sqlite := c.dialect.(SQLite); !sqlite {
@@ -86,12 +86,17 @@ func (c *Checkpointer) cleanup(ctx context.Context, db checkpointQueryer, keepLa
 	//
 	// PoC 简化: 先 SELECT 拿保留 sid 列表, 再 DELETE WHERE sid NOT IN (列表) —
 	// 两步 SQL, 跨 backend 兼容性最好.
+	columns := "sid"
+	_, sqlite := c.dialect.(SQLite)
+	if sqlite {
+		columns += ", " + sqliteKeyColumns("sid")
+	}
 	q := fmt.Sprintf(
 		// 二级 sid ASC: created_at 撞值时 (同 sid 下多 ns 并发写常见, 纳秒时间戳在
 		// darwin 上实测只有微秒粒度) 保哪个 sid 不能由 DB 心情决定 —— 显式 tie-break
 		// 保跨 backend 确定性.
-		`SELECT sid FROM %s GROUP BY sid ORDER BY MAX(created_at) DESC, sid ASC LIMIT %s`,
-		c.table, ph(1),
+		`SELECT %s FROM %s GROUP BY sid ORDER BY MAX(created_at) DESC, sid ASC LIMIT %s`,
+		columns, c.table, ph(1),
 	)
 	rows, err := db.QueryContext(ctx, q, keepLastN)
 	if err != nil {
@@ -102,8 +107,16 @@ func (c *Checkpointer) cleanup(ctx context.Context, db checkpointQueryer, keepLa
 	keepSids := []string{}
 	for rows.Next() {
 		var sid string
-		if err := rows.Scan(&sid); err != nil {
+		var key sqliteStoredKey
+		fields := []any{&sid}
+		if sqlite {
+			fields = append(fields, &key.encoding, &key.raw)
+		}
+		if err := rows.Scan(fields...); err != nil {
 			return 0, fmt.Errorf("sql cp Cleanup scan: %w", err)
+		}
+		if sqlite && !key.matches(sid) {
+			return 0, fmt.Errorf("invalid sqlite checkpoint session encoding")
 		}
 		keepSids = append(keepSids, sid)
 	}

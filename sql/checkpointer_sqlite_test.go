@@ -1,14 +1,232 @@
 package sql_test
 
 import (
+	"context"
+	dbsql "database/sql"
+	"database/sql/driver"
 	"errors"
+	"maps"
 	"strings"
 	"testing"
 	"time"
 
 	"crew-go/compose_v2"
 	storage "crew-go/sql"
+
+	"modernc.org/sqlite"
 )
+
+// 用独立驱动模拟增量 BLOB 写未计入 total_changes，避免修改进程共用的 SQLite 函数。
+type chunkTestConnector struct{ d *sqlite.Driver }
+
+func (c chunkTestConnector) Connect(context.Context) (driver.Conn, error) {
+	return c.d.Open(":memory:")
+}
+
+func (c chunkTestConnector) Driver() driver.Driver { return c.d }
+
+func TestSQLiteChunkUncountedWrite(t *testing.T) {
+	ctx := t.Context()
+	d := &sqlite.Driver{}
+	var published int64
+	d.MustRegisterScalarFunction("total_changes", 0, func(*sqlite.FunctionContext, []driver.Value) (driver.Value, error) {
+		return published, nil
+	})
+	d.MustRegisterScalarFunction("record_publish", 0, func(*sqlite.FunctionContext, []driver.Value) (driver.Value, error) {
+		published++
+		return published, nil
+	})
+	db := dbsql.OpenDB(chunkTestConnector{d})
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	cp := chunkStore(t, db)
+	first := largeCheckpoint(t, 4)
+	if err := cp.SaveNS(ctx, "sid", "", first); err != nil {
+		t.Fatal(err)
+	}
+	// 同档重存只需更新主行。保留块的位置和长度，单独验证它的字节有没有被改写。
+	chunkExec(t, db, `CREATE TEMP TRIGGER change_body AFTER UPDATE OF payload ON history_cp BEGIN
+		UPDATE [history_cp.chunks] SET body=zeroblob(length(body)) WHERE pos=1;
+		SELECT record_publish();
+	END`)
+	if err := cp.SaveNS(ctx, "sid", "", first); err == nil || published != 1 {
+		t.Fatalf("uncounted write: published=%d err=%v", published, err)
+	}
+	assertCheckpoint(t, cp, "sid", "", first)
+	chunkExec(t, db, "DROP TRIGGER change_body")
+	if err := cp.SaveNS(ctx, "sid", "", first); err != nil {
+		t.Fatal(err)
+	}
+	assertCheckpoint(t, cp, "sid", "", first)
+}
+
+// 预分配只影响拼接成本。超过 8 MiB 后仍要读到尾部，并按槽重置拼接状态。
+func TestSQLiteChunkReadBeyondCapacityHint(t *testing.T) {
+	ctx, db := t.Context(), newSQLiteDB(t)
+	cp := chunkStore(t, db)
+	node := compose_v2.NodeID(strings.Repeat("x", 8<<20) + "end")
+	first := &compose_v2.Checkpoint{NodeVisits: map[compose_v2.NodeID]int{node: 3}}
+	if err := cp.SaveNS(ctx, "sid", "a", first); err != nil {
+		t.Fatal(err)
+	}
+	if err := cp.SaveNS(ctx, "sid", "b", &compose_v2.Checkpoint{GraphID: "small"}); err != nil {
+		t.Fatal(err)
+	}
+	all, err := cp.LoadAllInSession(ctx, "sid")
+	if err != nil || len(all) != 2 || all[0].NS != "a" || !maps.Equal(all[0].Checkpoint.NodeVisits, first.NodeVisits) ||
+		all[1].NS != "b" || all[1].Checkpoint.GraphID != "small" {
+		t.Fatalf("mixed slots beyond capacity hint: count=%d err=%v", len(all), err)
+	}
+}
+
+func TestSQLiteCheckpointRejectsBlobNamespace(t *testing.T) {
+	for _, mode := range []string{"plain", "inline", "chunks"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, db := t.Context(), newSQLiteDB(t)
+			cp := chunkStore(t, db)
+			if mode == "plain" {
+				cp = storage.NewCheckpointer(db, storage.SQLite{}, storage.WithCheckpointerTable("history_cp"))
+			}
+			first := &compose_v2.Checkpoint{Status: compose_v2.CPStatusPending, GraphID: "first"}
+			if mode == "chunks" {
+				first = largeCheckpoint(t, 3)
+			}
+			for _, ns := range []string{"a", "a#2"} {
+				if err := cp.SaveNS(ctx, "sid", ns, first); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// SQLite 允许 TEXT 和 BLOB 以相同字节同时占用主键，后者不能合并到前者。
+			chunkExec(t, db, `INSERT INTO history_cp
+				SELECT sid,CAST(ns AS BLOB),parent_ns,status,schema_ver,graph_id,created_at,payload
+				FROM history_cp WHERE ns='a#2'`)
+			if got, err := cp.LoadAllInSession(ctx, "sid"); err == nil || got != nil {
+				t.Error("listed malformed slot")
+			}
+			if got, err := cp.ListPending(ctx, "sid"); err == nil || got != nil {
+				t.Error("listed malformed pending slot")
+			}
+			assertCheckpoint(t, cp, "sid", "a#2", first)
+			original, err := cp.LoadNS(ctx, "sid", "a")
+			if err != nil || original == nil {
+				t.Fatalf("load valid slot: %v", err)
+			}
+			cond := compose_v2.CheckpointDeleteCondition{Expected: []compose_v2.NSCheckpoint{{NS: "a", Checkpoint: original}}}
+			if n, err := cp.DeleteSubtree(ctx, "sid", "a", cond); err != nil || n != 1 {
+				t.Fatalf("delete valid subtree: %d %v", n, err)
+			}
+			assertCheckpoint(t, cp, "sid", "a#2", first)
+		})
+	}
+}
+
+func TestSQLiteCheckpointCleanupRejectsBlobSession(t *testing.T) {
+	ctx, db := t.Context(), newSQLiteDB(t)
+	cp := chunkStore(t, db)
+	first := largeCheckpoint(t, 3)
+	if err := cp.SaveNS(ctx, "sid", "", first); err != nil {
+		t.Fatal(err)
+	}
+	chunkExec(t, db, `INSERT INTO history_cp
+		SELECT CAST(sid AS BLOB),ns,parent_ns,status,schema_ver,graph_id,created_at+1,payload FROM history_cp`)
+	if n, err := cp.Cleanup(ctx, 1); err == nil || n != 0 {
+		t.Errorf("deleted a retained slot: %d %v", n, err)
+	}
+	assertCheckpoint(t, cp, "sid", "", first)
+	if n, err := cp.Cleanup(ctx, 0); err != nil || n != 2 {
+		t.Fatalf("clear both rows: %d %v", n, err)
+	}
+}
+
+func TestSQLiteCheckpointRejectsLossyStoredKeys(t *testing.T) {
+	for _, encoding := range []string{"UTF-16le", "UTF-16be"} {
+		for _, tc := range []struct{ key, le, be string }{
+			{"a\U00010062", "610000D862E0", "0061D800E062"},
+			{"a\uFFFD", "6100FEFF", "0061FFFE"},
+			{"a\uFFFD", "6100FFFF", "0061FFFF"},
+		} {
+			t.Run(encoding+"/"+tc.le, func(t *testing.T) {
+				ctx, db := t.Context(), newSQLiteDB(t)
+				chunkExec(t, db, "PRAGMA encoding='"+encoding+"'")
+				cp := chunkStore(t, db)
+				// 覆盖读取时折叠的代理对，以及回绑时才转成替换字符的非字符。
+				key, bad := tc.key, tc.le
+				if encoding == "UTF-16be" {
+					bad = tc.be
+				}
+				first := &compose_v2.Checkpoint{GraphID: "first", Status: compose_v2.CPStatusPending}
+				if err := cp.SaveNS(ctx, key, key, first); err != nil {
+					t.Fatal(err)
+				}
+				chunkExec(t, db, `INSERT INTO history_cp
+				SELECT sid,CAST(x'`+bad+`' AS TEXT),parent_ns,status,schema_ver,graph_id,created_at,payload FROM history_cp`)
+				if got, err := cp.LoadAllInSession(ctx, key); err == nil || got != nil {
+					t.Error("merged a lossy namespace")
+				}
+				chunkExec(t, db, `DELETE FROM history_cp WHERE CAST(ns AS BLOB)=x'`+bad+`';
+				INSERT INTO history_cp SELECT CAST(x'`+bad+`' AS TEXT),ns,parent_ns,status,schema_ver,graph_id,created_at+1,payload FROM history_cp`)
+				if n, err := cp.Cleanup(ctx, 1); err == nil || n != 0 {
+					t.Errorf("misidentified retained session: %d %v", n, err)
+				}
+				chunkExec(t, db, `DELETE FROM history_cp WHERE CAST(sid AS BLOB)=x'`+bad+`'`)
+				if n, err := cp.Cleanup(ctx, 1); err != nil || n != 0 {
+					t.Fatalf("valid retained session: %d %v", n, err)
+				}
+				if slots, err := cp.ListPending(ctx, key); err != nil || len(slots) != 1 || slots[0].NS != key {
+					t.Fatalf("valid namespace: %v %v", slots, err)
+				}
+			})
+		}
+	}
+}
+
+func TestSQLitePlainCheckpointConfirmsPublish(t *testing.T) {
+	ctx, db := t.Context(), newSQLiteDB(t)
+	cp := storage.NewCheckpointer(db, storage.SQLite{}, storage.WithCheckpointerTable("history_cp"))
+	if err := cp.Setup(ctx); err != nil {
+		t.Fatal(err)
+	}
+	first := largeCheckpoint(t, 3)
+	if err := cp.SaveNS(ctx, "sid", "", first); err != nil {
+		t.Fatal(err)
+	}
+	chunkExec(t, db, `CREATE TRIGGER change_row AFTER UPDATE OF payload ON history_cp BEGIN
+		UPDATE history_cp SET payload='{}' WHERE rowid=NEW.rowid;
+	END`)
+	if err := cp.SaveNS(ctx, "sid", "", first); err == nil {
+		t.Fatal("saved changed inline payload")
+	}
+	assertCheckpoint(t, cp, "sid", "", first)
+	if got, err := cp.ClaimResume(ctx, "sid", "", first, first); err == nil || got != nil {
+		t.Fatal("claimed changed inline payload")
+	}
+	assertCheckpoint(t, cp, "sid", "", first)
+}
+
+func TestSQLiteExistingCheckpointDoesNotInsert(t *testing.T) {
+	ctx, db := t.Context(), newSQLiteDB(t)
+	cp := chunkStore(t, db)
+	first := largeCheckpoint(t, 3)
+	if err := cp.SaveNS(ctx, "sid", "", first); err != nil {
+		t.Fatal(err)
+	}
+	other := *first
+	other.GraphID = "other"
+	chunkExec(t, db, `CREATE TRIGGER before_slot BEFORE INSERT ON history_cp BEGIN
+		DELETE FROM history_cp WHERE sid=NEW.sid AND ns=NEW.ns;
+	END`)
+	if err := cp.SaveNS(ctx, "sid", "", &other); !errors.Is(err, compose_v2.ErrGraphIDConflict) {
+		t.Errorf("graph conflict lost: %v", err)
+	}
+	if got, err := cp.ClaimResume(ctx, "sid", "", nil, &other); !errors.Is(err, compose_v2.ErrCheckpointStale) || got != nil {
+		t.Errorf("existing checkpoint claimed as new: %v", err)
+	}
+	assertCheckpoint(t, cp, "sid", "", first)
+	if err := cp.SaveNS(ctx, "sid", "new", &other); err != nil {
+		t.Fatal(err)
+	}
+	assertCheckpoint(t, cp, "sid", "new", &other)
+}
 
 func TestSQLiteClaimConfirmsPlaceholder(t *testing.T) {
 	for _, mode := range []string{"plain", "chunks"} {

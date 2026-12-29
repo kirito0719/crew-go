@@ -34,6 +34,50 @@ func BenchmarkCheckpointHistory(b *testing.B) {
 	}
 }
 
+// BenchmarkCheckpointLoad 在固定连接上测分块装配、校验和解码的总开销。
+// 文件库新连接的端到端延迟由 BenchmarkCheckpointHistory 单独测量。
+func BenchmarkCheckpointLoad(b *testing.B) {
+	for _, size := range []int{3, 24, 96} {
+		b.Run(fmt.Sprintf("%dKiB", 64*size), func(b *testing.B) {
+			ctx := b.Context()
+			db, err := storage.OpenSQLiteForTest()
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer db.Close()
+			cp := storage.NewCheckpointer(db, storage.SQLite{}, storage.WithSQLiteCheckpointChunks())
+			if err := cp.Setup(ctx); err != nil {
+				b.Fatal(err)
+			}
+			messages := make([]*schema.Message, size)
+			for i := range messages {
+				messages[i] = schema.UserMessage(fmt.Sprintf("%d-%s", i, strings.Repeat("x", 65536)))
+			}
+			want := historySnapshot(b, "s", size, messages)
+			if err := cp.SaveNS(ctx, "s", "", want); err != nil {
+				b.Fatal(err)
+			}
+			expected, err := compose_v2.MarshalCheckpoint(want)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.SetBytes(int64(len(expected)))
+			b.ReportAllocs()
+			var got *compose_v2.Checkpoint
+			for b.Loop() {
+				got, err = cp.LoadNS(ctx, "s", "")
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+			actual, err := compose_v2.MarshalCheckpoint(got)
+			if err != nil || !bytes.Equal(actual, expected) {
+				b.Fatalf("reloaded snapshot differs: %v", err)
+			}
+		})
+	}
+}
+
 func historySnapshot(t testing.TB, sid string, step int, messages []*schema.Message) *compose_v2.Checkpoint {
 	t.Helper()
 	compose_v2.RegisterValueType[[]*schema.Message]("[]*schema.Message")

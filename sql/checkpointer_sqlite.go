@@ -4,13 +4,55 @@ import (
 	"bytes"
 	"context"
 	dbsql "database/sql"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"crew-go/compose_v2"
 )
+
+// 列表和保留集合要把数据库键转回 Go 字符串。SQLite 可把不同的 UTF-16
+// 序列转成同一串 UTF-8，BLOB 键也能被 Scan 成同名字符串。保留原字节和
+// 数据库中字符 A 的编码，校验转码无损后才允许合并或重新绑定这个键。
+func sqliteKeyColumns(column string) string {
+	return fmt.Sprintf(`CASE WHEN typeof(%[1]s)='text' THEN CAST('A' AS BLOB) END AS key_enc,
+		CAST(%[1]s AS BLOB) AS key_raw`, column)
+}
+
+type sqliteStoredKey struct {
+	encoding, raw dbsql.RawBytes
+}
+
+func (k sqliteStoredKey) matches(value string) bool {
+	if !utf8.ValidString(value) {
+		return false
+	}
+	var order binary.ByteOrder
+	switch string(k.encoding) {
+	case "A":
+		return string(k.raw) == value
+	case "A\x00":
+		order = binary.LittleEndian
+	case "\x00A":
+		order = binary.BigEndian
+	default:
+		return false
+	}
+	units := utf16.Encode([]rune(value))
+	if len(k.raw) != 2*len(units) {
+		return false
+	}
+	for i, unit := range units {
+		// 这两个非字符即使读取时保真，作为参数重新绑定到 UTF-16 库也可能丢失。
+		if unit == 0xfffe || unit == 0xffff || order.Uint16(k.raw[2*i:]) != unit {
+			return false
+		}
+	}
+	return true
+}
 
 // SQLite 在 UTF-16 库中可能把 U+FFFE 和 U+FFFF 转成 U+FFFD。只对这些罕见
 // 输入实测绑定往返，UTF-8 库仍可逐字节寻址。读、删、租约也要在绑定前检查。

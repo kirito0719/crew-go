@@ -61,6 +61,9 @@ func TestCheckpointer_SaveNS_BindsPayloadAsString(t *testing.T) {
 				).
 				WillReturnResult(sqlmock.NewResult(0, 1))
 			if tc.name == "SQLite" {
+				mock.ExpectQuery("SELECT 1 FROM crew_checkpoint WHERE parent_ns").
+					WithArgs("", sqlmock.AnyArg(), 1, "g1", sqlmock.AnyArg(), payloadIsString{t}, "sid1", "").
+					WillReturnRows(sqlmock.NewRows([]string{"1"}).AddRow(1))
 				mock.ExpectQuery("SELECT 1 FROM sqlite_master").WithArgs("crew_checkpoint.chunks").WillReturnRows(sqlmock.NewRows([]string{"1"}))
 			}
 			mock.ExpectCommit()

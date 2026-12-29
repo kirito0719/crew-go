@@ -99,10 +99,10 @@ func NewCheckpointer(db *dbsql.DB, dialect Dialect, opts ...CheckpointerOption) 
 // [compose_v2.ErrGraphIDConflict] 并保留原档。允许替换时，空 GraphID 也会覆盖原值。
 //
 // 判定与写入使用同一事务，先锁定再判断。
-//  1. 空槽插入占位行。SQLite 通过 INSERT 取得写锁，冲突时保持原行不变。
+//  1. 空槽插入占位行。SQLite 通过条件插入取得写锁，已有槽不触发插入。
 //     其他方言在 READ COMMITTED 下由 [Dialect.UpsertSuffix] 对冲突行加锁。
 //  2. 读取这一行的 graph_id，冲突就回滚。
-//  3. 替换整行。启用 SQLite 分块时在提交前核对主行及同槽的块。
+//  3. 替换整行。SQLite 在提交前核对主行，分块存储还会逐块复核同槽正文。
 //
 // 在空槽上并发写入两个不同的非空 GraphID，若无锁超时等数据库错误，只有一个能成功。
 // 冲突判定只读已锁定的 graph_id。SQLite 另用 RowsAffected 检查必要的写入是否执行。
@@ -205,16 +205,16 @@ func (c *Checkpointer) decodeCheckpoint(sid, ns string, data []byte) (*compose_v
 func (c *Checkpointer) lockCheckpointRow(ctx context.Context, tx *dbsql.Tx, sessionID, ns string) (bool, error) {
 	ph := c.dialect.Placeholder
 	_, sqlite := c.dialect.(SQLite)
-	// SQLite 即使未插入也会取得写锁，已有行无需触发一次空更新。
-	suffix := "ON CONFLICT (sid, ns) DO NOTHING"
-	if !sqlite {
-		suffix = c.dialect.UpsertSuffix([]string{"sid", "ns"}, []string{"sid"})
+	claim := fmt.Sprintf("INSERT INTO %s (sid, ns, parent_ns, status, schema_ver, graph_id, created_at, payload)", c.table)
+	if sqlite {
+		// 单条写语句先取得写锁。已有槽不能走到 BEFORE INSERT，否则触发器
+		// 在主键冲突判定前就能改掉待核对的 GraphID 或领取基线。
+		claim += fmt.Sprintf(` SELECT ?1, ?2, '', 0, 0, '', 0, '{}'
+			WHERE NOT EXISTS (SELECT 1 FROM %s WHERE sid=?1 AND ns=?2)`, c.table)
+	} else {
+		claim += fmt.Sprintf(" VALUES (%s, %s, '', 0, 0, '', 0, '{}') %s",
+			ph(1), ph(2), c.dialect.UpsertSuffix([]string{"sid", "ns"}, []string{"sid"}))
 	}
-	claim := fmt.Sprintf(
-		`INSERT INTO %s (sid, ns, parent_ns, status, schema_ver, graph_id, created_at, payload)
-		 VALUES (%s, %s, '', 0, 0, '', 0, '{}') %s`,
-		c.table, ph(1), ph(2), suffix,
-	)
 	result, err := tx.ExecContext(ctx, claim, sessionID, ns)
 	if err != nil || !sqlite {
 		return false, err
@@ -224,15 +224,16 @@ func (c *Checkpointer) lockCheckpointRow(ctx context.Context, tx *dbsql.Tx, sess
 }
 
 func (c *Checkpointer) writeCheckpointRow(ctx context.Context, tx *dbsql.Tx, sessionID, ns string, cp *compose_v2.Checkpoint, payload []byte) error {
-	var check chunkCheck
+	var blocks [][]byte
 	if c.chunks {
-		var err error
-		payload, err = c.writeChunks(ctx, tx, sessionID, ns, payload, &check)
-		if err != nil {
-			return err
+		payload, blocks = splitCheckpoint(payload)
+		if len(blocks) > 0 {
+			if err := c.writeChunks(ctx, tx, sessionID, ns, blocks); err != nil {
+				return err
+			}
 		}
 	}
-	if _, sqlite := c.dialect.(SQLite); sqlite && len(check.blocks) == 0 {
+	if _, sqlite := c.dialect.(SQLite); sqlite && len(blocks) == 0 {
 		var err error
 		payload, err = sqliteCheckpointText(ctx, tx, payload)
 		if err != nil {
@@ -250,13 +251,7 @@ func (c *Checkpointer) writeCheckpointRow(ctx context.Context, tx *dbsql.Tx, ses
 		return err
 	}
 	if _, sqlite := c.dialect.(SQLite); sqlite {
-		present, err := c.hasChunkTable(ctx, tx)
-		if err != nil {
-			return err
-		}
-		if present {
-			return c.verifyChunkWrite(ctx, tx, sessionID, ns, args, check)
-		}
+		return c.verifySQLiteWrite(ctx, tx, sessionID, ns, args, blocks)
 	}
 	return nil
 }
@@ -550,6 +545,11 @@ type checkpointReader interface {
 // queryNSCheckpoints 的查询均以 sid 为第一个参数，返回 ns 和 payload。
 func (c *Checkpointer) queryNSCheckpoints(ctx context.Context, db checkpointQueryer, prefix, q, sid string, rest ...any) ([]compose_v2.NSCheckpoint, error) {
 	args := append([]any{sid}, rest...)
+	_, sqlite := c.dialect.(SQLite)
+	if sqlite {
+		// TEXT 和同字节的 BLOB 可同时占用主键。保留存储类型，过滤兄弟后再拒绝非法槽。
+		q = "SELECT ns, payload, " + sqliteKeyColumns("ns") + " FROM (" + q + ")"
+	}
 	if c.chunks {
 		return c.queryChunked(ctx, db, prefix, q, sid, args...)
 	}
@@ -565,11 +565,19 @@ func (c *Checkpointer) queryNSCheckpoints(ctx context.Context, db checkpointQuer
 			ns      string
 			payload []byte
 		)
-		if err := rows.Scan(&ns, &payload); err != nil {
+		var key sqliteStoredKey
+		fields := []any{&ns, &payload}
+		if sqlite {
+			fields = append(fields, &key.encoding, &key.raw)
+		}
+		if err := rows.Scan(fields...); err != nil {
 			return nil, fmt.Errorf("sql cp scan: %w", err)
 		}
 		if !compose_v2.IsNSInSubtree(prefix, ns) {
 			continue
+		}
+		if sqlite && !key.matches(ns) {
+			return nil, errors.New("invalid sqlite checkpoint namespace encoding")
 		}
 		cp, err := c.decodeCheckpoint(sid, ns, payload)
 		if err != nil {
