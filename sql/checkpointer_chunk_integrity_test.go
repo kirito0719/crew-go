@@ -134,8 +134,15 @@ func TestSQLiteCheckpointIdentityEncoding(t *testing.T) {
 					t.Error("claimed invalid identity")
 				}
 			}
-			if ok, err := cp.ExistsNS(ctx, sid, ns); err != nil || ok {
-				t.Fatalf("slot retained: %v %v", ok, err)
+			// 非法键会在寻址前被拒绝，不能用查询失败证明占位行不存在。
+			badKey := field == "sid" || field == "ns"
+			if ok, err := cp.ExistsNS(ctx, sid, ns); ok || (err != nil) != badKey {
+				t.Fatalf("lookup: %v %v", ok, err)
+			}
+			var residual int
+			if err := db.QueryRow(`SELECT (SELECT count(*) FROM history_cp WHERE sid<>? OR ns<>?)
+				+ (SELECT count(*) FROM [history_cp.chunks] WHERE sid<>? OR ns<>?)`, valid, valid, valid, valid).Scan(&residual); err != nil || residual != 0 {
+				t.Fatalf("retained invalid slot: %d %v", residual, err)
 			}
 		})
 	}

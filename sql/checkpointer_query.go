@@ -14,6 +14,9 @@ import (
 // iter-3 H4 cross-sid isolation 协议 — 业务 PG 漏 WHERE sid=? 时 SaaS 数据
 // 泄露).
 func (c *Checkpointer) ListPending(ctx context.Context, sessionID string) ([]compose_v2.NSCheckpoint, error) {
+	if err := c.checkSQLiteKeys(ctx, c.db, sessionID); err != nil {
+		return nil, err
+	}
 	ph := c.dialect.Placeholder
 	q := fmt.Sprintf(
 		`SELECT ns, payload FROM %s WHERE sid = %s AND status = %s ORDER BY ns`,
@@ -24,6 +27,9 @@ func (c *Checkpointer) ListPending(ctx context.Context, sessionID string) ([]com
 
 // LoadAllInSession 实现 compose_v2.Checkpointer.LoadAllInSession.
 func (c *Checkpointer) LoadAllInSession(ctx context.Context, sessionID string) ([]compose_v2.NSCheckpoint, error) {
+	if err := c.checkSQLiteKeys(ctx, c.db, sessionID); err != nil {
+		return nil, err
+	}
 	ns := compose_v2.CheckpointSubtreeRoot(ctx, c, sessionID)
 	ph := c.dialect.Placeholder
 	q := fmt.Sprintf(
@@ -35,28 +41,10 @@ func (c *Checkpointer) LoadAllInSession(ctx context.Context, sessionID string) (
 
 // Cleanup 实现 compose_v2.Checkpointer.Cleanup.
 //
-// **协议** (checkpointer.go:77-81):
-//   - 按 sid 维度排序 (sid 下所有 ns cp 中**最大** CreatedAt 当 sid 排序键)
-//   - 保留最新 keepLastN 个 sid, 其余整 sid 删除
-//   - keepLastN <= 0 等价 0: 删全部 sid
-//   - 返删除的 cp 总数
-//
-// **SQL 实现**: 子查询 `SELECT sid GROUP BY sid ORDER BY MAX(created_at) DESC
-// LIMIT keepLastN` 拿"保留 sid 集合", 然后 `DELETE WHERE sid NOT IN (...)`.
-// 跨 backend 同款 SQL (PG/MySQL 都支持 GROUP BY + MAX + ORDER BY 子查询).
-//
-// **生产警告 (audit iter-5 视角 4 H6)**:
-//
-//   - 大表 (>100K sid / >1M cp 行) Cleanup 会全表扫 + 长事务 + 索引锁,
-//     执行时长 5-30s, 期间 SaveNS/LoadNS 阻塞业务雪崩
-//   - DELETE WHERE NOT IN (大集合) 业务 keepLastN=10000 时 IN 子句 10K 参数,
-//     PG 内存 spike / MySQL `max_allowed_packet` 64MB 默认会爆
-//
-// **生产部署建议**:
-//   - 低峰时间跑 (e.g., 凌晨 cron)
-//   - 业务自分 batch (每批 1000 sid, 间隔 60s) 避锁表雪崩
-//   - 业务 keepLastN 不要太大 (推荐 < 1000)
-//   - 大表场景考虑业务自管 Cleanup (TRUNCATE PARTITION / 分区表), 不调本 API
+// 按会话内最大的 CreatedAt 降序、会话 ID 升序保留前 keepLastN 个会话，
+// 删除其余会话并返回删除的主行数。keepLastN 非正时清空全部会话。
+// SQLite 在同一事务内核对主行和分块是否已回收，失败时回滚并返回 0。
+// 保留集合需扫描全表，保留的会话数还受数据库绑定参数上限约束。
 func (c *Checkpointer) Cleanup(ctx context.Context, keepLastN int32) (int32, error) {
 	if _, sqlite := c.dialect.(SQLite); !sqlite {
 		return c.cleanup(ctx, c.db, keepLastN)
@@ -82,7 +70,7 @@ func (c *Checkpointer) cleanup(ctx context.Context, db checkpointQueryer, keepLa
 
 	if keepLastN <= 0 {
 		// 删全部
-		result, err := c.deleteRows(ctx, db, c.table)
+		result, err := c.deleteCheckpointRows(ctx, db, "")
 		if err != nil {
 			return 0, fmt.Errorf("sql cp Cleanup all: %w", err)
 		}
@@ -123,9 +111,9 @@ func (c *Checkpointer) cleanup(ctx context.Context, db checkpointQueryer, keepLa
 		return 0, fmt.Errorf("sql cp Cleanup rows: %w", err)
 	}
 
-	// 如果 keepLastN >= 现有 sid 数, 不删任何
+	// 主表没有会话时也要检查分块表。旧库的孤块不能被当成回收成功。
 	if len(keepSids) == 0 {
-		return 0, nil
+		return 0, c.checkCleanupChunks(ctx, db, "")
 	}
 
 	// DELETE WHERE sid NOT IN (keepSids...)
@@ -133,16 +121,40 @@ func (c *Checkpointer) cleanup(ctx context.Context, db checkpointQueryer, keepLa
 	for i, sid := range keepSids {
 		args[i] = sid
 	}
-	target := fmt.Sprintf(
-		`%s WHERE sid NOT IN (%s)`,
-		c.table, placeholders(c.dialect, 1, len(keepSids)),
+	where := fmt.Sprintf(
+		` WHERE sid NOT IN (%s)`,
+		placeholders(c.dialect, 1, len(keepSids)),
 	)
-	result, err := c.deleteRows(ctx, db, target, args...)
+	result, err := c.deleteCheckpointRows(ctx, db, where, args...)
 	if err != nil {
 		return 0, fmt.Errorf("sql cp Cleanup delete: %w", err)
 	}
 	n, _ := result.RowsAffected()
 	return int32(n), nil
+}
+
+// deleteCheckpointRows 在主表的 AFTER 触发器全部执行后，复核相同范围的分块。
+// 租约删除只操作租约表，不进入存档回收。
+func (c *Checkpointer) deleteCheckpointRows(ctx context.Context, db checkpointQueryer, where string, args ...any) (dbsql.Result, error) {
+	result, err := c.deleteRows(ctx, db, c.table+where, args...)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.checkCleanupChunks(ctx, db, where, args...); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (c *Checkpointer) checkCleanupChunks(ctx context.Context, db checkpointQueryer, where string, args ...any) error {
+	if _, sqlite := c.dialect.(SQLite); !sqlite {
+		return nil
+	}
+	present, err := c.hasChunkTable(ctx, db)
+	if err != nil || !present {
+		return err
+	}
+	return c.checkNoChunks(ctx, db, where, args...)
 }
 
 // deleteRows 在 SQLite 写事务内用相同谓词确认没有被静默跳过的主行。

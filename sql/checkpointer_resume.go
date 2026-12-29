@@ -11,6 +11,9 @@ import (
 // ClaimResume 使用条件写入所在的事务锁保护存档世代和任务租约。
 // SQLite 只将本事务新建的槽视为空槽。已存在的存档必须能解码且与目标槽身份一致。
 func (c *Checkpointer) ClaimResume(ctx context.Context, sid, ns string, expected, source *compose_v2.Checkpoint) (*compose_v2.Checkpoint, error) {
+	if err := c.checkSQLiteKeys(ctx, c.db, sid, ns); err != nil {
+		return nil, err
+	}
 	tx, err := c.db.BeginTx(ctx, &dbsql.TxOptions{Isolation: dbsql.LevelReadCommitted})
 	if err != nil {
 		return nil, fmt.Errorf("sql checkpoint resume begin: %w", err)
@@ -26,7 +29,11 @@ func (c *Checkpointer) ClaimResume(ctx context.Context, sid, ns string, expected
 		return nil, fmt.Errorf("sql checkpoint resume lock: %w", err)
 	}
 	var current *compose_v2.Checkpoint
-	if !created {
+	if created {
+		if err := c.confirmSQLitePlaceholder(ctx, tx, sid, ns); err != nil {
+			return nil, err
+		}
+	} else {
 		current, err = c.loadCheckpoint(ctx, tx, sid, ns)
 		if err != nil {
 			return nil, fmt.Errorf("sql checkpoint resume read: %w", err)
@@ -40,6 +47,9 @@ func (c *Checkpointer) ClaimResume(ctx context.Context, sid, ns string, expected
 	}
 	claimed, err := compose_v2.PrepareResumeCheckpoint(sid, ns, current, expected, source)
 	if err != nil {
+		return nil, err
+	}
+	if err := c.checkSQLiteKeys(ctx, tx, claimed.ParentNS, claimed.GraphID); err != nil {
 		return nil, err
 	}
 	payload, err := c.marshalCheckpoint(claimed)

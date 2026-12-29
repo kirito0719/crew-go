@@ -60,6 +60,9 @@ func TestCheckpointer_SaveNS_BindsPayloadAsString(t *testing.T) {
 					sqlmock.AnyArg(), sqlmock.AnyArg(),
 				).
 				WillReturnResult(sqlmock.NewResult(0, 1))
+			if tc.name == "SQLite" {
+				mock.ExpectQuery("SELECT 1 FROM sqlite_master").WithArgs("crew_checkpoint.chunks").WillReturnRows(sqlmock.NewRows([]string{"1"}))
+			}
 			mock.ExpectCommit()
 
 			c := agentSQL.NewCheckpointer(db, tc.dialect)

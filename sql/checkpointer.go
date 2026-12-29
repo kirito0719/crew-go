@@ -39,6 +39,7 @@ const DefaultCheckpointTable = "crew_checkpoint"
 // [crew-go/compose_v2/checkpointer_conformance.RunCheckpointerTests] 验证自己的存储实现。
 //
 // 各种存储模式共用 [compose_v2.MarshalCheckpoint]，元数据和存档正文在同一事务中写入。
+// SQLite 读写、删除和任务租约会拒绝非法 UTF-8 键以及数据库转码无法保真的键。
 type Checkpointer struct {
 	db      *dbsql.DB
 	dialect Dialect
@@ -119,6 +120,9 @@ func (c *Checkpointer) SaveNS(ctx context.Context, sessionID, ns string, cp *com
 	if saved.ParentNS == "" {
 		saved.ParentNS = compose_v2.ParentNS(ns)
 	}
+	if err := c.checkSQLiteKeys(ctx, c.db, sessionID, ns, saved.ParentNS, saved.GraphID); err != nil {
+		return err
+	}
 	payload, err := c.marshalCheckpoint(&saved)
 	if err != nil {
 		return fmt.Errorf("sql cp SaveNS marshal: %w", err)
@@ -176,7 +180,7 @@ func (c *Checkpointer) SaveNS(ctx context.Context, sessionID, ns string, cp *com
 // JSON 会把非法字节替换为 U+FFFD，导致槽、图和任务身份在落盘后改变。
 func (c *Checkpointer) marshalCheckpoint(cp *compose_v2.Checkpoint) ([]byte, error) {
 	if _, sqlite := c.dialect.(SQLite); sqlite {
-		for _, value := range []string{cp.ID, cp.NS, cp.ParentNS, cp.GraphID, cp.TaskID, cp.Epoch} {
+		for _, value := range []string{cp.TaskID, cp.Epoch} {
 			if !utf8.ValidString(value) {
 				return nil, errors.New("invalid utf-8 in sqlite checkpoint identity")
 			}
@@ -220,10 +224,17 @@ func (c *Checkpointer) lockCheckpointRow(ctx context.Context, tx *dbsql.Tx, sess
 }
 
 func (c *Checkpointer) writeCheckpointRow(ctx context.Context, tx *dbsql.Tx, sessionID, ns string, cp *compose_v2.Checkpoint, payload []byte) error {
-	original := payload
+	var check chunkCheck
 	if c.chunks {
 		var err error
-		payload, err = c.writeChunks(ctx, tx, sessionID, ns, payload)
+		payload, err = c.writeChunks(ctx, tx, sessionID, ns, payload, &check)
+		if err != nil {
+			return err
+		}
+	}
+	if _, sqlite := c.dialect.(SQLite); sqlite && len(check.blocks) == 0 {
+		var err error
+		payload, err = sqliteCheckpointText(ctx, tx, payload)
 		if err != nil {
 			return err
 		}
@@ -238,8 +249,14 @@ func (c *Checkpointer) writeCheckpointRow(ctx context.Context, tx *dbsql.Tx, ses
 	if err := c.writeOne(ctx, tx, write, args...); err != nil {
 		return err
 	}
-	if c.chunks {
-		return c.verifyChunkWrite(ctx, tx, args, original)
+	if _, sqlite := c.dialect.(SQLite); sqlite {
+		present, err := c.hasChunkTable(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if present {
+			return c.verifyChunkWrite(ctx, tx, sessionID, ns, args, check)
+		}
 	}
 	return nil
 }
@@ -270,6 +287,9 @@ func expectSQLiteChanges(result dbsql.Result, want int64) error {
 
 // LoadNS 实现 compose_v2.Checkpointer.LoadNS. 不存在返 (nil, nil).
 func (c *Checkpointer) LoadNS(ctx context.Context, sessionID, ns string) (*compose_v2.Checkpoint, error) {
+	if err := c.checkSQLiteKeys(ctx, c.db, sessionID, ns); err != nil {
+		return nil, err
+	}
 	return c.loadCheckpoint(ctx, c.db, sessionID, ns)
 }
 
@@ -306,6 +326,9 @@ func (c *Checkpointer) loadCheckpoint(ctx context.Context, db checkpointReader, 
 
 // ExistsNS 实现 compose_v2.Checkpointer.ExistsNS.
 func (c *Checkpointer) ExistsNS(ctx context.Context, sessionID, ns string) (bool, error) {
+	if err := c.checkSQLiteKeys(ctx, c.db, sessionID, ns); err != nil {
+		return false, err
+	}
 	ph := c.dialect.Placeholder
 	q := fmt.Sprintf(
 		`SELECT 1 FROM %s WHERE sid = %s AND ns = %s LIMIT 1`,
@@ -334,9 +357,8 @@ func (c *Checkpointer) ExistsNS(ctx context.Context, sessionID, ns string) (bool
 //
 // # 实现：枚举 + 直接调权威判据，**不再有 SQL 复刻**
 //
-// 先 `SELECT ns WHERE sid = ?`（走主键前缀索引、只回一列短串），在 Go 里用
-// [compose_v2.IsNSInSubtree] 过滤，再按 ns 精确 `DELETE ... IN (...)`（分批，见
-// [deleteSubtreeBatchSize]）。
+// 无条件删除非空前缀时先枚举本会话的 namespace。条件删除还会读取目标范围内的
+// 快照并核对预期。两者都用 [compose_v2.IsNSInSubtree] 筛选，再按键分批精确删除。
 //
 // **为什么不再用 LIKE**：把「是不是子树」翻译成 LIKE 模式，等于让判据在一门**会解释
 // 输入**的语言里再活一份。这个模块为此付过两次代价，两次都静默：
@@ -357,23 +379,15 @@ func (c *Checkpointer) ExistsNS(ctx context.Context, sessionID, ns string) (bool
 //     中途某批失败返回的是「**已删的条数** + 那个错」（实测：批 1 删 500 成功、批 2 失败
 //     ⟹ 返 `(500, err)`），子树被删掉一半。
 //
-// **空前缀（删整 session）不受这两条影响**——它走上面那条单条 DELETE 快路径，不 SELECT
-// 也不分批，天然原子。
-//
-// ⚠️ **本 godoc 到此为止，不再讲「谁调它、残留会不会被别人扫掉」。**
-// 那段话在这里写过三版，每版都在修上一个错的同时造出新错（笼统说会 → 说反一档且漏列
-// 一处 → 修了一张表漏了另一张、还留下一句失效的总结）。根因不是粗心：它的输入维——调用点
-// 集合、每个调用点运行期的 ns、祖先 Run 的退出路径——**全在别的包**，而 `sql/` 是独立
-// go module，import 不到它们，注释审计的符号对账也够不着。散文在这儿承载了本该由代码
-// 承载的状态。
-//
-// 「残留会不会被扫掉」是**调用方那一侧的性质**，规则收敛在 [compose_v2.Checkpointer]
-// 的 `DeleteSubtree` 接口 godoc 里（一条不枚举调用点的判据）。
-//
-// PG / MySQL / SQLite 共用本段，方言只差 [Dialect.Placeholder] 渲染出的占位符。
+// 无条件删除整个会话时，一条 DELETE 就能删除主行。SQLite 在所有删除及触发器执行完后
+// 复查目标范围内的主行和分块。后续批次写回早先删除的槽时，整笔事务回滚。
+// 调用方清理范围见 [compose_v2.Checkpointer]。
 func (c *Checkpointer) DeleteSubtree(ctx context.Context, sessionID, nsPrefix string, condition ...compose_v2.CheckpointDeleteCondition) (int32, error) {
 	if len(condition) > 1 {
 		return 0, fmt.Errorf("expected at most one checkpoint delete condition")
+	}
+	if err := c.checkSQLiteKeys(ctx, c.db, sessionID, nsPrefix); err != nil {
+		return 0, err
 	}
 	token := compose_v2.CheckpointTaskLeaseToken(ctx, c.CheckpointTaskLeases(), sessionID)
 	_, sqlite := c.dialect.(SQLite)
@@ -398,6 +412,12 @@ func (c *Checkpointer) DeleteSubtree(ctx context.Context, sessionID, nsPrefix st
 	}
 	if err != nil {
 		return 0, err // 事务回滚全部删除。
+	}
+	// 按键分批删除后统一核对整棵子树。无条件整会话删除走单条语句，已在删除处核对。
+	if sqlite && (nsPrefix != "" || len(condition) == 1) {
+		if err := c.checkSQLiteSubtreeDeleted(ctx, tx, sessionID, nsPrefix); err != nil {
+			return 0, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("sql cp DeleteSubtree commit: %w", err)
@@ -443,8 +463,8 @@ func (c *Checkpointer) deleteSubtree(ctx context.Context, db checkpointQueryer, 
 
 	// 空前缀直接删除整个 session，无需枚举。
 	if nsPrefix == "" {
-		target := fmt.Sprintf("%s WHERE sid = %s", c.table, ph(1))
-		result, err := c.deleteRows(ctx, db, target, sessionID)
+		where := fmt.Sprintf(" WHERE sid = %s", ph(1))
+		result, err := c.deleteCheckpointRows(ctx, db, where, sessionID)
 		if err != nil {
 			return 0, fmt.Errorf("sql cp DeleteSubtree: %w", err)
 		}
@@ -505,9 +525,8 @@ func (c *Checkpointer) deleteNS(ctx context.Context, db checkpointQueryer, sessi
 			marks[i] = ph(i + 2) // ph(1) 是 sid
 			args = append(args, ns)
 		}
-		target := fmt.Sprintf(`%s WHERE sid = %s AND ns IN (%s)`,
-			c.table, ph(1), strings.Join(marks, ", "))
-		result, err := c.deleteRows(ctx, db, target, args...)
+		q := fmt.Sprintf(`DELETE FROM %s WHERE sid = %s AND ns IN (%s)`, c.table, ph(1), strings.Join(marks, ", "))
+		result, err := db.ExecContext(ctx, q, args...)
 		if err != nil {
 			return int32(total), fmt.Errorf("sql cp DeleteSubtree: %w", err)
 		}

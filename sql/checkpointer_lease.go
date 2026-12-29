@@ -63,6 +63,9 @@ func (c *Checkpointer) updateTaskLease(ctx context.Context, sid, token string, t
 	if millis == "" || sid == "" || token == "" || ttl.Milliseconds() <= 0 {
 		return false, errors.New("sql cp: invalid task lease request")
 	}
+	if err := c.checkSQLiteKeys(ctx, c.db, sid, token); err != nil {
+		return false, err
+	}
 	tx, err := c.db.BeginTx(ctx, &dbsql.TxOptions{Isolation: dbsql.LevelReadCommitted})
 	if err != nil {
 		return false, err
@@ -97,6 +100,9 @@ func (c *Checkpointer) updateTaskLease(ctx context.Context, sid, token string, t
 // ReleaseTaskLease 只移除属于 token 的租约记录。
 func (c Checkpointer) ReleaseTaskLease(ctx context.Context, sid, token string) error {
 	ph := c.dialect.Placeholder
+	if err := c.checkSQLiteKeys(ctx, c.db, sid, token); err != nil {
+		return err
+	}
 	target := fmt.Sprintf("%s WHERE sid = %s AND owner_token = %s", c.taskLeaseTable(), ph(1), ph(2))
 	if _, sqlite := c.dialect.(SQLite); !sqlite {
 		_, err := c.deleteRows(ctx, c.db, target, sid, token)
