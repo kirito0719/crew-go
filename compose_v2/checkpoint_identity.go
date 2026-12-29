@@ -119,15 +119,12 @@ func verifyGraphCheckpointScope(ctx context.Context, cfg *runOptions, rootRun bo
 }
 
 func verifyCheckpointSubtree(ctx context.Context, cp Checkpointer, sid, ns, taskID string, authorizedExact *Checkpoint) error {
-	slots, err := cp.LoadAllInSession(ctx, sid)
-	if leaseErr := CheckCheckpointTaskLease(ctx); leaseErr != nil {
-		return leaseErr
-	}
+	slots, err := loadCheckpointSubtree(ctx, cp, sid, ns)
 	if err != nil {
 		return fmt.Errorf("check checkpoint subtree %q for task %q: %w", ns, sid, err)
 	}
 	for _, slot := range slots {
-		if !IsNSInSubtree(ns, slot.NS) || !checkpointRequiresTaskOwnership(slot.Checkpoint) {
+		if !checkpointRequiresTaskOwnership(slot.Checkpoint) {
 			continue
 		}
 		if taskID != "" && slot.Checkpoint.TaskID == taskID {

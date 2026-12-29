@@ -2,6 +2,7 @@ package sql
 
 import (
 	"context"
+	dbsql "database/sql"
 	"fmt"
 
 	"crew-go/compose_v2"
@@ -18,17 +19,18 @@ func (c *Checkpointer) ListPending(ctx context.Context, sessionID string) ([]com
 		`SELECT ns, payload FROM %s WHERE sid = %s AND status = %s ORDER BY ns`,
 		c.table, ph(1), ph(2),
 	)
-	return c.queryNSCheckpoints(ctx, c.db, q, sessionID, int(compose_v2.CPStatusPending))
+	return c.queryNSCheckpoints(ctx, c.db, "", q, sessionID, int(compose_v2.CPStatusPending))
 }
 
 // LoadAllInSession 实现 compose_v2.Checkpointer.LoadAllInSession.
 func (c *Checkpointer) LoadAllInSession(ctx context.Context, sessionID string) ([]compose_v2.NSCheckpoint, error) {
+	ns := compose_v2.CheckpointSubtreeRoot(ctx, c, sessionID)
 	ph := c.dialect.Placeholder
 	q := fmt.Sprintf(
 		`SELECT ns, payload FROM %s WHERE sid = %s ORDER BY ns`,
 		c.table, ph(1),
 	)
-	return c.queryNSCheckpoints(ctx, c.db, q, sessionID)
+	return c.queryNSCheckpoints(ctx, c.db, ns, q, sessionID)
 }
 
 // Cleanup 实现 compose_v2.Checkpointer.Cleanup.
@@ -56,7 +58,7 @@ func (c *Checkpointer) LoadAllInSession(ctx context.Context, sessionID string) (
 //   - 业务 keepLastN 不要太大 (推荐 < 1000)
 //   - 大表场景考虑业务自管 Cleanup (TRUNCATE PARTITION / 分区表), 不调本 API
 func (c *Checkpointer) Cleanup(ctx context.Context, keepLastN int32) (int32, error) {
-	if !c.chunks {
+	if _, sqlite := c.dialect.(SQLite); !sqlite {
 		return c.cleanup(ctx, c.db, keepLastN)
 	}
 	// SQLite 触发器的 FAIL 可保留本条语句已经完成的删除。显式回滚才能同时保住主行和所有块。
@@ -80,7 +82,7 @@ func (c *Checkpointer) cleanup(ctx context.Context, db checkpointQueryer, keepLa
 
 	if keepLastN <= 0 {
 		// 删全部
-		result, err := db.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s`, c.table))
+		result, err := c.deleteRows(ctx, db, c.table)
 		if err != nil {
 			return 0, fmt.Errorf("sql cp Cleanup all: %w", err)
 		}
@@ -131,14 +133,35 @@ func (c *Checkpointer) cleanup(ctx context.Context, db checkpointQueryer, keepLa
 	for i, sid := range keepSids {
 		args[i] = sid
 	}
-	deleteQ := fmt.Sprintf(
-		`DELETE FROM %s WHERE sid NOT IN (%s)`,
+	target := fmt.Sprintf(
+		`%s WHERE sid NOT IN (%s)`,
 		c.table, placeholders(c.dialect, 1, len(keepSids)),
 	)
-	result, err := db.ExecContext(ctx, deleteQ, args...)
+	result, err := c.deleteRows(ctx, db, target, args...)
 	if err != nil {
 		return 0, fmt.Errorf("sql cp Cleanup delete: %w", err)
 	}
 	n, _ := result.RowsAffected()
 	return int32(n), nil
+}
+
+// deleteRows 在 SQLite 写事务内用相同谓词确认没有被静默跳过的主行。
+// 即使本句柄未启用分块，已有的表触发器也可能在删除时回收分块。
+func (c *Checkpointer) deleteRows(ctx context.Context, db checkpointQueryer, target string, args ...any) (dbsql.Result, error) {
+	result, err := db.ExecContext(ctx, "DELETE FROM "+target, args...)
+	if err != nil {
+		return nil, err
+	}
+	if _, sqlite := c.dialect.(SQLite); !sqlite {
+		return result, nil
+	}
+	rows, err := db.QueryContext(ctx, "SELECT 1 FROM "+target+" LIMIT 1", args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if rows.Next() {
+		return nil, fmt.Errorf("sqlite checkpoint delete left matching rows")
+	}
+	return result, rows.Err()
 }

@@ -302,7 +302,7 @@ func isExecutionKey(key any) bool {
 		nodeStateAccessorKey, subCallCounterKey, subCallScopeKey, abnormalNodeExitKey, nodeProgressKey,
 		componentKindKey, eventSinkKey, sendSinkKey, outerRerunGensKey, outerRegensKey,
 		threadIDKey, softCancelCtxKey, detachedKey, detachedFromKey, runAliveKey, signalScopeKey, taskRecipientKeyCtxKey, hookCallKey,
-		exitGraceKey, streamRecordKey, runningSlotKey, checkpointTaskLeaseKey, taskActivityKey, checkpointRevisionCtxKey, resumeCheckpointTargetKey, resumeAdmissionKey:
+		exitGraceKey, streamRecordKey, runningSlotKey, subtreeReadKey, checkpointTaskLeaseKey, taskActivityKey, checkpointRevisionCtxKey, resumeCheckpointTargetKey, resumeAdmissionKey:
 		return true
 	}
 	_, ok := key.(ExecutionStateKey)

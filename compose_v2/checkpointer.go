@@ -74,7 +74,8 @@ type Checkpointer interface {
 	// 做"祖先 prefix 自检", v2 已删此 helper, 走 map ID 命中协议.
 	ListPending(ctx context.Context, sessionID string) ([]NSCheckpoint, error)
 
-	// LoadAllInSession 返 sessionID 下所有 ns cp（业务跨 ns 全景查询用）。
+	// LoadAllInSession 默认返回 sessionID 下全部存档。框架读取子树时，后端可用
+	// [CheckpointSubtreeRoot] 缩小解码范围。
 	//
 	// 性能注意：N 大时开销显著，业务自行决定调用频率。
 	LoadAllInSession(ctx context.Context, sessionID string) ([]NSCheckpoint, error)

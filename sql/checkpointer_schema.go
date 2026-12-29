@@ -6,8 +6,8 @@ import (
 	"fmt"
 )
 
-// Setup 创建存档表、索引和任务租约表. 业务部署时调用，`CREATE TABLE IF NOT EXISTS`
-// 重复调幂等.
+// Setup 创建存档表、索引和任务租约表。部署时可重复调用。
+// SQLite 启用分块时，在同一事务内建表并更新回收触发器。
 //
 // **schema 设计**:
 //   - PRIMARY KEY (sid, ns) — UPSERT 触发
@@ -23,8 +23,23 @@ func (c *Checkpointer) Setup(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if !c.chunks {
+		return setupCheckpointTables(ctx, c.db, migrations)
+	}
+	tx, err := c.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("sql cp setup begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }() // 已提交时不再生效。
+	if err := setupCheckpointTables(ctx, tx, migrations); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func setupCheckpointTables(ctx context.Context, db checkpointQueryer, migrations []string) error {
 	for i, m := range migrations {
-		if _, err := c.db.ExecContext(ctx, m); err != nil {
+		if _, err := db.ExecContext(ctx, m); err != nil {
 			return fmt.Errorf("sql cp setup migration %d failed: %w", i+1, err)
 		}
 	}
@@ -64,7 +79,7 @@ func (c *Checkpointer) cpMigrations() ([]string, error) {
 //   - sid / ns / parent_ns / graph_id 用 TEXT (PG 任意长度无性能差), 声明 `COLLATE "C"`:
 //     PG 的等值比较本来就逐字节; cp 的枚举 (ListPending / LoadAllInSession) 不承诺次序,
 //     声明它是为了与 store 表守同一条规则——身份列按字节比较与排序, 不随库的排序规则变
-//   - status SMALLINT (compose_v2.CheckpointStatus 是 int, 但实际值 0/1, smallint 够)
+//   - status SMALLINT 保存 compose_v2.CheckpointStatus 的协议值
 //   - schema_ver INTEGER
 //   - created_at BIGINT (Checkpoint.CreatedAt 是 int64 Unix timestamp 不是 time.Time)
 //   - payload JSON（**不是 JSONB**）— 完整 cp marshal 含 Channels + CurrentFrontier（成员身份

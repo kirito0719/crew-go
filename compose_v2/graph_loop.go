@@ -994,7 +994,8 @@ func Run(ctx context.Context, g *Graph, cm *ChannelManager, opts ...RunOption) (
 			cfg.hooks = ctxHooks
 		}
 	}
-	if cfg.hooks == nil {
+	hasGraphHooks := cfg.hooks != nil
+	if !hasGraphHooks {
 		cfg.hooks = NoOpOrchestrationHooks{}
 	}
 
@@ -1085,7 +1086,7 @@ func Run(ctx context.Context, g *Graph, cm *ChannelManager, opts ...RunOption) (
 		if err := CheckCheckpointTaskLease(ctx); err != nil {
 			if terminalConflict {
 				runErr = errors.Join(runErr, err)
-			} else {
+			} else if !errors.Is(runErr, ErrTaskLeaseLost) {
 				runErr = err
 			}
 			return
@@ -1494,6 +1495,14 @@ func Run(ctx context.Context, g *Graph, cm *ChannelManager, opts ...RunOption) (
 		}
 	}
 
+	// 钩子期间同一存储域也可能发生接管。换域时新登记已核对同任务的全部租约，
+	// 其余路径在采纳钩子结果后、读档与执行节点前重新确认，失败不改动原档。
+	if hasGraphHooks && !partitionChanged && cfg.sessionID != "" {
+		if err := verifyTaskLeaseHolders(ctx, cfg.sessionID, nil); err != nil {
+			restoreRejected = true
+			return err
+		}
+	}
 	if GetOwner(ctx) != owner {
 		cfg.checkpointReplaced = nil
 	}
@@ -3098,6 +3107,10 @@ func runNodeWithHooks(ctx context.Context, id NodeID, fn NodeFunc, componentKind
 		newCtxNil = got == nil && err == nil
 		return got, err
 	})
+	// 节点钩子可能阻塞到持有者被接管。在执行节点体前重新核对，不为默认空钩子增加后端请求。
+	if _, noop := hooks.(NoOpOrchestrationHooks); startErr == nil && !noop && scopeSID != "" {
+		startErr = verifyTaskLeaseHolders(ctx, scopeSID, nil)
+	}
 	if startErr != nil {
 		bodyReturned = true // 正常早退，不是 Goexit（见函数头 defer 第三支）
 		// 早退用入参 ctx 调 OnNodeEnd (业务 OnNodeStart 返 (nil, err) 时 newCtx=nil)；它 panic 就地兜住，照旧交出 startErr

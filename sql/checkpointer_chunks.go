@@ -23,18 +23,22 @@ func WithSQLiteCheckpointChunks() CheckpointerOption {
 const chunkHeader = "!crew-chunks-v1!"
 
 func chunkMigrations(table string) []string {
-	// 带点的单个标识符不会与合法的自定义表名冲突。
-	// 由主行的删除语句回收。条件删除、批删、Cleanup 和整档覆盖都在原事务内生效，
-	// 不依赖连接局部的 foreign_keys 开关。每个槽独占自己的块。
+	// 点号隔开保留名称。升级时与建表同事务替换旧触发器，整档覆盖也清除同槽残块。
+	// 在主行变更前清理，避免其他 AFTER 触发器跳过回收。子表删除与主行变更都要核验。
+	cleanup := fmt.Sprintf(`BEGIN
+		DELETE FROM [%[1]s.chunks] WHERE sid=OLD.sid AND ns=OLD.ns;
+		SELECT RAISE(ABORT, 'checkpoint cleanup incomplete') WHERE EXISTS
+			(SELECT 1 FROM [%[1]s.chunks] WHERE sid=OLD.sid AND ns=OLD.ns);
+	END`, table)
 	return []string{
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS [%[1]s.chunks] (
 			sid TEXT NOT NULL, ns TEXT NOT NULL, pos INTEGER NOT NULL, body BLOB NOT NULL,
 			PRIMARY KEY(sid, ns, pos))`, table),
-		fmt.Sprintf(`CREATE TRIGGER IF NOT EXISTS [%[1]s.chunks_delete] AFTER DELETE ON %[1]s
-			BEGIN DELETE FROM [%[1]s.chunks] WHERE sid=OLD.sid AND ns=OLD.ns; END`, table),
-		fmt.Sprintf(`CREATE TRIGGER IF NOT EXISTS [%[1]s.chunks_inline] AFTER UPDATE OF payload ON %[1]s
-			WHEN substr(OLD.payload,1,1)='!' AND substr(NEW.payload,1,1)<>'!'
-			BEGIN DELETE FROM [%[1]s.chunks] WHERE sid=OLD.sid AND ns=OLD.ns; END`, table),
+		fmt.Sprintf("DROP TRIGGER IF EXISTS [%s.chunks_delete]", table),
+		fmt.Sprintf("DROP TRIGGER IF EXISTS [%s.chunks_inline]", table),
+		fmt.Sprintf(`CREATE TRIGGER [%[1]s.chunks_delete] BEFORE DELETE ON %[1]s `, table) + cleanup,
+		fmt.Sprintf(`CREATE TRIGGER [%[1]s.chunks_inline] BEFORE UPDATE OF payload ON %[1]s
+			WHEN substr(NEW.payload,1,1)<>'!' `, table) + cleanup,
 	}
 }
 
@@ -55,30 +59,76 @@ func (c *Checkpointer) writeChunks(ctx context.Context, tx *dbsql.Tx, sid, ns st
 	if len(payload) < 128<<10 {
 		return payload, nil
 	}
-	q := fmt.Sprintf(`INSERT INTO [%s.chunks](sid,ns,pos,body) VALUES(?,?,?,?)
-		ON CONFLICT(sid,ns,pos) DO UPDATE SET body=excluded.body WHERE body<>excluded.body`, c.table)
+	var blocks [][]byte
+	for rest := payload; len(rest) > 0; {
+		end := nextChunk(rest)
+		blocks = append(blocks, rest[:end])
+		rest = rest[end:]
+	}
+
+	// 在锁住槽的事务内先比较再写。若把判等放进 UPSERT 的 WHERE，
+	// 零行受影响就无法区分内容没变与数据库跳过了必要的写入。
+	q := fmt.Sprintf("SELECT pos,body FROM [%s.chunks] WHERE sid=? AND ns=?", c.table)
+	rows, err := tx.QueryContext(ctx, q, sid, ns)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var stale int64
+	for rows.Next() {
+		var rawPos any
+		var body dbsql.RawBytes
+		if err := rows.Scan(&rawPos, &body); err != nil {
+			return nil, err
+		}
+		// SQLite 允许非整数占用 INTEGER 列。禁止把文本或 BLOB 位置转换成合法块号。
+		pos, ok := rawPos.(int64)
+		if !ok || pos < 0 || pos >= int64(len(blocks)) {
+			stale++
+			continue
+		}
+		if bytes.Equal(body, blocks[pos]) {
+			blocks[pos] = nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	q = fmt.Sprintf(`INSERT INTO [%s.chunks](sid,ns,pos,body) VALUES(?,?,?,?)
+		ON CONFLICT(sid,ns,pos) DO UPDATE SET body=excluded.body`, c.table)
 	stmt, err := tx.PrepareContext(ctx, q)
 	if err != nil {
 		return nil, err
 	}
 	defer stmt.Close()
-	pos := 0
-	for rest := payload; len(rest) > 0; pos++ {
-		n := nextChunk(rest)
-		if _, err := stmt.ExecContext(ctx, sid, ns, pos, rest[:n]); err != nil {
+	for pos, body := range blocks {
+		if body == nil {
+			continue
+		}
+		result, err := stmt.ExecContext(ctx, sid, ns, pos, body)
+		if err == nil {
+			err = expectSQLiteChanges(result, 1)
+		}
+		if err != nil {
 			return nil, fmt.Errorf("write checkpoint chunk %d: %w", pos, err)
 		}
-		rest = rest[n:]
 	}
-	if _, err := tx.ExecContext(ctx, fmt.Sprintf("DELETE FROM [%s.chunks] WHERE sid=? AND ns=? AND pos>=?", c.table), sid, ns, pos); err != nil {
-		return nil, err
+	if stale > 0 {
+		q = fmt.Sprintf("DELETE FROM [%s.chunks] WHERE sid=? AND ns=? AND (typeof(pos)<>'integer' OR pos<0 OR pos>=?)", c.table)
+		result, err := tx.ExecContext(ctx, q, sid, ns, len(blocks))
+		if err != nil {
+			return nil, err
+		}
+		if err := expectSQLiteChanges(result, stale); err != nil {
+			return nil, fmt.Errorf("trim checkpoint chunks: %w", err)
+		}
 	}
 	return fmt.Appendf(nil, "%s%x", chunkHeader, sha256.Sum256(payload)), nil
 }
 
 // queryChunked 在一条 SELECT 中读主行和所有块，整个结果共用一个 SQLite 快照。
 // 入口传入已限定 sid 的主表查询，外层按槽和位置排序，整档与分块档可以混排。
-func (c *Checkpointer) queryChunked(ctx context.Context, db checkpointQueryer, q, sid string, args ...any) ([]compose_v2.NSCheckpoint, error) {
+func (c *Checkpointer) queryChunked(ctx context.Context, db checkpointQueryer, prefix, q, sid string, args ...any) ([]compose_v2.NSCheckpoint, error) {
 	query := fmt.Sprintf(`SELECT cp.ns, cp.payload, b.pos, b.body FROM (%s) AS cp
 		LEFT JOIN [%s.chunks] AS b ON b.sid=? AND b.ns=cp.ns ORDER BY cp.ns, b.pos`, q, c.table)
 	rows, err := db.QueryContext(ctx, query, append(args, sid)...)
@@ -111,10 +161,13 @@ func (c *Checkpointer) queryChunked(ctx context.Context, db checkpointQueryer, q
 	haveRow := false
 	for rows.Next() {
 		var name, raw string
-		var pos dbsql.NullInt64
+		var rawPos any
 		var body dbsql.RawBytes
-		if err := rows.Scan(&name, &raw, &pos, &body); err != nil {
+		if err := rows.Scan(&name, &raw, &rawPos, &body); err != nil {
 			return nil, err
+		}
+		if !compose_v2.IsNSInSubtree(prefix, name) {
+			continue
 		}
 		if haveRow && ns != name {
 			if err := finish(); err != nil {
@@ -123,8 +176,9 @@ func (c *Checkpointer) queryChunked(ctx context.Context, db checkpointQueryer, q
 			count, data = 0, nil
 		}
 		ns, header, haveRow = name, raw, true
-		if pos.Valid {
-			if pos.Int64 != int64(count) || len(body) == 0 {
+		if rawPos != nil {
+			pos, ok := rawPos.(int64)
+			if !ok || pos != int64(count) || len(body) == 0 {
 				return nil, errors.New("missing checkpoint chunk")
 			}
 			data = append(data, body...)

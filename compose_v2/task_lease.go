@@ -158,14 +158,20 @@ func (a *TaskActivity) acquireCheckpointLeases(ctx context.Context, cp, abandone
 }
 
 func (a *TaskActivity) acquireRunCheckpointLease(ctx context.Context, cp Checkpointer) (context.Context, error) {
-	if a.sid == "" || isFrameworkNil(cp) {
+	if a.sid == "" {
 		return ctx, nil
+	}
+	if isFrameworkNil(cp) {
+		return ctx, verifyTaskLeaseHolders(ctx, a.sid, nil)
 	}
 	store, err := checkpointLeaseStore(cp)
 	if err != nil {
 		return ctx, err
 	}
 	if store == nil {
+		if err := verifyTaskLeaseHolders(ctx, a.sid, nil); err != nil {
+			return ctx, err
+		}
 		return ctx, a.acquireLocalCheckpointLease(ctx, cp)
 	}
 	if err := CheckCheckpointTaskLease(ctx); err != nil {
@@ -173,22 +179,17 @@ func (a *TaskActivity) acquireRunCheckpointLease(ctx context.Context, cp Checkpo
 	}
 	existing := taskLeaseFrom(ctx, store, a.sid)
 	if existing != nil && !existing.released.Load() {
-		// 缓存的本地有效期内，后端仍可能已经被接管。借用前核对持有者，
-		// 避免同一存储域的嵌套调用在下次心跳或写档前就执行副作用。
-		ok, err := renewCheckpointTaskLease(ctx, store, existing)
-		if err != nil {
-			return ctx, fmt.Errorf("verify shared checkpoint lease for task %q: %w", a.sid, err)
+		if err := verifyHeldTaskLease(ctx, store, existing); err != nil {
+			return ctx, err
 		}
-		if !ok || existing.released.Load() {
-			return ctx, existing.markLost()
-		}
-		return ctx, CheckCheckpointTaskLease(ctx)
+		return ctx, verifyTaskLeaseHolders(ctx, a.sid, existing)
 	}
 	ctx, a.cancel = context.WithCancelCause(ctx)
 	outerCtx := ctx
 	ctx, a.sharedRun, err = acquireCheckpointExecutionLease(ctx, store, a.sid, a.cancel)
-	if err == nil && a.sharedRun != nil {
-		err = verifyOuterCheckpointLeases(outerCtx, a.sid)
+	if err == nil {
+		// 刚取得新租约或通过另一个客户端确认了一个持有者。两条路径都须检查其余外层租约。
+		err = verifyTaskLeaseHolders(outerCtx, a.sid, taskLeaseFrom(ctx, store, a.sid))
 	}
 	return ctx, err
 }
@@ -244,21 +245,36 @@ func ConfirmCheckpointPartition(ctx context.Context, sid string, selected, recor
 	return true, nil
 }
 
-// verifyOuterCheckpointLeases 在新租约成功后检查同一任务的外层持有者。
-// 目标可能是刚失租的存储域的另一个句柄，重新申请不能替代外层令牌。
-func verifyOuterCheckpointLeases(ctx context.Context, sid string) error {
+// verifyHeldTaskLease 只核对已确认的持有者。探测另一个存储域时，令牌不匹配
+// 仅说明未确认同域，不能据此取消原持有者。
+func verifyHeldTaskLease(ctx context.Context, store TaskLeaseStore, lease *checkpointTaskLease) error {
+	ok, err := renewCheckpointTaskLease(ctx, store, lease)
+	if err != nil {
+		if errors.Is(err, ErrTaskLeaseLost) {
+			lease.markLost()
+		}
+		return fmt.Errorf("verify checkpoint lease for task %q: %w", lease.sid, err)
+	}
+	if !ok || lease.released.Load() {
+		return lease.markLost()
+	}
+	return nil
+}
+
+// verifyTaskLeaseHolders 在执行准入边界核对同一任务的全部活跃持有者。
+// verified 已在本次准入中核对过。别名绑定共享原持有者，不重复续约。
+func verifyTaskLeaseHolders(ctx context.Context, sid string, verified *checkpointTaskLease) error {
+	if err := CheckCheckpointTaskLease(ctx); err != nil {
+		return err
+	}
 	for binding := checkpointTaskLeaseBindings(ctx); binding != nil; binding = binding.parent {
 		lease := binding.lease
 		// 通过最初的存储值验证一次即可，跳过借用这个持有者的别名。
-		if lease.sid != sid || binding.store != lease.store || lease.released.Load() {
+		if lease.sid != sid || lease == verified || binding.store != lease.store || lease.released.Load() {
 			continue
 		}
-		ok, err := renewCheckpointTaskLease(ctx, lease.store, lease)
-		if err != nil {
-			return fmt.Errorf("verify outer checkpoint lease for task %q: %w", sid, err)
-		}
-		if !ok {
-			return lease.markLost()
+		if err := verifyHeldTaskLease(ctx, lease.store, lease); err != nil {
+			return err
 		}
 	}
 	return CheckCheckpointTaskLease(ctx)

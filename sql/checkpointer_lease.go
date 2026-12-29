@@ -85,7 +85,7 @@ func (c *Checkpointer) updateTaskLease(ctx context.Context, sid, token string, t
 	}
 	q := fmt.Sprintf("UPDATE %s SET owner_token = %s, expires_at = %s + %s WHERE sid = %s",
 		c.taskLeaseTable(), ph(1), millis, ph(2), ph(3))
-	if _, err := tx.ExecContext(ctx, q, token, ttl.Milliseconds(), sid); err != nil {
+	if err := c.writeOne(ctx, tx, q, token, ttl.Milliseconds(), sid); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -97,9 +97,21 @@ func (c *Checkpointer) updateTaskLease(ctx context.Context, sid, token string, t
 // ReleaseTaskLease 只移除属于 token 的租约记录。
 func (c Checkpointer) ReleaseTaskLease(ctx context.Context, sid, token string) error {
 	ph := c.dialect.Placeholder
-	q := fmt.Sprintf("DELETE FROM %s WHERE sid = %s AND owner_token = %s", c.taskLeaseTable(), ph(1), ph(2))
-	_, err := c.db.ExecContext(ctx, q, sid, token)
-	return err
+	target := fmt.Sprintf("%s WHERE sid = %s AND owner_token = %s", c.taskLeaseTable(), ph(1), ph(2))
+	if _, sqlite := c.dialect.(SQLite); !sqlite {
+		_, err := c.deleteRows(ctx, c.db, target, sid, token)
+		return err
+	}
+	// 零行也可能代表租约已归还或已被接管。只要求原令牌在同一事务内不再可见。
+	tx, err := c.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() // 提交后回滚不再生效。
+	if _, err := c.deleteRows(ctx, tx, target, sid, token); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (c *Checkpointer) lockTaskLeaseRow(ctx context.Context, tx *dbsql.Tx, sid string) error {

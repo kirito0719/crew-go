@@ -83,8 +83,29 @@ func sameStoredCheckpoint(before, after *Checkpoint) bool {
 	return before.Status == after.Status && sameCheckpointSnapshot(before, after)
 }
 
-// loadCheckpointSubtree 保留当前分区内子树的快照，兄弟执行不参与核对。
+type subtreeReadKey struct{}
+type subtreeRead struct {
+	store     Checkpointer
+	sid, root string
+}
+
+// CheckpointSubtreeRoot 返回框架本次调用 LoadAllInSession 需要的子树根。
+// 返回空串表示读取整个会话。后端可按 [IsNSInSubtree] 在解码前过滤，
+// 不得因此省略访问控制。提示只对直接受托的可比较句柄及指定会话生效。
+func CheckpointSubtreeRoot(ctx context.Context, store Checkpointer, sid string) string {
+	req, ok := ctx.Value(subtreeReadKey{}).(subtreeRead)
+	if !ok || req.sid != sid || req.store != store {
+		return ""
+	}
+	return req.root
+}
+
+// loadCheckpointSubtree 始终经过原始句柄的 LoadAllInSession，避免调用嵌入方法
+// 绕开包装器的权限或路由。未使用提示的后端仍由此处筛选。
 func loadCheckpointSubtree(ctx context.Context, cp Checkpointer, sid, ns string) ([]NSCheckpoint, error) {
+	if ns != "" && reflect.ValueOf(cp).Comparable() {
+		ctx = context.WithValue(ctx, subtreeReadKey{}, subtreeRead{store: cp, sid: sid, root: ns})
+	}
 	slots, err := cp.LoadAllInSession(ctx, sid)
 	if leaseErr := CheckCheckpointTaskLease(ctx); leaseErr != nil {
 		return nil, leaseErr
