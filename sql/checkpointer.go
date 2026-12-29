@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"crew-go/compose_v2"
 )
@@ -88,27 +89,23 @@ func NewCheckpointer(db *dbsql.DB, dialect Dialect, opts ...CheckpointerOption) 
 
 // SaveNS 实现 compose_v2.Checkpointer.SaveNS.
 //
-// 在保存的副本中填写 ID、NS 和缺省 ParentNS。
+// 在保存的副本中填写 ID、NS 和缺省 ParentNS。SQLite 拒绝不能用 UTF-8 原样保存的身份字段。
 //
-// # GraphID 只有一把尺：存档里那份
+// # GraphID 冲突
 //
-// 「这份档属于哪张图」以存档里的 GraphID 为准——Run / Resume 入口的 fail-fast 读的就是
-// LoadNS 反序列化出来的那份。`graph_id` 列是它的副本，只在这里写、每次都与 payload 一起
-// 整行写，所以每一行的列与存档恒相同，写入侧读列判冲突就是按存档判。规则与
-// InMemoryCheckpointer 相同：存档的 GraphID 与本次的都非空且不同 ⟹ [compose_v2.ErrGraphIDConflict]，
-// 这一行不动；否则整行替换，GraphID 跟着换（换成空也照换）。
+// SaveNS 和 [Checkpointer.ClaimResume] 都在各自事务中写入正文和 graph_id 列。Run / Resume
+// 读取正文中的 GraphID，SaveNS 用列值判断冲突。原值与新值均非空且不同时返回
+// [compose_v2.ErrGraphIDConflict] 并保留原档。允许替换时，空 GraphID 也会覆盖原值。
 //
-// 判定与写入在同一个 READ COMMITTED 事务里（不随库的默认隔离级别），先锁住这一行再判：
-//  1. 这一行不存在就插一行空档占位，存在就原样不动——两种情况下它都被本事务锁住（用的是方言的 UpsertSuffix，
-//     它对冲突的行要加写锁，见 Dialect.UpsertSuffix）。占位行没提交之前，READ COMMITTED 及以上的读者看不到它，
-//     提交时它已被第 3 步整行替换；
-//  2. 读这一行的 graph_id；
-//  3. 冲突就回滚，否则整行写入、提交。
+// 判定与写入使用同一事务，先锁定再判断。
+//  1. 空槽插入占位行。SQLite 通过 INSERT 取得写锁，冲突时保持原行不变。
+//     其他方言在 READ COMMITTED 下由 [Dialect.UpsertSuffix] 对冲突行加锁。
+//  2. 读取这一行的 graph_id，冲突就回滚。
+//  3. 替换整行。启用 SQLite 分块时在提交前核对主行及同槽的块。
 //
-// 所以两个写入者带不同 GraphID 同时写同一 (sid, ns) 时恰好一个成功、另一个报冲突，留下的
-// 是成功者那份。整个过程只用方言的 UpsertSuffix 与标准的 SELECT / UPDATE，自定义方言走的
-// 是同一条路；也不读 RowsAffected——MySQL 对「值没变的更新」报 0 行，拿它判冲突会把一次
-// 原样重写当成冲突。
+// 在空槽上并发写入两个不同的非空 GraphID，若无锁超时等数据库错误，只有一个能成功。
+// 冲突判定只读已锁定的 graph_id。SQLite 另用 RowsAffected 检查必要的写入是否执行。
+// MySQL 对相同值的更新可报告 0 行。
 func (c *Checkpointer) SaveNS(ctx context.Context, sessionID, ns string, cp *compose_v2.Checkpoint) error {
 	if cp == nil {
 		return errors.New("checkpoint is nil")
@@ -122,7 +119,7 @@ func (c *Checkpointer) SaveNS(ctx context.Context, sessionID, ns string, cp *com
 	if saved.ParentNS == "" {
 		saved.ParentNS = compose_v2.ParentNS(ns)
 	}
-	payload, err := compose_v2.MarshalCheckpoint(&saved)
+	payload, err := c.marshalCheckpoint(&saved)
 	if err != nil {
 		return fmt.Errorf("sql cp SaveNS marshal: %w", err)
 	}
@@ -149,7 +146,7 @@ func (c *Checkpointer) SaveNS(ctx context.Context, sessionID, ns string, cp *com
 		}
 	}
 
-	if err := c.lockCheckpointRow(ctx, tx, sessionID, ns); err != nil {
+	if _, err := c.lockCheckpointRow(ctx, tx, sessionID, ns); err != nil {
 		return fmt.Errorf("sql cp SaveNS claim row: %w", err)
 	}
 
@@ -176,20 +173,54 @@ func (c *Checkpointer) SaveNS(ctx context.Context, sessionID, ns string, cp *com
 	return nil
 }
 
-// lockCheckpointRow 对目标槽取得写锁。空槽的占位档须在同个事务里替换或回滚。
-func (c *Checkpointer) lockCheckpointRow(ctx context.Context, tx *dbsql.Tx, sessionID, ns string) error {
+// JSON 会把非法字节替换为 U+FFFD，导致槽、图和任务身份在落盘后改变。
+func (c *Checkpointer) marshalCheckpoint(cp *compose_v2.Checkpoint) ([]byte, error) {
+	if _, sqlite := c.dialect.(SQLite); sqlite {
+		for _, value := range []string{cp.ID, cp.NS, cp.ParentNS, cp.GraphID, cp.TaskID, cp.Epoch} {
+			if !utf8.ValidString(value) {
+				return nil, errors.New("invalid utf-8 in sqlite checkpoint identity")
+			}
+		}
+	}
+	return compose_v2.MarshalCheckpoint(cp)
+}
+
+func (c *Checkpointer) decodeCheckpoint(sid, ns string, data []byte) (*compose_v2.Checkpoint, error) {
+	cp, err := compose_v2.UnmarshalCheckpoint(data)
+	if err != nil {
+		return nil, err
+	}
+	if _, sqlite := c.dialect.(SQLite); sqlite && (cp.ID == "" || cp.ID != sid || cp.NS != ns) {
+		return nil, errors.New("sqlite checkpoint identity does not match slot")
+	}
+	return cp, nil
+}
+
+// lockCheckpointRow 对目标槽取得写锁。仅 SQLite 返回本事务是否新建了空槽，
+// 让领取时能区分自己写入的占位档和已有的损坏档。
+func (c *Checkpointer) lockCheckpointRow(ctx context.Context, tx *dbsql.Tx, sessionID, ns string) (bool, error) {
 	ph := c.dialect.Placeholder
+	_, sqlite := c.dialect.(SQLite)
+	// SQLite 即使未插入也会取得写锁，已有行无需触发一次空更新。
+	suffix := "ON CONFLICT (sid, ns) DO NOTHING"
+	if !sqlite {
+		suffix = c.dialect.UpsertSuffix([]string{"sid", "ns"}, []string{"sid"})
+	}
 	claim := fmt.Sprintf(
 		`INSERT INTO %s (sid, ns, parent_ns, status, schema_ver, graph_id, created_at, payload)
 		 VALUES (%s, %s, '', 0, 0, '', 0, '{}') %s`,
-		c.table, ph(1), ph(2),
-		c.dialect.UpsertSuffix([]string{"sid", "ns"}, []string{"sid"}),
+		c.table, ph(1), ph(2), suffix,
 	)
-	_, err := tx.ExecContext(ctx, claim, sessionID, ns)
-	return err
+	result, err := tx.ExecContext(ctx, claim, sessionID, ns)
+	if err != nil || !sqlite {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
 }
 
 func (c *Checkpointer) writeCheckpointRow(ctx context.Context, tx *dbsql.Tx, sessionID, ns string, cp *compose_v2.Checkpoint, payload []byte) error {
+	original := payload
 	if c.chunks {
 		var err error
 		payload, err = c.writeChunks(ctx, tx, sessionID, ns, payload)
@@ -203,10 +234,14 @@ func (c *Checkpointer) writeCheckpointRow(ctx context.Context, tx *dbsql.Tx, ses
 		 WHERE sid = %s AND ns = %s`,
 		c.table, ph(1), ph(2), ph(3), ph(4), ph(5), ph(6), ph(7), ph(8),
 	)
-	return c.writeOne(ctx, tx, write,
-		cp.ParentNS, int(cp.Status), cp.SchemaVer, cp.GraphID, cp.CreatedAt, bindJSON(payload),
-		sessionID, ns,
-	)
+	args := []any{cp.ParentNS, int(cp.Status), cp.SchemaVer, cp.GraphID, cp.CreatedAt, bindJSON(payload), sessionID, ns}
+	if err := c.writeOne(ctx, tx, write, args...); err != nil {
+		return err
+	}
+	if c.chunks {
+		return c.verifyChunkWrite(ctx, tx, args, original)
+	}
+	return nil
 }
 
 // writeOne 只用于已确定必须命中一行的更新。SQLite 的 RAISE(IGNORE) 不返回错误，
@@ -262,7 +297,7 @@ func (c *Checkpointer) loadCheckpoint(ctx context.Context, db checkpointReader, 
 		return nil, fmt.Errorf("sql cp LoadNS: %w", err)
 	}
 
-	cp, err := compose_v2.UnmarshalCheckpoint(payload)
+	cp, err := c.decodeCheckpoint(sessionID, ns, payload)
 	if err != nil {
 		return nil, fmt.Errorf("sql cp LoadNS unmarshal: %w", err)
 	}
@@ -375,9 +410,10 @@ func (c *Checkpointer) deleteSubtreeConditionally(ctx context.Context, tx *dbsql
 	query := fmt.Sprintf("SELECT ns, payload FROM %s WHERE sid = %s", c.table, ph)
 	// 核对与行锁使用同一批结果。只删核对过的精确键。
 	switch c.dialect.(type) {
-	case SQLite, *SQLite:
-		lock := fmt.Sprintf("UPDATE %s SET status = status WHERE sid = %s", c.table, ph)
-		if _, err := tx.ExecContext(ctx, lock, sid); err != nil {
+	case SQLite:
+		// SQLite 在执行写语句时取得写锁，零行更新也生效。不能改写兄弟行或触发其业务钩子。
+		lock := fmt.Sprintf("UPDATE %s SET status = status WHERE 0", c.table)
+		if _, err := tx.ExecContext(ctx, lock); err != nil {
 			return 0, fmt.Errorf("sql checkpoint delete lock: %w", err)
 		}
 	default:
@@ -516,7 +552,7 @@ func (c *Checkpointer) queryNSCheckpoints(ctx context.Context, db checkpointQuer
 		if !compose_v2.IsNSInSubtree(prefix, ns) {
 			continue
 		}
-		cp, err := compose_v2.UnmarshalCheckpoint(payload)
+		cp, err := c.decodeCheckpoint(sid, ns, payload)
 		if err != nil {
 			return nil, fmt.Errorf("sql cp unmarshal: %w", err)
 		}

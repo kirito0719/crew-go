@@ -9,6 +9,7 @@ import (
 )
 
 // ClaimResume 使用条件写入所在的事务锁保护存档世代和任务租约。
+// SQLite 只将本事务新建的槽视为空槽。已存在的存档必须能解码且与目标槽身份一致。
 func (c *Checkpointer) ClaimResume(ctx context.Context, sid, ns string, expected, source *compose_v2.Checkpoint) (*compose_v2.Checkpoint, error) {
 	tx, err := c.db.BeginTx(ctx, &dbsql.TxOptions{Isolation: dbsql.LevelReadCommitted})
 	if err != nil {
@@ -20,24 +21,28 @@ func (c *Checkpointer) ClaimResume(ctx context.Context, sid, ns string, expected
 			return nil, fmt.Errorf("sql checkpoint resume lease: %w", err)
 		}
 	}
-	if err := c.lockCheckpointRow(ctx, tx, sid, ns); err != nil {
+	created, err := c.lockCheckpointRow(ctx, tx, sid, ns)
+	if err != nil {
 		return nil, fmt.Errorf("sql checkpoint resume lock: %w", err)
 	}
-	current, err := c.loadCheckpoint(ctx, tx, sid, ns)
-	if err != nil {
-		return nil, fmt.Errorf("sql checkpoint resume read: %w", err)
-	}
-	if current == nil {
-		return nil, fmt.Errorf("sql checkpoint resume read: %w", dbsql.ErrNoRows)
-	}
-	if current.ID == "" {
-		current = nil // 只有刚锁住的空槽占位档没有 sid。
+	var current *compose_v2.Checkpoint
+	if !created {
+		current, err = c.loadCheckpoint(ctx, tx, sid, ns)
+		if err != nil {
+			return nil, fmt.Errorf("sql checkpoint resume read: %w", err)
+		}
+		if current == nil {
+			return nil, fmt.Errorf("sql checkpoint resume read: %w", dbsql.ErrNoRows)
+		}
+		if current.ID == "" {
+			current = nil // 其他方言沿用无 sid 的占位档。SQLite 已在解码时拒绝无身份的旧档。
+		}
 	}
 	claimed, err := compose_v2.PrepareResumeCheckpoint(sid, ns, current, expected, source)
 	if err != nil {
 		return nil, err
 	}
-	payload, err := compose_v2.MarshalCheckpoint(claimed)
+	payload, err := c.marshalCheckpoint(claimed)
 	if err != nil {
 		return nil, err
 	}

@@ -13,6 +13,7 @@ import (
 )
 
 // WithSQLiteCheckpointChunks 让 SQLite 把至少 128 KiB 的存档分块，只更新变化的块。
+// 提交前在同一事务中回读核对，包含未变化的块。
 // 启用前用 [Checkpointer.Setup] 建表。同一张表的读写进程应一起启用，
 // 已有整档仍能读取。未启用的读取方遇到分块档会报错。其他方言不能使用此选项。
 func WithSQLiteCheckpointChunks() CheckpointerOption {
@@ -21,6 +22,8 @@ func WithSQLiteCheckpointChunks() CheckpointerOption {
 
 // 非 JSON 前缀使只懂整档的读者明确失败，避免被解成缺少字段的空档。
 const chunkHeader = "!crew-chunks-v1!"
+
+const chunkThreshold = 128 << 10
 
 func chunkMigrations(table string) []string {
 	// 点号隔开保留名称。升级时与建表同事务替换旧触发器，整档覆盖也清除同槽残块。
@@ -56,7 +59,7 @@ func nextChunk(data []byte) int {
 }
 
 func (c *Checkpointer) writeChunks(ctx context.Context, tx *dbsql.Tx, sid, ns string, payload []byte) ([]byte, error) {
-	if len(payload) < 128<<10 {
+	if len(payload) < chunkThreshold {
 		return payload, nil
 	}
 	var blocks [][]byte
@@ -126,6 +129,49 @@ func (c *Checkpointer) writeChunks(ctx context.Context, tx *dbsql.Tx, sid, ns st
 	return fmt.Appendf(nil, "%s%x", chunkHeader, sha256.Sum256(payload)), nil
 }
 
+// verifyChunkWrite 在主行的触发器也已执行后核对最终结果。影响行数无法发现
+// 写入后又被改写的内容。复用主行 UPDATE 的绑定值，按块比较，避免再拼一份大快照。
+func (c *Checkpointer) verifyChunkWrite(ctx context.Context, tx *dbsql.Tx, args []any, data []byte) error {
+	q := fmt.Sprintf(`SELECT b.pos,b.body FROM %s AS cp
+		LEFT JOIN [%[1]s.chunks] AS b ON b.sid=cp.sid AND b.ns=cp.ns
+		WHERE cp.parent_ns=? AND cp.status=? AND cp.schema_ver=? AND cp.graph_id=?
+		  AND cp.created_at=? AND cp.payload=? AND cp.sid=? AND cp.ns=? ORDER BY b.pos`, c.table)
+	rows, err := tx.QueryContext(ctx, q, args...)
+	if err != nil {
+		return fmt.Errorf("verify sqlite checkpoint: %w", err)
+	}
+	defer rows.Close()
+	inline := len(data) < chunkThreshold
+	var count int64
+	for rows.Next() {
+		var pos any
+		var body dbsql.RawBytes
+		if err := rows.Scan(&pos, &body); err != nil {
+			return err
+		}
+		if inline {
+			if pos != nil {
+				return errors.New("unexpected chunks after inline checkpoint write")
+			}
+			data = nil
+		} else {
+			n := nextChunk(data)
+			if pos != count || n == 0 || !bytes.Equal(body, data[:n]) {
+				return fmt.Errorf("sqlite checkpoint chunk %d changed during write", count)
+			}
+			data = data[n:]
+		}
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if count == 0 || len(data) != 0 {
+		return errors.New("sqlite checkpoint missing or changed during write")
+	}
+	return nil
+}
+
 // queryChunked 在一条 SELECT 中读主行和所有块，整个结果共用一个 SQLite 快照。
 // 入口传入已限定 sid 的主表查询，外层按槽和位置排序，整档与分块档可以混排。
 func (c *Checkpointer) queryChunked(ctx context.Context, db checkpointQueryer, prefix, q, sid string, args ...any) ([]compose_v2.NSCheckpoint, error) {
@@ -151,7 +197,7 @@ func (c *Checkpointer) queryChunked(ctx context.Context, db checkpointQueryer, p
 			}
 			data = []byte(header)
 		}
-		cp, err := compose_v2.UnmarshalCheckpoint(data)
+		cp, err := c.decodeCheckpoint(sid, ns, data)
 		if err != nil {
 			return err
 		}

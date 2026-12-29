@@ -52,14 +52,15 @@ type Dialect interface {
 	// keyCols: 冲突检测的唯一列 (PG ON CONFLICT 需明列, MySQL 自动按 PK/Unique).
 	// updateCols: 冲突时要更新的列.
 	//
-	// Checkpointer.SaveNS 拿它在事务里占住一行（updateCols 只有一个键列，冲突时是一次值不变的更新），之后在同一个
-	// 事务里读这一行的 graph_id 判冲突。所以冲突时它必须：
-	//   - 对已存在的那一行加写锁、持有到事务结束：值不变的 DO UPDATE / ON DUPLICATE KEY UPDATE 满足，DO NOTHING
-	//     不满足——不加锁时两个写入者在已有的行上都判过、都写成（真 PG 实测 40 轮 39 轮如此），conformance 的
-	//     Concurrent_SaveNS_Conflicting_GraphID_On_Existing_Row_Exactly_One_Wins 会红；
-	//   - 在 SaveNS 声明的 READ COMMITTED 事务里，让之后的普通 SELECT 读得到加锁时已经提交的那一版（每条语句一个
-	//     快照）。驱动不支持按事务声明隔离级别时 BeginTx 报错，响亮不静默；快照建在事务第一条语句的隔离级别（PG 的
-	//     REPEATABLE READ / SERIALIZABLE）不行——已有的行被并发改过时输家报串行化失败（40001）而不是 ErrGraphIDConflict。
+	// 内建 SQLite 的 [Checkpointer.SaveNS] 和 [Checkpointer.ClaimResume] 直接使用
+	// INSERT ... ON CONFLICT DO NOTHING 取得写锁，领取时用插入行数识别新槽。
+	// 其他方言使用此后缀锁定存档行，updateCols 只含一个键列。冲突时须满足两点。
+	//   - 对已有行加写锁并持有到事务结束。值不变的 DO UPDATE 或 ON DUPLICATE KEY UPDATE
+	//     满足要求。PostgreSQL 的 DO NOTHING 不锁住冲突行，两个写入者可能同时通过 GraphID 检查。
+	//   - 在 READ COMMITTED 事务中，后续 SELECT 能看到加锁时已提交的版本。驱动不支持指定
+	//     隔离级别时 BeginTx 报错。PostgreSQL 若使用 REPEATABLE READ 或 SERIALIZABLE，
+	//     对已有行的并发写入可能返回串行化失败（40001），导致调用方无法识别 GraphID 冲突。
+	//
 	// 返回空串（不支持 UPSERT）时，SaveNS 从同一 (sid, ns) 的第二次写入起报主键冲突。
 	UpsertSuffix(keyCols, updateCols []string) string
 
