@@ -3,6 +3,7 @@ package sql_test
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -176,13 +177,25 @@ func TestSQLiteCheckpointer_NestedLeaseRejectsDifferentOwner(t *testing.T) {
 }
 
 func TestSQLiteCheckpointer_ExpiredParentCannotAcquireViaAlias(t *testing.T) {
+	t.Run("same-pool", func(t *testing.T) { checkExpiredParentAlias(t, false) })
+	t.Run("other-pool", func(t *testing.T) { checkExpiredParentAlias(t, true) })
+}
+
+func checkExpiredParentAlias(t *testing.T, separate bool) {
 	ctx := t.Context()
-	db := newSQLiteDB(t)
+	path := filepath.Join(t.TempDir(), "shared.db")
+	db := openBackgroundSQLite(t, path)
+	defer db.Close()
+	peer := db
+	if separate {
+		peer = openBackgroundSQLite(t, path)
+		defer peer.Close()
+	}
 	cp := crewsql.NewCheckpointer(db, crewsql.SQLite{})
 	if err := cp.Setup(ctx); err != nil {
 		t.Fatal(err)
 	}
-	alias := crewsql.NewCheckpointer(db, crewsql.SQLite{},
+	alias := crewsql.NewCheckpointer(peer, crewsql.SQLite{},
 		crewsql.WithCheckpointerTable(strings.ToUpper(crewsql.DefaultCheckpointTable)))
 	const sid, ns = "expired-parent", "successor"
 	current := compose_v2.WithCheckpointerCtx(ctx, cp)
@@ -225,4 +238,46 @@ func TestSQLiteCheckpointer_ExpiredParentCannotAcquireViaAlias(t *testing.T) {
 		t.Fatalf("被拒的子调用应归还刚取得的租约，实际 %v", err)
 	}
 	fresh.Release()
+}
+
+func TestSQLiteCheckpointer_SharedRenewalErrorDoesNotReleaseParent(t *testing.T) {
+	ctx, db := t.Context(), newSQLiteDB(t)
+	store := chunkStore(t, db)
+	const sid = "renew-retry"
+	parent, activity, err := compose_v2.BeginTaskActivity(compose_v2.WithCheckpointerCtx(ctx, store), sid, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer activity.Release()
+	if _, err := db.Exec(`CREATE TRIGGER fail_once BEFORE UPDATE OF expires_at ON history_cp_task_lease
+		BEGIN SELECT RAISE(ABORT,'renew unavailable'); END`); err != nil {
+		t.Fatal(err)
+	}
+	_, child, err := compose_v2.BeginTaskActivity(parent, sid, nil)
+	if child != nil {
+		child.Release()
+		t.Fatal("renewal error admitted child")
+	}
+	if err == nil || !strings.Contains(err.Error(), "renew unavailable") || context.Cause(parent) != nil {
+		t.Fatalf("unexpected renewal: %v parent: %v", err, context.Cause(parent))
+	}
+	if _, err := db.Exec("DROP TRIGGER fail_once"); err != nil {
+		t.Fatal(err)
+	}
+	retry, child, err := compose_v2.BeginTaskActivity(parent, sid, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child.Release()
+	token := compose_v2.CheckpointTaskLeaseToken(parent, store.CheckpointTaskLeases(), sid)
+	if token == "" || token != compose_v2.CheckpointTaskLeaseToken(retry, store.CheckpointTaskLeases(), sid) {
+		t.Fatal("retry replaced parent lease")
+	}
+	if err := store.SaveNS(parent, sid, "", &compose_v2.Checkpoint{}); err != nil {
+		t.Fatal(err)
+	}
+	activity.Release()
+	if compose_v2.TaskExecuting(sid) {
+		t.Fatal("child registration leaked")
+	}
 }

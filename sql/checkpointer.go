@@ -18,8 +18,7 @@ const DefaultCheckpointTable = "crew_checkpoint"
 // **存储设计**:
 //   - 列 (sid, ns, parent_ns, status, schema_ver, graph_id, created_at,
 //     payload) — metadata 单独列让 SQL 高效查询 (ListPending),
-//     payload JSON 列含 Channels + CurrentFrontier（成员身份内联）+ PendingInterrupts +
-//     NodeVisits 完整 cp marshal
+//     payload 默认保存完整 JSON，SQLite 可用 [WithSQLiteCheckpointChunks] 按槽分块
 //   - PRIMARY KEY (sid, ns) — 业务 SaveNS 触发 UPSERT, sid+ns 二级寻址
 //
 // **业务接入**:
@@ -38,12 +37,12 @@ const DefaultCheckpointTable = "crew_checkpoint"
 // integration 标签，并覆盖任务租约与双进程续跑。业务可通过
 // [crew-go/compose_v2/checkpointer_conformance.RunCheckpointerTests] 验证自己的存储实现。
 //
-// 所有 cp 业务字段都在 `payload` 列（JSON 类型；PG 也不用 JSONB——它拒收 `\u0000`，见 Setup 的 DDL 说明），独立列只有元数据（sid/ns/status/
-// graph_id/created_at）—— 这是设计如此，单一 marshal 点保证新字段自动带上。
+// 各种存储模式共用 [compose_v2.MarshalCheckpoint]，元数据和存档正文在同一事务中写入。
 type Checkpointer struct {
 	db      *dbsql.DB
 	dialect Dialect
 	table   string
+	chunks  bool
 }
 
 // CheckpointerOption 配置 Checkpointer.
@@ -69,6 +68,11 @@ func NewCheckpointer(db *dbsql.DB, dialect Dialect, opts ...CheckpointerOption) 
 	}
 	if err := validateTableName(c.table); err != nil {
 		panic("crew-go/sql NewCheckpointer: " + err.Error())
+	}
+	if c.chunks {
+		if _, ok := dialect.(SQLite); !ok {
+			panic("crew-go/sql: checkpoint chunks require SQLite")
+		}
 	}
 	return c
 }
@@ -179,6 +183,13 @@ func (c *Checkpointer) lockCheckpointRow(ctx context.Context, tx *dbsql.Tx, sess
 }
 
 func (c *Checkpointer) writeCheckpointRow(ctx context.Context, tx *dbsql.Tx, sessionID, ns string, cp *compose_v2.Checkpoint, payload []byte) error {
+	if c.chunks {
+		var err error
+		payload, err = c.writeChunks(ctx, tx, sessionID, ns, payload)
+		if err != nil {
+			return err
+		}
+	}
 	ph := c.dialect.Placeholder
 	write := fmt.Sprintf(
 		`UPDATE %s SET parent_ns = %s, status = %s, schema_ver = %s, graph_id = %s, created_at = %s, payload = %s
@@ -194,6 +205,18 @@ func (c *Checkpointer) writeCheckpointRow(ctx context.Context, tx *dbsql.Tx, ses
 
 // LoadNS 实现 compose_v2.Checkpointer.LoadNS. 不存在返 (nil, nil).
 func (c *Checkpointer) LoadNS(ctx context.Context, sessionID, ns string) (*compose_v2.Checkpoint, error) {
+	return c.loadCheckpoint(ctx, c.db, sessionID, ns)
+}
+
+func (c *Checkpointer) loadCheckpoint(ctx context.Context, db checkpointReader, sessionID, ns string) (*compose_v2.Checkpoint, error) {
+	if c.chunks {
+		q := fmt.Sprintf("SELECT ns, payload FROM %s WHERE sid = ? AND ns = ?", c.table)
+		slots, err := c.queryNSCheckpoints(ctx, db, q, sessionID, ns)
+		if err != nil || len(slots) == 0 {
+			return nil, err
+		}
+		return slots[0].Checkpoint, nil
+	}
 	ph := c.dialect.Placeholder
 	q := fmt.Sprintf(
 		`SELECT payload FROM %s WHERE sid = %s AND ns = %s`,
@@ -201,7 +224,7 @@ func (c *Checkpointer) LoadNS(ctx context.Context, sessionID, ns string) (*compo
 	)
 
 	var payload []byte
-	err := c.db.QueryRowContext(ctx, q, sessionID, ns).Scan(&payload)
+	err := db.QueryRowContext(ctx, q, sessionID, ns).Scan(&payload)
 	if errors.Is(err, dbsql.ErrNoRows) {
 		return nil, nil
 	}
@@ -261,8 +284,8 @@ func (c *Checkpointer) ExistsNS(ctx context.Context, sessionID, ns string) (bool
 //
 // # 删除的原子性
 //
-// 有租约的调用在同一事务内核验租约、枚举和删除子树。删除失败时回滚并返回 0。
-// 直接调用且没有租约时，非空前缀有两处并发边界。
+// 有租约、带删除条件或启用了 SQLite 分块时，在同一事务内核对和删除子树。删除失败时回滚并返回 0。
+// 其余直接调用在非空前缀下有两处并发边界。
 //
 //  1. **SELECT 与 DELETE 之间有窗口**：期间新插入的、本该属于这棵子树的 ns 会逃过删除。
 //  2. **分批提交**：子树超过 [deleteSubtreeBatchSize] 时拆成多条 DELETE，
@@ -288,7 +311,7 @@ func (c *Checkpointer) DeleteSubtree(ctx context.Context, sessionID, nsPrefix st
 		return 0, fmt.Errorf("expected at most one checkpoint delete condition")
 	}
 	token := compose_v2.CheckpointTaskLeaseToken(ctx, c.CheckpointTaskLeases(), sessionID)
-	if token == "" && len(condition) == 0 {
+	if token == "" && len(condition) == 0 && !c.chunks {
 		return c.deleteSubtree(ctx, c.db, sessionID, nsPrefix)
 	}
 	tx, err := c.db.BeginTx(ctx, &dbsql.TxOptions{Isolation: dbsql.LevelReadCommitted})
@@ -329,7 +352,7 @@ func (c *Checkpointer) deleteSubtreeConditionally(ctx context.Context, tx *dbsql
 	default:
 		query += " FOR UPDATE"
 	}
-	slots, err := queryNSCheckpoints(ctx, tx, query, sid)
+	slots, err := c.queryNSCheckpoints(ctx, tx, query, sid)
 	if err != nil {
 		return 0, err
 	}
@@ -439,9 +462,17 @@ func (c *Checkpointer) deleteNS(ctx context.Context, db checkpointQueryer, sessi
 // 编译期 interface 实现检查.
 var _ compose_v2.Checkpointer = (*Checkpointer)(nil)
 
-// queryNSCheckpoints 共享 helper — 给 ListPending / LoadAllInSession 用.
-// 跑 SELECT, scan ns + payload, unmarshal cp.
-func queryNSCheckpoints(ctx context.Context, db checkpointQueryer, q string, args ...any) ([]compose_v2.NSCheckpoint, error) {
+type checkpointReader interface {
+	checkpointQueryer
+	QueryRowContext(context.Context, string, ...any) *dbsql.Row
+}
+
+// queryNSCheckpoints 的查询均以 sid 为第一个参数，返回 ns 和 payload。
+func (c *Checkpointer) queryNSCheckpoints(ctx context.Context, db checkpointQueryer, q, sid string, rest ...any) ([]compose_v2.NSCheckpoint, error) {
+	args := append([]any{sid}, rest...)
+	if c.chunks {
+		return c.queryChunked(ctx, db, q, sid, args...)
+	}
 	rows, err := db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("sql cp query: %w", err)

@@ -17,7 +17,13 @@ func (c *Checkpointer) CheckpointTaskLeases() compose_v2.TaskLeaseStore {
 	if c.taskLeaseMillisSQL() == "" {
 		return nil
 	}
-	return *c
+	// 租约身份只取决于连接池、方言和表。分块配置不改变存储域，
+	// SQLite 的表名不区分 ASCII 大小写。
+	table := c.table
+	if _, ok := c.dialect.(SQLite); ok {
+		table = strings.ToLower(table)
+	}
+	return Checkpointer{db: c.db, dialect: c.dialect, table: table}
 }
 
 func (c *Checkpointer) taskLeaseTable() string {

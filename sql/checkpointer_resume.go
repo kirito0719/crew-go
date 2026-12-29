@@ -23,15 +23,12 @@ func (c *Checkpointer) ClaimResume(ctx context.Context, sid, ns string, expected
 	if err := c.lockCheckpointRow(ctx, tx, sid, ns); err != nil {
 		return nil, fmt.Errorf("sql checkpoint resume lock: %w", err)
 	}
-	ph := c.dialect.Placeholder
-	var raw []byte
-	query := fmt.Sprintf("SELECT payload FROM %s WHERE sid = %s AND ns = %s", c.table, ph(1), ph(2))
-	if err := tx.QueryRowContext(ctx, query, sid, ns).Scan(&raw); err != nil {
+	current, err := c.loadCheckpoint(ctx, tx, sid, ns)
+	if err != nil {
 		return nil, fmt.Errorf("sql checkpoint resume read: %w", err)
 	}
-	current, err := compose_v2.UnmarshalCheckpoint(raw)
-	if err != nil {
-		return nil, err
+	if current == nil {
+		return nil, fmt.Errorf("sql checkpoint resume read: %w", dbsql.ErrNoRows)
 	}
 	if current.ID == "" {
 		current = nil // 只有刚锁住的空槽占位档没有 sid。

@@ -44,6 +44,9 @@ func (c *Checkpointer) cpMigrations() ([]string, error) {
 		tableOptions = " ENGINE=InnoDB"
 	case SQLite:
 		migrations = sqliteCheckpointMigrations(c.table)
+		if c.chunks {
+			migrations = append(migrations, chunkMigrations(c.table)...)
+		}
 		sidType, tokenType = "TEXT", "TEXT"
 	default:
 		return nil, errors.New("sql cp Setup: 业务自定义 dialect 不支持 Setup, 业务自管 schema")

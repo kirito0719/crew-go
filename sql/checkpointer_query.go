@@ -18,7 +18,7 @@ func (c *Checkpointer) ListPending(ctx context.Context, sessionID string) ([]com
 		`SELECT ns, payload FROM %s WHERE sid = %s AND status = %s ORDER BY ns`,
 		c.table, ph(1), ph(2),
 	)
-	return queryNSCheckpoints(ctx, c.db, q, sessionID, int(compose_v2.CPStatusPending))
+	return c.queryNSCheckpoints(ctx, c.db, q, sessionID, int(compose_v2.CPStatusPending))
 }
 
 // LoadAllInSession 实现 compose_v2.Checkpointer.LoadAllInSession.
@@ -28,7 +28,7 @@ func (c *Checkpointer) LoadAllInSession(ctx context.Context, sessionID string) (
 		`SELECT ns, payload FROM %s WHERE sid = %s ORDER BY ns`,
 		c.table, ph(1),
 	)
-	return queryNSCheckpoints(ctx, c.db, q, sessionID)
+	return c.queryNSCheckpoints(ctx, c.db, q, sessionID)
 }
 
 // Cleanup 实现 compose_v2.Checkpointer.Cleanup.
@@ -56,11 +56,31 @@ func (c *Checkpointer) LoadAllInSession(ctx context.Context, sessionID string) (
 //   - 业务 keepLastN 不要太大 (推荐 < 1000)
 //   - 大表场景考虑业务自管 Cleanup (TRUNCATE PARTITION / 分区表), 不调本 API
 func (c *Checkpointer) Cleanup(ctx context.Context, keepLastN int32) (int32, error) {
+	if !c.chunks {
+		return c.cleanup(ctx, c.db, keepLastN)
+	}
+	// SQLite 触发器的 FAIL 可保留本条语句已经完成的删除。显式回滚才能同时保住主行和所有块。
+	tx, err := c.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("sql cp cleanup begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }() // 提交后回滚不再生效。
+	n, err := c.cleanup(ctx, tx, keepLastN)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("sql cp cleanup commit: %w", err)
+	}
+	return n, nil
+}
+
+func (c *Checkpointer) cleanup(ctx context.Context, db checkpointQueryer, keepLastN int32) (int32, error) {
 	ph := c.dialect.Placeholder
 
 	if keepLastN <= 0 {
 		// 删全部
-		result, err := c.db.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s`, c.table))
+		result, err := db.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s`, c.table))
 		if err != nil {
 			return 0, fmt.Errorf("sql cp Cleanup all: %w", err)
 		}
@@ -83,7 +103,7 @@ func (c *Checkpointer) Cleanup(ctx context.Context, keepLastN int32) (int32, err
 		`SELECT sid FROM %s GROUP BY sid ORDER BY MAX(created_at) DESC, sid ASC LIMIT %s`,
 		c.table, ph(1),
 	)
-	rows, err := c.db.QueryContext(ctx, q, keepLastN)
+	rows, err := db.QueryContext(ctx, q, keepLastN)
 	if err != nil {
 		return 0, fmt.Errorf("sql cp Cleanup select keep: %w", err)
 	}
@@ -115,7 +135,7 @@ func (c *Checkpointer) Cleanup(ctx context.Context, keepLastN int32) (int32, err
 		`DELETE FROM %s WHERE sid NOT IN (%s)`,
 		c.table, placeholders(c.dialect, 1, len(keepSids)),
 	)
-	result, err := c.db.ExecContext(ctx, deleteQ, args...)
+	result, err := db.ExecContext(ctx, deleteQ, args...)
 	if err != nil {
 		return 0, fmt.Errorf("sql cp Cleanup delete: %w", err)
 	}

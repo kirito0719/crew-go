@@ -44,8 +44,10 @@ type nestedTransfer struct {
 	Cleared bool        `json:"cleared,omitempty"`
 }
 
+const nestedTransferType = "compose_v2.nestedTransfer"
+
 func init() {
-	RegisterValueType[nestedTransfer]("compose_v2.nestedTransfer")
+	RegisterValueType[nestedTransfer](nestedTransferType)
 }
 
 // EnterNestedAgent 记录交接位置。父图续跑遇到同一调用的完成回执时，先解码事件，再接管结果和副作用。

@@ -173,7 +173,16 @@ func (a *TaskActivity) acquireRunCheckpointLease(ctx context.Context, cp Checkpo
 	}
 	existing := taskLeaseFrom(ctx, store, a.sid)
 	if existing != nil && !existing.released.Load() {
-		return ctx, nil
+		// 缓存的本地有效期内，后端仍可能已经被接管。借用前核对持有者，
+		// 避免同一存储域的嵌套调用在下次心跳或写档前就执行副作用。
+		ok, err := renewCheckpointTaskLease(ctx, store, existing)
+		if err != nil {
+			return ctx, fmt.Errorf("verify shared checkpoint lease for task %q: %w", a.sid, err)
+		}
+		if !ok || existing.released.Load() {
+			return ctx, existing.markLost()
+		}
+		return ctx, CheckCheckpointTaskLease(ctx)
 	}
 	ctx, a.cancel = context.WithCancelCause(ctx)
 	outerCtx := ctx

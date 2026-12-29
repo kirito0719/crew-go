@@ -24,7 +24,7 @@
 | `envloader/` `scenarios/` `llmtrace/` | 共享 helper（被多个 demo import，故留根）|
 
 SQL 子模块还有[跨进程作业等待](../sql/example/durable_job/main.go)和
-[存档与工具结果转存测量](../sql/example/checkpoint_profile/main.go)，从仓库根目录运行。
+[存档与工具结果转存测量](../sql/example/checkpoint_profile/main.go)，从仓库根目录运行。另可使用[存档差异诊断](orchestration/checkpoint_diff/main.go)比较两份导出的快照，见[输入格式与输出说明](../doc/v2/checkpoint-storage-profile.md#比较两份存档)。
 
 ```bash
 go run ./example/orchestration/sop_demo
