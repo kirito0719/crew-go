@@ -88,3 +88,28 @@ func TestStreamReader_RecvErrorVsEOF(t *testing.T) {
 		}
 	})
 }
+
+func TestObserveReadBeforePeek(t *testing.T) {
+	sr, send := schema.NewStreamReader[int](2)
+	defer sr.Close()
+	send(2)
+	send(3)
+	schema.CloseSend(sr)
+	n := 0
+	sr.ObserveRead(func(i int, err error) {
+		if err == nil {
+			n += i
+		}
+	})
+	if _, err := sr.ReadAhead(t.Context(), func(i int) bool { return i == 2 }); err != nil || n != 2 {
+		t.Fatalf("预读 %v %d", err, n)
+	}
+	for _, want := range []int{2, 3} {
+		if got, err := sr.Recv(t.Context()); err != nil || got != want {
+			t.Fatalf("读取 %d %v", got, err)
+		}
+	}
+	if _, err := sr.Recv(t.Context()); !errors.Is(err, io.EOF) || n != 5 {
+		t.Fatalf("通知 %d %v", n, err)
+	}
+}

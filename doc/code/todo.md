@@ -1,5 +1,15 @@
 # 项目待办
 
+## 2026-12-29 三项 P1 合成验证
+
+[12 月 23 日调研](../description/three-way-comparison/industry-survey-20261223.md)提出的三项 P1 已完成以下验证。原有外部验收条件保持不变。
+
+- **决策记忆**。[本地 SQLite 轨迹](../../example/decision/trajectory_eval/critical_memory_test.go)固定当前请求，仅改变更正后的目的地。完整历史、折叠、决策前重启、决策后审批、原文缺失和审批中撤权共 6 对。每例原始查询一次，证据有效且有权限时仅向正确地址派送一次，缺失或撤权时零写入。[OnePaaS 决策](../../example/decision/trajectory_eval/critical_memory_live_test.go)用 qwen3.8-max 跑前 5 对，10 次实际响应全部通过。取证流程、读取时机和工具调用由宿主固定，真模型只根据工具返回的证据选择地址或停止。撤权只跑本地。
+- **实时撤权**。[权限回归](../../agent_v2/tool_access_test.go)覆盖审批期间、慢检索、中间件实际执行和读取已完成端点前的权限变化。读权恢复后原工具体不重复执行。
+- **任务预算**。[并行及重放](../../agent_v2/task_budget_test.go)检查并行成员争最后一个请求名额、模型重试、候选切换、流式关断和答复复用。[断库回归](../../example/decision/trajectory_eval/task_budget_test.go)分别在预占、结算时关闭 SQLite，重新载入后两种情形各累计派发一次。价格和额度为合成配置，Q12 仍等实际下游策略与回执。
+
+[接入方法和限制](../v2/task-controls.md)。本轮未变更 Claude 暂缓项。
+
 ## 2026-12-11 待办总览
 
 按 `test` 的 `749cf92` 汇总，仓内开放 **14 项编号待办**，其中 7 项待验收、7 项待输入。P1 为 0 项，P2 为 2 项，P3 为 12 项。Claude 相关的 A06、A07、A15、Q08 继续暂缓。**其余 10 项中，仅靠本地或 OnePaaS 可完成且尚未做过的正式验收为 0 项。** 这 10 项继续等材料。每项已取得的证据和下一步所需条件见[外部验收条件](#外部验收条件)，详细实测见[十项模拟记录](backlog-audit.md#2026-12-11-十项模拟验收)和[逐条核验台账](backlog-audit.md)。[仓内问题索引](../issue/issues.md)

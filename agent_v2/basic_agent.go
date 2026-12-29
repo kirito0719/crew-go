@@ -15,11 +15,13 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"crew-go/compose_v2"
 	"crew-go/hook"
 	"crew-go/internal/fanout"
+	"crew-go/internal/inference"
 	"crew-go/internal/panicerr"
 	"crew-go/internal/streamdelta"
 	"crew-go/model"
@@ -2436,6 +2438,9 @@ func (a *BasicAgent) buildComposeGraph(ctx context.Context, grants memberGrants)
 	if len(a.config.TurnGates) > 0 {
 		bld = bld.WithTurnGates(a.config.TurnGates, a.config.TurnGateMaxVetoes)
 	}
+	if a.config.toolAccess != nil {
+		checkpointRevision += "|live-tool-access"
+	}
 	if search, ok := dispatchToolkit.Get(toolSearchToolName).(*toolSearchTool); ok && search.maxRevealed > 0 {
 		bld.limitedToolSearch = search
 		checkpointRevision += fmt.Sprintf("|tool-search-limit:%d", search.maxRevealed)
@@ -3012,7 +3017,7 @@ func (a *BasicAgent) makeModelFn(cfg Config, grants memberGrants, conversationTo
 					}
 					toolkit = cloned
 				}
-				toolkit.Register(newToolSearchTool(ts, deferred))
+				toolkit.Register(newToolSearchTool(ts, deferred, cfg.toolAccess))
 				tsRevealed = newRevealedNames(revealedFromChannelCtx(ctx))
 				tsDeferredNames = make(map[string]bool, len(deferred))
 				for _, d := range deferred {
@@ -3029,7 +3034,8 @@ func (a *BasicAgent) makeModelFn(cfg Config, grants memberGrants, conversationTo
 		if toolkit != nil {
 			tools := toolkit.ToolInfos()
 			// 这一轮有没有裁剪（ToolFilter 返回了名单、或软降落）：有的话交给模型的那些就是 tools 节点只执行的那些（见 toolBinding）
-			restricted := false
+			restricted := cfg.toolAccess != nil
+			tools = cfg.toolAccess.visible(ctx, tools, toolkit)
 			// 本轮允许名单同时约束绑定与检索。延迟工具仍可进入检索名单。
 			if cfg.ToolFilter != nil {
 				// 倒着找最后一条**真实**消息——跳过框架合成的记账文本。
@@ -3050,14 +3056,14 @@ func (a *BasicAgent) makeModelFn(cfg Config, grants memberGrants, conversationTo
 				if allowed := cfg.ToolFilter(ctx, lastInput); allowed != nil {
 					tools = filterToolsByName(tools, allowed, toolkit)
 					restricted = true
-					if sink := toolBindingSink(ctx); sink != nil && tsDeferredNames != nil {
-						names := make([]string, 0, len(tools))
-						for _, info := range tools {
-							names = append(names, info.Name)
-						}
-						sink.searchNames = &names
-					}
 				}
+			}
+			if sink := toolBindingSink(ctx); restricted && sink != nil && tsDeferredNames != nil {
+				names := make([]string, 0, len(tools))
+				for _, info := range tools {
+					names = append(names, info.Name)
+				}
+				sink.searchNames = &names
 			}
 			if tsDeferredNames != nil {
 				tools = filterVisibleTools(tools, tsDeferredNames, tsRevealed)
@@ -3355,7 +3361,7 @@ func (a *BasicAgent) composeDispatchToolkit(cfg Config, grants memberGrants, bac
 	// 到这里 dispatchToolkit 已是本次 Run 自己的副本（上面挂转交 / 路由时必定拷过），直接注册。
 	if ts := cfg.ToolSearch; ts != nil && ts.Enabled && ts.Deferred != nil {
 		if deferred := ts.collectDeferred(dispatchToolkit); len(deferred) > 0 {
-			dispatchToolkit.Register(newToolSearchTool(ts, deferred))
+			dispatchToolkit.Register(newToolSearchTool(ts, deferred, cfg.toolAccess))
 		}
 	}
 	return dispatchToolkit
@@ -3444,7 +3450,23 @@ func (a *BasicAgent) makeToolsFn(cfg Config, grants memberGrants, dispatchToolki
 		if err := validateToolContracts(ctx, dispatchToolkit, toolCalls, records, dispatchDeferred, len(cfg.ToolMiddlewares) > 0); err != nil {
 			return nil, err
 		}
+		if err := cfg.toolAccess.checkReplay(callCtxs, toolCalls, records); err != nil {
+			return nil, err
+		}
 		runOne := func(callCtx context.Context, tc schema.ToolCall, idx int, record *toolCallRecord, save func() bool) (oc outcome) {
+			// review-v6 H-02 fix: 业务 Tool.Call panic 转 outcome.err 不冒泡——
+			// ISSUE-81 N>=2 fanout 路径下 goroutine 内未 recover 的 panic 让 Go runtime
+			// 直接 fatal crash 整进程 (主进程死亡 + 在跑请求全丢 + cp save 全跳过).
+			// N=1 inline 路径下 safeNodeRun 兜底但 fanout 路径绕开 — runOne 内统一防护
+			// 让两路径一致 (业务 tool panic 等价业务 tool 返 error, LLM 看到错误 ReAct
+			// 继续 / 业务 hook OnError 上报).
+			defer func() {
+				if r := recover(); r != nil {
+					pe := panicerr.New(r)
+					oc = outcome{err: panicerr.Wrap(fmt.Sprintf("tool %q panic recovered", tc.Function.Name), pe)}
+					panicerr.Log(callCtx, slog.LevelError, "agent_v2: 工具 panic，已转成错误", pe, panicerr.KeyError, oc.err.Error())
+				}
+			}()
 			if hit := record.Result; hit != nil && hit.ToolMsg != nil {
 				msg := hit.ToolMsg
 				if hit.Search != nil {
@@ -3465,19 +3487,6 @@ func (a *BasicAgent) makeToolsFn(cfg Config, grants memberGrants, dispatchToolki
 				compose_v2.EmitSignals(callCtx, hit.Signals)
 				return outcome{toolMsg: msg, bodyMsg: hit.BodyMsg, replayed: true}
 			}
-			// review-v6 H-02 fix: 业务 Tool.Call panic 转 outcome.err 不冒泡——
-			// ISSUE-81 N>=2 fanout 路径下 goroutine 内未 recover 的 panic 让 Go runtime
-			// 直接 fatal crash 整进程 (主进程死亡 + 在跑请求全丢 + cp save 全跳过).
-			// N=1 inline 路径下 safeNodeRun 兜底但 fanout 路径绕开 — runOne 内统一防护
-			// 让两路径一致 (业务 tool panic 等价业务 tool 返 error, LLM 看到错误 ReAct
-			// 继续 / 业务 hook OnError 上报).
-			defer func() {
-				if r := recover(); r != nil {
-					pe := panicerr.New(r)
-					oc = outcome{err: panicerr.Wrap(fmt.Sprintf("tool %q panic recovered", tc.Function.Name), pe)}
-					panicerr.Log(callCtx, slog.LevelError, "agent_v2: 工具 panic，已转成错误", pe, panicerr.KeyError, oc.err.Error())
-				}
-			}()
 			// **软降落轮模型硬调的工具不执行**（见 [withFinalRound]）：那一轮发的是 tool_choice=none（配了结构化输出时
 			// 只绑着 final_output），模型照样调了——provider 不强制执行 none、或业务自己的 ChatModel 不认它。执行的话就是
 			// 在轮次预算之外多跑一批副作用，而结果再没有一轮可以消化。以失败结果交回（同下面的 tool_not_revealed：调了这一轮
@@ -3564,6 +3573,12 @@ func (a *BasicAgent) makeToolsFn(cfg Config, grants memberGrants, dispatchToolki
 				approvalScope = identityString(skillName, actionName)
 			}
 			exempt := record.endpoint != nil || minted && approvalScope == ""
+			guardAccess := cfg.toolAccess != nil && !minted && record.endpoint == nil
+			if guardAccess && !cfg.toolAccess(callCtx, tc.Function.Name, ToolExecute) {
+				return outcome{toolMsg: toolAccessDenied(tc.ID)}
+			}
+			var accessDenied, accessPassed atomic.Bool
+			backgroundAccepted := false
 			ar := checkToolApproval(callCtx, &cfg, tc, args, approvalScope, record.Contract, exempt, readOnly)
 			if ar.err != nil {
 				return outcome{err: ar.err}
@@ -3585,7 +3600,8 @@ func (a *BasicAgent) makeToolsFn(cfg Config, grants memberGrants, dispatchToolki
 					}
 					return
 				}
-				if ar.commit != nil {
+				// 后台接手但尚未经过实际授权时，不提前发布长期审批规则。
+				if ar.commit != nil && !accessDenied.Load() && (!guardAccess || !backgroundAccepted || accessPassed.Load()) {
 					ar.commit()
 				}
 			}()
@@ -3619,6 +3635,14 @@ func (a *BasicAgent) makeToolsFn(cfg Config, grants memberGrants, dispatchToolki
 						if checkAccess && tool.IsReadOnly(target) != readOnly {
 							return nil, toolDispatchConflict{instance: instance, reason: fmt.Sprintf("tool %q at index %d changed its access before dispatch", name, idx)}
 						}
+						// 中间件、审批和后台排队都可能跨过撤权时刻。
+						if guardAccess && !cfg.toolAccess(ctx, name, ToolExecute) {
+							accessDenied.Store(true)
+							return tool.Failure("tool_denied", "当前主体无权执行工具"), nil
+						}
+						if guardAccess {
+							accessPassed.Store(true)
+						}
 						return dispatchToolkit.Call(ctx, name, a)
 					})
 					if len(cfg.ToolMiddlewares) == 0 || minted {
@@ -3640,7 +3664,11 @@ func (a *BasicAgent) makeToolsFn(cfg Config, grants memberGrants, dispatchToolki
 						if name != tc.Function.Name {
 							return tool.Failure(tool.ErrCodeInvalidArguments, "工具中间件须沿用通过审批的工具名，改名请使用 OnToolStart"), nil
 						}
-						return callTool(adopt(ctx), name, a)
+						adopted := adopt(ctx)
+						if replayEndpoint != nil && cfg.toolAccess != nil && !cfg.toolAccess(adopted, name, ToolReplay) {
+							return nil, fmt.Errorf("tool %q: %w", name, ErrToolReplayDenied)
+						}
+						return callTool(adopted, name, a)
 					})
 					guarded, check := guardControlFlow(guard, adopting, instance)
 					// 中间件在 next 返回后 panic 也要核对端点已经报告的冲突。同步和后台各自在执行方收尾。
@@ -3679,6 +3707,7 @@ func (a *BasicAgent) makeToolsFn(cfg Config, grants memberGrants, dispatchToolki
 				if started {
 					ran = true
 					if bo.task != nil {
+						backgroundAccepted = true
 						return outcome{toolMsg: backgroundHandleMessage(tc, bo.task, sc.cfg.yieldAfter())}
 					}
 					if bo.timedOut > 0 {
@@ -3726,6 +3755,9 @@ func (a *BasicAgent) makeToolsFn(cfg Config, grants memberGrants, dispatchToolki
 			}
 			if err != nil {
 				return outcome{err: err}
+			}
+			if accessDenied.Load() {
+				return outcome{toolMsg: toolAccessDenied(tc.ID)}
 			}
 			// 开了转存时按大小处理留到 OnToolEnd 之后（deferSize=true，见 renderToolContent）：转存的要是钩子改写之后的那份
 			// 授权读取已有输出边界，避免另发不复核当前权限的转存入口。
@@ -4122,7 +4154,7 @@ func isInterruptErr(err error) bool {
 //   - chunk 投递通过 OrchestrationHooks.OnNodeEvent type=chunk + run_id 让前端去重 + 重组
 //   - 最终聚合走正常 return path 不需要 ChannelWrite 路径改动
 func streamOrGenerate(ctx context.Context, llm model.ChatModel, in []*schema.Message, agentName, runID string, hooks hook.Hooks, info *hook.AgentInfo, opts ...model.Option) (*schema.Message, error) {
-	reader, err := llm.Stream(ctx, in, opts...)
+	reader, err := inference.StreamAttempt(ctx, llm, in, opts...)
 	if errors.Is(err, model.ErrStreamUnsupported) || (err == nil && reader == nil) {
 		return generateWithRunID(ctx, llm, in, runID, opts...)
 	}
@@ -4339,7 +4371,7 @@ func streamOrGenerate(ctx context.Context, llm model.ChatModel, in []*schema.Mes
 // 各自 Generate 时，缺 run_id 会让观测无法区分、agui 适配把多条最终答案补发到同一
 // messageId 而交错错乱。
 func generateWithRunID(ctx context.Context, llm model.ChatModel, in []*schema.Message, runID string, opts ...model.Option) (*schema.Message, error) {
-	out, err := llm.Generate(ctx, in, opts...)
+	out, err := inference.GenerateAttempt(ctx, llm, in, opts...)
 	if err != nil {
 		return nil, err
 	}

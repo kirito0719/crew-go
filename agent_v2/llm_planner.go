@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"crew-go/compose_v2"
+	"crew-go/internal/inference"
 	"crew-go/model"
 	"crew-go/schema"
 )
@@ -148,7 +149,7 @@ func NewLLMPlanner(m model.ChatModel, opts ...LLMPlannerOption) Planner {
 			schema.UserMessage(buildLLMPlannerUserInput(original, executed, cfg.subAgents, resumeUserMsg)),
 		}
 		_ = sess // 保留参数签名兼容（未来想读 sess 历史扩展时用）
-		out, err := boundModel.Generate(ctx, withModelUserData(ctx, msgs), modelOpts...)
+		out, err := inference.GenerateAttempt(ctx, boundModel, withModelUserData(ctx, msgs), modelOpts...)
 		if err != nil {
 			return nil, "", fmt.Errorf("llm planner: generate: %w", err)
 		}

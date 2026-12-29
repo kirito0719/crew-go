@@ -177,6 +177,7 @@ type Graph struct {
 	checkpointOwner           string
 	checkpointRevision        string
 	checkpointContextRevision string
+	checkpointBudgetID        string
 }
 
 // ID 返回 Graph 的公开标识，供观测和诊断使用。持久化比较使用 [Graph.CheckpointIdentity]。

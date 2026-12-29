@@ -39,6 +39,7 @@ import (
 	"strings"
 	"time"
 
+	"crew-go/budget"
 	"crew-go/compose_v2"
 	"crew-go/model"
 )
@@ -368,13 +369,13 @@ func (c *Client) Decide(ctx context.Context, req *Request) (*Response, error) {
 	}
 	start := time.Now()
 	for retry := 0; ; retry++ {
-		resp, err := c.post(ctx, body, wire.Questions)
+		resp, err := c.attempt(ctx, body, wire.Questions)
 		if err == nil {
 			return resp, nil
 		}
 		// 调用方的 ctx 已结束时不再重试。这里看 ctx 本身，不看错误链：单次请求超时
 		// 也会带着 context.DeadlineExceeded，那一种要重试。
-		if ctx.Err() != nil || retry >= c.maxRetries || !retryable(err) {
+		if budget.IsBlocked(err) || ctx.Err() != nil || retry >= c.maxRetries || !retryable(err) {
 			return nil, err
 		}
 		delay := c.retryDelay(retry, err)
@@ -612,6 +613,19 @@ func (c *Client) encode(req Request) ([]byte, error) {
 		return encodeDecisionsRequest(req)
 	}
 	return json.Marshal(req)
+}
+
+func (c *Client) attempt(ctx context.Context, body []byte, questions map[string]Question) (*Response, error) {
+	a, err := budget.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer a.Finish(-1, -1)
+	resp, err := c.post(ctx, body, questions)
+	if resp != nil {
+		a.Finish(int64(resp.Usage.InputTokens), int64(resp.Usage.OutputTokens))
+	}
+	return resp, err
 }
 
 // post 发一次请求，不含重试。questions 是这次请求的问题，按 OpenAI Decisions 格式解析答案时用。

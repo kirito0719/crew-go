@@ -7,6 +7,8 @@ import (
 	"math"
 	"math/rand"
 	"time"
+
+	"crew-go/budget"
 )
 
 // BackoffPolicy 是**纯退避参数**——「等多久再试」，不含「要不要试」。
@@ -375,7 +377,7 @@ func IsRetryFutile(ctx context.Context, err error) bool {
 	if errors.As(err, &ie) {
 		return true
 	}
-	if errors.Is(err, ErrCheckpointStale) || errors.Is(err, ErrTaskLeaseLost) || errors.Is(err, ErrSoftCanceled) {
+	if budget.IsBlocked(err) || errors.Is(err, ErrCheckpointStale) || errors.Is(err, ErrTaskLeaseLost) || errors.Is(err, ErrSoftCanceled) {
 		return true
 	}
 	// **问 ctx，不问 error。** ctx 为 nil 时退回 error 判据——调用方没给 ctx 就没有

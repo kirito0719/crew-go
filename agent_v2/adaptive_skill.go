@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"crew-go/compose_v2"
+	"crew-go/internal/inference"
 	"crew-go/model"
 	"crew-go/schema"
 	"crew-go/skill"
@@ -307,7 +308,7 @@ func callSkillRouterLLM(ctx context.Context, input string, candidates []skill.Sk
 		schema.SystemMessage(sysPrompt),
 		schema.UserMessage(string(userBody)),
 	}
-	out, err := cfg.Model.Generate(ctx, msgs)
+	out, err := inference.GenerateAttempt(ctx, cfg.Model, msgs)
 	if err != nil {
 		// audit H2 fix: 区分 control flow vs 业务 error
 		// 控制流信号（Interrupt / ctx 取消 / 陈旧写回）必 propagate，不能 swallow 后

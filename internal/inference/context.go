@@ -88,10 +88,10 @@ func Generate(ctx context.Context, m model.ChatModel, msgs []*schema.Message, op
 		ctx = model.ResetFailedUsageObserver(ctx)
 		in := &schema.ModelInput{Config: model.RequestConfig(m, opts...)}
 		return binding.observe(ctx, binding.agentName, in, func(callCtx context.Context) (*schema.Message, error) {
-			reply, err := m.Generate(callCtx, msgs, opts...)
+			reply, err := GenerateAttempt(callCtx, m, msgs, opts...)
 			return reply, model.ReportFailedUsage(callCtx, err)
 		})
 	}
-	reply, err := m.Generate(ctx, msgs, opts...)
+	reply, err := GenerateAttempt(ctx, m, msgs, opts...)
 	return reply, model.ReportFailedUsage(ctx, err)
 }

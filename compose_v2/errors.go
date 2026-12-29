@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"crew-go/budget"
 )
 
 // NonRetryable 由错误类型**自己声明**「重试我没有意义」。
@@ -400,7 +402,7 @@ func MustPropagate(ctx context.Context, err error) bool {
 	if errors.As(err, &ie) {
 		return true
 	}
-	if errors.Is(err, ErrCheckpointStale) || errors.Is(err, ErrTaskLeaseLost) || errors.Is(err, ErrSoftCanceled) ||
+	if budget.IsBlocked(err) || errors.Is(err, ErrCheckpointStale) || errors.Is(err, ErrTaskLeaseLost) || errors.Is(err, ErrSoftCanceled) ||
 		errors.Is(err, ErrRunAborted) || errors.Is(err, ErrCheckpointNotResumable) ||
 		errors.Is(err, ErrGraphIDConflict) || errors.Is(err, ErrCheckpointNotPersisted) {
 		return true

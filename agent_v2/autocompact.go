@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"crew-go/compose_v2"
+	"crew-go/internal/inference"
 	"crew-go/internal/panicerr"
 	"crew-go/model"
 	"crew-go/schema"
@@ -627,7 +628,7 @@ func autoCompactRun(ctx context.Context, cfg *AutoCompactConfig, messages []*sch
 	if err := ctx.Err(); err != nil {
 		return messages, err
 	}
-	resp, err := cfg.Model.Generate(summaryCtx, callInput)
+	resp, err := inference.GenerateAttempt(summaryCtx, cfg.Model, callInput)
 	err = model.ReportFailedUsage(summaryCtx, err)
 	if hasEventSink(ctx) {
 		generateAction := &CompactionGenerateAction{

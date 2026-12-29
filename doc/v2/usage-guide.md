@@ -5,6 +5,8 @@
 
 本指南覆盖业务用 compose_v2 写编排时**必须知道的约定 + 核心 API + 常见 pattern**。深入设计原理见 `channel-based-design.md`；历史 PoC 决策溯源见 `poc-report.md`。
 
+长任务控制见[实时工具权限与推理预算](task-controls.md)，包括等待审批时撤权和跨成员的请求计量。
+
 ## 0. 30 秒速览
 
 **业务侧 90% 用高层 `agent_v2` API**（自动管 channel + cp + Resume + 4 层压缩）：

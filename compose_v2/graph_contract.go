@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
+	"crew-go/budget"
 )
 
 const checkpointIdentityPrefix = "graph-v1:"
@@ -54,11 +56,13 @@ func (g *Graph) WithCheckpointRevision(revision string) *Graph {
 // 同一个上下文版本可重复应用，未声明版本的上下文清除先前应用的上下文版本。
 func (g *Graph) WithCheckpointContext(ctx context.Context) *Graph {
 	revision := CheckpointRevisionFromContext(ctx)
-	if g.checkpointContextRevision == revision {
+	budgetID := budget.FromContext(ctx).ID()
+	if g.checkpointContextRevision == revision && g.checkpointBudgetID == budgetID {
 		return g
 	}
 	versioned := *g
 	versioned.checkpointContextRevision = revision
+	versioned.checkpointBudgetID = budgetID
 	versioned.checkpointIdentity = versioned.checkpointIdentityForVariant()
 	return &versioned
 }
@@ -68,6 +72,10 @@ func (g *Graph) checkpointIdentityForVariant() string {
 	encoded.text(g.checkpointOwner)
 	encoded.text(g.checkpointRevision)
 	encoded.text(g.checkpointContextRevision)
+	// 未启用预算时沿用旧身份。防止续跑漏传预算或换一份新额度。
+	if g.checkpointBudgetID != "" {
+		encoded.text(g.checkpointBudgetID)
+	}
 	digest := sha256.Sum256(encoded)
 	return checkpointIdentityPrefix + hex.EncodeToString(digest[:])
 }

@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"crew-go/compose_v2"
+	"crew-go/internal/inference"
 	"crew-go/model"
 	"crew-go/schema"
 )
@@ -136,7 +137,7 @@ var errNilMessage = errors.New("fallback: member Generate returned nil message")
 
 // generateMember 调候选的 Generate，nil 消息按 errNilMessage 报错。
 func generateMember(ctx context.Context, m model.ChatModel, messages []*schema.Message, opts ...model.Option) (*schema.Message, error) {
-	msg, err := m.Generate(ctx, messages, opts...)
+	msg, err := inference.GenerateAttempt(ctx, m, messages, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -145,6 +146,9 @@ func generateMember(ctx context.Context, m model.ChatModel, messages []*schema.M
 	}
 	return msg, nil
 }
+
+// AccountsModelAttempts 表明每次候选尝试已独立记账。
+func (*FallbackChatModel) AccountsModelAttempts() {}
 
 // Generate 按序在候选间故障切换调用非流式 API。
 func (f *FallbackChatModel) Generate(ctx context.Context, messages []*schema.Message, opts ...model.Option) (*schema.Message, error) {
@@ -169,7 +173,7 @@ func (f *FallbackChatModel) Stream(ctx context.Context, messages []*schema.Messa
 	return tryMembers(ctx, f, func(ctx context.Context, m model.ChatModel) (*schema.StreamReader[*schema.Message], error) {
 		candidateReceipt = &streamGateReceipt{}
 		ctx = context.WithValue(ctx, streamGateReceiptKey{}, candidateReceipt)
-		sr, err := m.Stream(ctx, messages, opts...)
+		sr, err := inference.StreamAttempt(ctx, m, messages, opts...)
 		if sr != nil {
 			if err == nil {
 				return peekStream(ctx, sr)

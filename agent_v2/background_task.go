@@ -48,6 +48,7 @@ import (
 	"sync"
 	"time"
 
+	"crew-go/budget"
 	"crew-go/compose_v2"
 	"crew-go/internal/panicerr"
 	"crew-go/internal/snapshot"
@@ -568,6 +569,10 @@ func (m *BackgroundTaskManager) start(callCtx context.Context, sc *backgroundSco
 // 去掉（后台里跑的嵌套 agent 中断时会留下一份没人续的存档）。调用主体、store 留着，工具自己要用。
 func backgroundTaskCtx(keep context.Context) context.Context {
 	ctx := compose_v2.DetachExecution(keep)
+	// 工具只脱离同步执行，内部推理仍由发起任务付费。
+	if b := budget.FromContext(keep); b != nil {
+		ctx = budget.WithTask(ctx, b)
+	}
 	ctx = compose_v2.WithOrchHooks(ctx, compose_v2.NoOpOrchestrationHooks{})
 	ctx = WithCtxOrchHooks(ctx, NoOpOrchestrationHooks{})
 	return compose_v2.WithCheckpointerCtx(ctx, nil)

@@ -29,10 +29,11 @@ type StreamReader[T any] struct {
 
 	// heldErr 是 Recv 已经从 errCh 取出、但 ch 里还有错误之前发出的项而暂缓交出的错误：
 	// 错误必须排在它之前发出的项后面。只有 Recv 读写它。
-	mu        sync.Mutex
-	heldErr   error
-	terminal  error
-	observers []func(error)
+	mu            sync.Mutex
+	heldErr       error
+	terminal      error
+	observers     []func(error)
+	readObservers []func(T, error)
 
 	// 预读队列仅由串行的流消费者访问。
 	prefetched    []T
@@ -169,7 +170,25 @@ func (sr *StreamReader[T]) ReadAhead(ctx context.Context, ready func(T) bool) (i
 	}
 }
 
+// ObserveRead 在首次读取前登记原始片段和生产方结局观察者。和 Recv、ReadAhead 串行调用。
+// 预读片段只通知一次。观察者须只读，提前 Close 可能与观察回调并发。
+func (sr *StreamReader[T]) ObserveRead(observe func(T, error)) {
+	if observe != nil {
+		sr.readObservers = append(sr.readObservers, observe)
+	}
+}
+
 func (sr *StreamReader[T]) receive(ctx context.Context) (T, error, bool) {
+	item, err, end := sr.nextItem(ctx)
+	if err == nil || end {
+		for _, observe := range sr.readObservers {
+			observe(item, err)
+		}
+	}
+	return item, err, end
+}
+
+func (sr *StreamReader[T]) nextItem(ctx context.Context) (T, error, bool) {
 	var zero T
 	// 先排空 ch 中已有的片段，保持已交付片段优先于取消或后续错误。
 	select {

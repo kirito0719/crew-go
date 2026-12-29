@@ -18,7 +18,7 @@ func TestFrameworkMinted_ByInstanceNotName(t *testing.T) {
 		"final_output":      frameworkFinalOutput{Tool: newFinalOutputTool(&outputConfig{name: "s", schema: map[string]any{"type": "object"}})},
 		"activate_skill":    newSkillTool(nil),
 		"run_skill_action":  newSkillActionTool(nil),
-		"tool_search":       newToolSearchTool(&ToolSearchConfig{}, nil),
+		"tool_search":       newToolSearchTool(&ToolSearchConfig{}, nil, nil),
 		"transfer_to_agent": markFrameworkTool(newHandoffTransferTool(nil)),
 		"route_to":          markFrameworkTool(newRouteTool()),
 		"桩":                 markMinted(newRouteToolStub()),

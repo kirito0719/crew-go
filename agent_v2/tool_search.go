@@ -340,12 +340,13 @@ func defaultToolRetriever(minScore float64, maxResults int) func(context.Context
 // 这一批的解锁记录（[revealTurn]，自带锁，并发 fanout 安全；tools 节点成功后写进 basicRevealedCh，下一轮 modelFn
 // 过滤时这些工具进 bind list）→ 返回解锁了哪些工具给 LLM。
 type toolSearchTool struct {
+	access      ToolAccess
 	maxRevealed int
 	deferred    []tool.Tool // 候选（被延迟的工具）
 	retriever   func(context.Context, string, []tool.Tool) []string
 }
 
-func newToolSearchTool(cfg *ToolSearchConfig, deferred []tool.Tool) *toolSearchTool {
+func newToolSearchTool(cfg *ToolSearchConfig, deferred []tool.Tool, access ToolAccess) *toolSearchTool {
 	retriever := cfg.Retriever
 	if retriever == nil {
 		maxR := cfg.MaxResults
@@ -354,7 +355,7 @@ func newToolSearchTool(cfg *ToolSearchConfig, deferred []tool.Tool) *toolSearchT
 		}
 		retriever = defaultToolRetriever(cfg.MinScore, maxR)
 	}
-	return &toolSearchTool{maxRevealed: cfg.MaxRevealed, deferred: deferred, retriever: retriever}
+	return &toolSearchTool{access: access, maxRevealed: cfg.MaxRevealed, deferred: deferred, retriever: retriever}
 }
 
 func (t *toolSearchTool) Name() string { return toolSearchToolName }
@@ -379,12 +380,12 @@ func (t *toolSearchTool) InputSchema() map[string]any {
 
 func (t *toolSearchTool) candidates(ctx context.Context) []tool.Tool {
 	binding := toolBindingFrom(ctx)
-	if !binding.restricted() {
+	if !binding.restricted() && t.access == nil {
 		return t.deferred
 	}
 	out := make([]tool.Tool, 0, len(t.deferred))
 	for _, candidate := range t.deferred {
-		if binding.allowsSearch(candidate.Name()) {
+		if binding.allowsSearch(candidate.Name()) && (t.access == nil || t.access(ctx, candidate.Name(), ToolDiscover)) {
 			out = append(out, candidate)
 		}
 	}
@@ -414,9 +415,15 @@ func (t *toolSearchTool) Call(ctx context.Context, args map[string]any) (*tool.R
 	} else {
 		names = t.retriever(ctx, query, candidates)
 	}
+	// 检索器可能执行远程查询，在发布回执和扣解锁额度前重新检查权限。
+	if t.access != nil {
+		names = slices.DeleteFunc(slices.Clone(names), func(n string) bool { return !t.access(ctx, n, ToolDiscover) })
+	}
 	matched, others := splitCandidates(names, candidates)
 	if binding := toolBindingFrom(ctx); binding.restricted() {
-		others = slices.DeleteFunc(others, func(name string) bool { return !binding.allows(name) })
+		others = slices.DeleteFunc(others, func(name string) bool {
+			return !binding.allows(name)
+		})
 	}
 	// 批次成功后由节点提交。批内执行仍只认此前提交的解锁集。
 	turn.add(compose_v2.GetCurrentToolCallIndex(ctx), matched...)

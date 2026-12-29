@@ -21,7 +21,8 @@ import (
 // 不持有 sync.Mutex / atomic 字段——构造期 immutable，运行时通过 ctx /
 // 节点 channels 透传 per-Run 状态。
 type Config struct {
-	Name string
+	toolAccess ToolAccess
+	Name       string
 	// nameExplicit 记「Name 是业务给的还是自动生成的」。
 	//
 	// 自动生成的名字每次构造都不一样，当日志标签没问题，当**持久身份**就不行了——
