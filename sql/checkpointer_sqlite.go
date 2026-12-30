@@ -18,8 +18,8 @@ import (
 // 序列转成同一串 UTF-8，BLOB 键也能被 Scan 成同名字符串。保留原字节和
 // 数据库中字符 A 的编码，校验转码无损后才允许合并或重新绑定这个键。
 func sqliteKeyColumns(column string) string {
-	return fmt.Sprintf(`CASE WHEN typeof(%[1]s)='text' THEN CAST('A' AS BLOB) END AS key_enc,
-		CAST(%[1]s AS BLOB) AS key_raw`, column)
+	return fmt.Sprintf(`CASE WHEN typeof(%[1]s)='text' THEN CAST('A' AS BLOB) END,
+		CAST(%[1]s AS BLOB)`, column)
 }
 
 type sqliteStoredKey struct {

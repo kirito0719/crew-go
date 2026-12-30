@@ -1,6 +1,10 @@
 package sql
 
 import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -54,4 +58,48 @@ func BenchmarkCheckpointPublish(b *testing.B) {
 			}
 		})
 	}
+}
+
+// 串行与并行摘要应生成完全相同的存档格式。取消返回后，调用方可以立即复用源缓冲区。
+// 使用 go test -race -cpu 1,4 同时检查单核和多核路径。
+func TestCheckpointStageChunkDigest(t *testing.T) {
+	ctx := t.Context()
+	db, err := OpenSQLiteForTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := NewCheckpointer(db, SQLite{}, WithSQLiteCheckpointChunks())
+	if err := store.Setup(ctx); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }() // 仅测试事务内的分块和摘要。
+	for _, size := range []int{128<<10 - 1, 128 << 10, 256<<10 - 1, 256 << 10, 1 << 20} {
+		payload := bytes.Repeat([]byte{'a'}, size)
+		header, blocks, err := store.stageChunks(ctx, tx, "sid", "", payload)
+		if err != nil {
+			t.Fatalf("stage %d: %v", size, err)
+		}
+		if size < 128<<10 {
+			if len(blocks) != 0 || !bytes.Equal(payload, header) {
+				t.Fatal("small checkpoint was split")
+			}
+			continue
+		}
+		if string(header) != fmt.Sprintf("!crew-chunks-v1!%x", sha256.Sum256(payload)) ||
+			!bytes.Equal(bytes.Join(blocks, nil), payload) {
+			t.Fatalf("digest or boundaries changed at %d", size)
+		}
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	data := make([]byte, 1<<20)
+	if _, _, err := store.stageChunks(cancelled, tx, "sid", "", data); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled stage: %v", err)
+	}
+	clear(data)
 }

@@ -40,6 +40,7 @@ const DefaultCheckpointTable = "crew_checkpoint"
 //
 // 各种存储模式共用 [compose_v2.MarshalCheckpoint]，元数据和存档正文在同一事务中写入。
 // SQLite 读写、删除和任务租约会拒绝非法 UTF-8 键以及数据库转码无法保真的键。
+// SQLite 读取快照时还核对主行元数据与正文，目标范围内不一致的记录会使本次读取失败。
 type Checkpointer struct {
 	db      *dbsql.DB
 	dialect Dialect
@@ -105,7 +106,8 @@ func NewCheckpointer(db *dbsql.DB, dialect Dialect, opts ...CheckpointerOption) 
 //  3. 替换整行。SQLite 在提交前核对主行，分块存储还会逐块复核同槽正文。
 //
 // 在空槽上并发写入两个不同的非空 GraphID，若无锁超时等数据库错误，只有一个能成功。
-// 冲突判定只读已锁定的 graph_id。SQLite 另用 RowsAffected 检查必要的写入是否执行。
+// 冲突判定只读已锁定的 graph_id。SQLite 拒绝该列的非 TEXT 或有损编码，
+// 并用 RowsAffected 检查必要的写入是否执行。
 // MySQL 对相同值的更新可报告 0 行。
 func (c *Checkpointer) SaveNS(ctx context.Context, sessionID, ns string, cp *compose_v2.Checkpoint) error {
 	if cp == nil {
@@ -156,11 +158,22 @@ func (c *Checkpointer) SaveNS(ctx context.Context, sessionID, ns string, cp *com
 
 	ph := c.dialect.Placeholder
 	var stored string
+	columns := "graph_id"
+	fields := []any{&stored}
+	_, sqlite := c.dialect.(SQLite)
+	var encoding, raw []byte
+	if sqlite {
+		columns += ", " + sqliteKeyColumns("graph_id")
+		fields = append(fields, &encoding, &raw)
+	}
 	if err := tx.QueryRowContext(ctx,
-		fmt.Sprintf(`SELECT graph_id FROM %s WHERE sid = %s AND ns = %s`, c.table, ph(1), ph(2)),
+		fmt.Sprintf(`SELECT %s FROM %s WHERE sid = %s AND ns = %s`, columns, c.table, ph(1), ph(2)),
 		sessionID, ns,
-	).Scan(&stored); err != nil {
+	).Scan(fields...); err != nil {
 		return fmt.Errorf("sql cp SaveNS read graph_id: %w", err)
+	}
+	if sqlite && !(sqliteStoredKey{encoding: encoding, raw: raw}).matches(stored) {
+		return errors.New("invalid sqlite checkpoint graph identity encoding")
 	}
 	if stored != "" && saved.GraphID != "" && stored != saved.GraphID {
 		return fmt.Errorf("%w: sid=%q ns=%q existing=%q new=%q",
@@ -226,11 +239,10 @@ func (c *Checkpointer) lockCheckpointRow(ctx context.Context, tx *dbsql.Tx, sess
 func (c *Checkpointer) writeCheckpointRow(ctx context.Context, tx *dbsql.Tx, sessionID, ns string, cp *compose_v2.Checkpoint, payload []byte) error {
 	var blocks [][]byte
 	if c.chunks {
-		payload, blocks = splitCheckpoint(payload)
-		if len(blocks) > 0 {
-			if err := c.writeChunks(ctx, tx, sessionID, ns, blocks); err != nil {
-				return err
-			}
+		var err error
+		payload, blocks, err = c.stageChunks(ctx, tx, sessionID, ns, payload)
+		if err != nil {
+			return err
 		}
 	}
 	if _, sqlite := c.dialect.(SQLite); sqlite && len(blocks) == 0 {
@@ -289,19 +301,15 @@ func (c *Checkpointer) LoadNS(ctx context.Context, sessionID, ns string) (*compo
 }
 
 func (c *Checkpointer) loadCheckpoint(ctx context.Context, db checkpointReader, sessionID, ns string) (*compose_v2.Checkpoint, error) {
-	if c.chunks {
-		q := fmt.Sprintf("SELECT ns, payload FROM %s WHERE sid = ? AND ns = ?", c.table)
+	if _, sqlite := c.dialect.(SQLite); sqlite {
+		q := fmt.Sprintf("SELECT %s FROM %s WHERE %s", c.checkpointColumns(), c.table, c.checkpointSlot())
 		slots, err := c.queryNSCheckpoints(ctx, db, "", q, sessionID, ns)
 		if err != nil || len(slots) == 0 {
 			return nil, err
 		}
 		return slots[0].Checkpoint, nil
 	}
-	ph := c.dialect.Placeholder
-	q := fmt.Sprintf(
-		`SELECT payload FROM %s WHERE sid = %s AND ns = %s`,
-		c.table, ph(1), ph(2),
-	)
+	q := fmt.Sprintf("SELECT payload FROM %s WHERE %s", c.table, c.checkpointSlot())
 
 	var payload []byte
 	err := db.QueryRowContext(ctx, q, sessionID, ns).Scan(&payload)
@@ -324,11 +332,7 @@ func (c *Checkpointer) ExistsNS(ctx context.Context, sessionID, ns string) (bool
 	if err := c.checkSQLiteKeys(ctx, c.db, sessionID, ns); err != nil {
 		return false, err
 	}
-	ph := c.dialect.Placeholder
-	q := fmt.Sprintf(
-		`SELECT 1 FROM %s WHERE sid = %s AND ns = %s LIMIT 1`,
-		c.table, ph(1), ph(2),
-	)
+	q := fmt.Sprintf("SELECT 1 FROM %s WHERE %s LIMIT 1", c.table, c.checkpointSlot())
 
 	var one int
 	err := c.db.QueryRowContext(ctx, q, sessionID, ns).Scan(&one)
@@ -422,7 +426,7 @@ func (c *Checkpointer) DeleteSubtree(ctx context.Context, sessionID, nsPrefix st
 
 func (c *Checkpointer) deleteSubtreeConditionally(ctx context.Context, tx *dbsql.Tx, sid, prefix string, condition compose_v2.CheckpointDeleteCondition) (int32, error) {
 	ph := c.dialect.Placeholder(1)
-	query := fmt.Sprintf("SELECT ns, payload FROM %s WHERE sid = %s", c.table, ph)
+	query := fmt.Sprintf("SELECT %s FROM %s WHERE sid = %s", c.checkpointColumns(), c.table, ph)
 	// 核对与行锁使用同一批结果。只删核对过的精确键。
 	switch c.dialect.(type) {
 	case SQLite:
@@ -542,16 +546,33 @@ type checkpointReader interface {
 	QueryRowContext(context.Context, string, ...any) *dbsql.Row
 }
 
-// queryNSCheckpoints 的查询均以 sid 为第一个参数，返回 ns 和 payload。
+// 点查和存在性判断共用精确寻址，不能由自管表的 NOCASE 把其他槽当作目标。
+func (c *Checkpointer) checkpointSlot() string {
+	if _, sqlite := c.dialect.(SQLite); sqlite {
+		return "sid = ? COLLATE BINARY AND ns = ? COLLATE BINARY"
+	}
+	ph := c.dialect.Placeholder
+	return "sid = " + ph(1) + " AND ns = " + ph(2)
+}
+
+// SQLite 在同一快照取出主行的元数据列和原始键，不能另发查询核对。
+// 返回整数表达式，避免驱动按自管表的列声明把纳秒整数自动解析为时间。
+func (c *Checkpointer) checkpointColumns() string {
+	if _, sqlite := c.dialect.(SQLite); sqlite {
+		return `ns, CASE WHEN typeof(payload)='text' THEN payload END, graph_id, parent_ns,
+			CASE WHEN typeof(status)='integer' THEN status END,
+			CASE WHEN typeof(schema_ver)='integer' THEN schema_ver END,
+			CASE WHEN typeof(created_at)='integer' THEN created_at END, ` +
+			sqliteKeyColumns("ns") + ", " + sqliteKeyColumns("graph_id") + ", " + sqliteKeyColumns("parent_ns")
+	}
+	return "ns, payload"
+}
+
+// queryNSCheckpoints 的查询均以 sid 为第一个参数，列由 checkpointColumns 指定。
 func (c *Checkpointer) queryNSCheckpoints(ctx context.Context, db checkpointQueryer, prefix, q, sid string, rest ...any) ([]compose_v2.NSCheckpoint, error) {
 	args := append([]any{sid}, rest...)
-	_, sqlite := c.dialect.(SQLite)
-	if sqlite {
-		// TEXT 和同字节的 BLOB 可同时占用主键。保留存储类型，过滤兄弟后再拒绝非法槽。
-		q = "SELECT ns, payload, " + sqliteKeyColumns("ns") + " FROM (" + q + ")"
-	}
-	if c.chunks {
-		return c.queryChunked(ctx, db, prefix, q, sid, args...)
+	if _, sqlite := c.dialect.(SQLite); sqlite {
+		return c.querySQLiteCheckpoints(ctx, db, prefix, q, sid, args...)
 	}
 	rows, err := db.QueryContext(ctx, q, args...)
 	if err != nil {
@@ -565,19 +586,11 @@ func (c *Checkpointer) queryNSCheckpoints(ctx context.Context, db checkpointQuer
 			ns      string
 			payload []byte
 		)
-		var key sqliteStoredKey
-		fields := []any{&ns, &payload}
-		if sqlite {
-			fields = append(fields, &key.encoding, &key.raw)
-		}
-		if err := rows.Scan(fields...); err != nil {
+		if err := rows.Scan(&ns, &payload); err != nil {
 			return nil, fmt.Errorf("sql cp scan: %w", err)
 		}
 		if !compose_v2.IsNSInSubtree(prefix, ns) {
 			continue
-		}
-		if sqlite && !key.matches(ns) {
-			return nil, errors.New("invalid sqlite checkpoint namespace encoding")
 		}
 		cp, err := c.decodeCheckpoint(sid, ns, payload)
 		if err != nil {

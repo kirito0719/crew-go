@@ -8,19 +8,17 @@ import (
 	"crew-go/compose_v2"
 )
 
-// ListPending 实现 compose_v2.Checkpointer.ListPending.
+// ListPending 根据会话和状态列列出所有待答存档。
 //
-// 返 sessionID 下 Status=CPStatusPending 的全部 cp. 跨 sid 隔离严格 (audit
-// iter-3 H4 cross-sid isolation 协议 — 业务 PG 漏 WHERE sid=? 时 SaaS 数据
-// 泄露).
+// SQLite 核对命中候选的正文和元数据，不扫描被状态条件排除的记录。
 func (c *Checkpointer) ListPending(ctx context.Context, sessionID string) ([]compose_v2.NSCheckpoint, error) {
 	if err := c.checkSQLiteKeys(ctx, c.db, sessionID); err != nil {
 		return nil, err
 	}
 	ph := c.dialect.Placeholder
 	q := fmt.Sprintf(
-		`SELECT ns, payload FROM %s WHERE sid = %s AND status = %s ORDER BY ns`,
-		c.table, ph(1), ph(2),
+		`SELECT %s FROM %s WHERE sid = %s AND status = %s ORDER BY ns`,
+		c.checkpointColumns(), c.table, ph(1), ph(2),
 	)
 	return c.queryNSCheckpoints(ctx, c.db, "", q, sessionID, int(compose_v2.CPStatusPending))
 }
@@ -33,8 +31,8 @@ func (c *Checkpointer) LoadAllInSession(ctx context.Context, sessionID string) (
 	ns := compose_v2.CheckpointSubtreeRoot(ctx, c, sessionID)
 	ph := c.dialect.Placeholder
 	q := fmt.Sprintf(
-		`SELECT ns, payload FROM %s WHERE sid = %s ORDER BY ns`,
-		c.table, ph(1),
+		`SELECT %s FROM %s WHERE sid = %s ORDER BY ns`,
+		c.checkpointColumns(), c.table, ph(1),
 	)
 	return c.queryNSCheckpoints(ctx, c.db, ns, q, sessionID)
 }

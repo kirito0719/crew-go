@@ -51,8 +51,13 @@ func TestCheckpointer_SaveNS_BindsPayloadAsString(t *testing.T) {
 			mock.ExpectExec(regexp.QuoteMeta("INSERT INTO")).
 				WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg()).
 				WillReturnResult(sqlmock.NewResult(0, 1))
-			mock.ExpectQuery(regexp.QuoteMeta("SELECT graph_id FROM")).
-				WillReturnRows(sqlmock.NewRows([]string{"graph_id"}).AddRow(""))
+			if tc.name == "SQLite" {
+				mock.ExpectQuery("SELECT graph_id,").
+					WillReturnRows(sqlmock.NewRows([]string{"graph_id", "encoding", "raw"}).AddRow("", []byte("A"), []byte{}))
+			} else {
+				mock.ExpectQuery(regexp.QuoteMeta("SELECT graph_id FROM")).
+					WillReturnRows(sqlmock.NewRows([]string{"graph_id"}).AddRow(""))
+			}
 			mock.ExpectExec(regexp.QuoteMeta("UPDATE")).
 				WithArgs(
 					sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
